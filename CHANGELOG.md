@@ -20,6 +20,13 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.5.5 — 2026-11-23
+
+- **接通 Antigravity 模型的工长审查（此前被误判为"没有无工具模式"）。** 直接推理通道其实已经可用，失败原因是模型实体名：后端按**每个推理强度一个实体**发布（`gemini-4-hydrogen-high`、`gemini-3.8-flash-medium`、`gemini-4-argon-high`），`agy models` 把它们折成"基础 id + efforts"，而 Fusion 直接把基础 id 当实体名发了出去；`toCanonicalWarmupModel` 又会把 `gemini-4-argon-high` 重写成 `gemini-4-argon`。裸 id 不是模型，实测 404/429。
+  - 新增 `foremanModelSlug()`：按目录条目的 efforts 重新拼回 `基础 id + '-' + 强度`；目录里逐字保留的 slug（`claude-opus-5-5-high`、`gpt-oss-120b-medium`）原样使用；目录过期时对 Gemini/Argon 家族补后缀且不重复追加。未指定强度时按 `high → medium → low` 回落，与适配器默认一致。
+  - `Connection` 增加 `model` 字段承载最终实体名，`streamAgyForeman` 不再调用 warmup 的 slug 映射，也不再发 `thinkingConfig`（强度已在实体名里）。
+  - 本机实测：真实 Antigravity 账户、`gemini-4-hydrogen-high`，两轮「请求读证据 → Host 返回带行号的证据 → 返回带引用摘要的 `ready` 裁决」，12 秒通过。覆盖：`tests/agy-foreman-slug.spec.ts` 四个用例；`native-tests/foreman-routes.spec.ts` 新增 `FUSION_FOREMAN_AGY_LIVE=1` 开关的真实审查用例。
+
 ## 1.5.4 — 2026-11-21
 
 - **保存的新工长会在会话的下一个任务生效，不必重开会话。** 组合本身仍然冻结：Lead 与 Sidekick 的线路属于这条会话的身份（Lead 是你选的模型，Sidekick 绑定着持久的 Worker 会话），任务记录、检查点与会话用量都绑定那个摘要。

@@ -3,13 +3,49 @@ import { LlmError, ToolCallId, type GenerateOptions, type StreamChunk } from '@d
 import { agyFetch } from './net.js'
 import { AGY_ENDPOINTS } from './oauth.js'
 import { agyUserAgent } from './quota.js'
-import { toCanonicalWarmupModel } from './warmup.js'
+import type { CatalogEntry } from './models.js'
 
 interface Connection {
   accessToken: string
   project: string
+  /** The exact upstream entity, effort suffix included: see {@link foremanModelSlug}. */
+  model: string
   proxy?: string
   version: string | null
+}
+
+/**
+ * The exact model entity the Cloud Code backend answers for one catalog entry.
+ *
+ * `agy models` lists one slug per effort (`gemini-4-hydrogen-high`, `gemini-3.8-flash-medium`,
+ * `gemini-4-argon-high`); the catalog folds them into a base id plus its efforts and the CLI
+ * re-attaches the choice with `--effort`. A direct inference request has no such switch — the
+ * effort is part of the entity name — so the Foreman call has to put it back. A bare base id
+ * is not a model: `gemini-4-hydrogen` answers 404/429, and `gemini-4-argon` used to be
+ * rewritten by the warmup slug mapper into exactly that bare form.
+ *
+ * Slugs the catalog keeps verbatim carry no effort suffix (`claude-opus-5-5-high`,
+ * `gpt-oss-120b-medium`) and are already exact.
+ */
+export function foremanModelSlug(
+  entry: Pick<CatalogEntry, 'id' | 'efforts'> | undefined,
+  requested: string,
+  effort: string | undefined,
+): string {
+  if (entry === undefined) {
+    // A stale catalog leaves only the base id. The backend still needs the suffix, so derive
+    // it for the Gemini/Argon families — and never double it on an already-suffixed id.
+    if (effort === undefined || !/^(gemini|argon)/i.test(requested) || requested.endsWith(`-${effort}`)) return requested
+    return `${requested}-${effort}`
+  }
+  const efforts = entry.efforts
+  // Verbatim slugs (claude-, gpt-oss-) already name their effort.
+  if (efforts === null || efforts.length === 0) return entry.id
+  // Same preference the adapter applies when a request names no effort, so a Foreman review
+  // and a normal turn on the same route do not quietly run at different effort levels.
+  const chosen = effort !== undefined && efforts.includes(effort) ? effort
+    : ['high', 'medium', 'low'].find(level => efforts.includes(level)) ?? efforts[efforts.length - 1]!
+  return `${entry.id}-${chosen}`
 }
 
 // Use text for the tool protocol too: the upstream receives NO callable tools,
@@ -85,11 +121,8 @@ async function* frames(response: Response, signal?: AbortSignal): AsyncIterable<
 
 export async function* streamAgyForeman(options: GenerateOptions, connection: Connection, fetch = agyFetch): AsyncIterable<StreamChunk> {
   const requestId = randomUUID()
-  const model = toCanonicalWarmupModel(options.model)
+  const model = connection.model
   const isClaude = model.toLowerCase().includes('claude')
-  const effort = options.reasoningEffort
-  const thinkingLevel = effort === 'low' ? 'LOW' : effort === 'medium' ? 'MEDIUM'
-    : effort === 'high' || effort === 'xhigh' || effort === 'max' ? 'HIGH' : undefined
   const body = JSON.stringify({
     project: connection.project,
     model,
@@ -101,7 +134,6 @@ export async function* streamAgyForeman(options: GenerateOptions, connection: Co
       generationConfig: {
         maxOutputTokens: options.maxTokens,
         ...(!isClaude && { responseModalities: ['TEXT'] }),
-        ...(/^gemini-[34][.-]/.test(model) && thinkingLevel && { thinkingConfig: { thinkingLevel } }),
       },
     },
   })

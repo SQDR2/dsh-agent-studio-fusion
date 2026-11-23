@@ -17,6 +17,12 @@ import type { SessionBinding } from '../src/host/bindings.js'
 import { NativeAuxiliaryRequests } from '../src/host/native-auxiliary.js'
 import { NativePlanReviewService } from '../src/host/plan-review.js'
 import { foremanAssessmentSchema } from '../src/plan-review.js'
+import { foremanModelSlug, streamAgyForeman } from '../src/host/agy/foreman.js'
+import { findEntry, ModelCatalog } from '../src/host/agy/models.js'
+import { AccountPoolManager } from '../src/host/agy/pool.js'
+import { QuotaService } from '../src/host/agy/quota.js'
+import { probeProcess } from '../src/host/agy/runner.js'
+import { WarmupService } from '../src/host/agy/warmup.js'
 import { hostPlugin } from './host-plugin.js'
 
 const models = ['gpt-6.2-sol', 'deepseek-v4.1-flash'] as const
@@ -253,3 +259,39 @@ it.skipIf(process.env.FUSION_FOREMAN_ACP_LIVE !== '1')('gets a live Foreman verd
   expect(evidenceReturned, 'Devin ACP Foreman should request and receive the fixture evidence').toBe(true)
   expect(outcome.assessment.inspected).toContainEqual(expect.objectContaining({ path, startLine: 1, endLine: 1, digest: expect.stringMatching(/^[a-f0-9]{64}$/) }))
 }, 120_000)
+
+// Opt-in: a real Antigravity account and real quota. Proves the direct-inference review path
+// end to end — the entity name, the host-mediated evidence protocol and citation verification.
+it.skipIf(process.env.FUSION_FOREMAN_AGY_LIVE !== '1')('gets a live Foreman verdict from Antigravity direct inference', async () => {
+  const bin = process.env.FUSION_FOREMAN_AGY_BIN ?? 'agy'
+  const pool = new AccountPoolManager()
+  const quota = new QuotaService(pool)
+  const warmup = new WarmupService(pool, quota)
+  const account = pool.getAccounts().find(candidate => candidate.enabled && !candidate.authRequired)
+  if (!account) throw new Error('No eligible Antigravity account')
+  const accessToken = await quota.getValidAccessToken(account)
+  const proxy = account.proxyUrl?.trim() || undefined
+  const project = accessToken === null ? '' : await warmup.fetchProjectId(accessToken, proxy)
+  if (accessToken === null || !project) throw new Error('The Antigravity account is not usable (no token or project)')
+
+  const catalog = new ModelCatalog(async (_signal, _accountId) => {
+    const out = await probeProcess(bin, ['models'], 30_000, undefined, process.env, false)
+    if (out.code !== 0 && out.stdout.trim() === '') throw new Error('agy models failed: ' + out.stderrTail.slice(-200))
+    return { stdout: out.stdout, stderr: out.stderrTail }
+  }, [], 300_000)
+  await catalog.forceRefresh()
+  const entry = findEntry(catalog.get(undefined), 'gemini-4-hydrogen')
+  // Discovery has to describe the folded base id, or the suffix below is a guess.
+  expect(entry?.efforts ?? []).toContain('high')
+  const model = foremanModelSlug(entry, 'gemini-4-hydrogen', 'high')
+  expect(model).toBe('gemini-4-hydrogen-high')
+
+  const ctx = { llm: { stream: (request: Parameters<typeof streamAgyForeman>[0]) =>
+    streamAgyForeman(request, { accessToken, project, model, proxy, version: null }) } } as unknown as Context
+  const { outcome, evidenceReturned } = await runReview(ctx, 'gemini-4-hydrogen', 'antigravity')
+  if (outcome.kind === 'unavailable') throw new Error(outcome.reason)
+  expect(evidenceReturned, 'the Antigravity Foreman should request and receive the fixture evidence').toBe(true)
+  expect(outcome.assessment.inspected).toContainEqual(expect.objectContaining({
+    path, startLine: 1, endLine: 1, digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+  }))
+}, 180_000)

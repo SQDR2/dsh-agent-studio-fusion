@@ -246,7 +246,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
     const bodies: Record<string, unknown>[] = []
     const replies = ['{"foremanTool":{"name":"read","arguments":{"file_path":"index.ts"}}}', '{"verdict":"ready"}']
     const { adapter, store, runs, argsFile } = makeAdapter({ mcpBridge: true }, request => streamAgyForeman(
-      request, { accessToken: 'fake', project: 'test-project', version: null },
+      request, { accessToken: 'fake', project: 'test-project', model: 'gemini-4-hydrogen-high', version: null },
       async (url, init) => {
         expect(url).toMatch(/streamGenerateContent\?alt=sse$/)
         bodies.push(JSON.parse(String(init?.body)))
@@ -272,7 +272,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
       expect(second.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
       expect(bodies).toHaveLength(2)
       for (const body of bodies) {
-        expect(body).toMatchObject({ project: 'test-project', model: 'gemini-4-hydrogen' })
+        expect(body).toMatchObject({ project: 'test-project', model: 'gemini-4-hydrogen-high' })
         expect(body.request).not.toHaveProperty('tools')
         expect(body.request).not.toHaveProperty('toolConfig')
         expect(JSON.stringify(body)).not.toContain(sessionId)
@@ -297,7 +297,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
       controller.close()
     } }))
     const chunks = await collect(streamAgyForeman(options([user('audit')]),
-      { accessToken: 'fake', project: 'test-project', version: null }, async () => response))
+      { accessToken: 'fake', project: 'test-project', model: 'gemini-4-hydrogen-high', version: null }, async () => response))
     expect(chunks).toContainEqual({ type: 'block-end', index: 1, block: { type: 'text', text: '{"证据":true}' } })
     expect(JSON.stringify(chunks)).not.toContain('private reasoning')
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
@@ -308,7 +308,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
     const reason = new Error('review deadline')
     let cancelled: unknown
     const request = options([user('audit')], { signal: aborter.signal })
-    const pending = collect(streamAgyForeman(request, { accessToken: 'fake', project: 'test-project', version: null }, async () => {
+    const pending = collect(streamAgyForeman(request, { accessToken: 'fake', project: 'test-project', model: 'gemini-4-hydrogen-high', version: null }, async () => {
       const response = new Response(new ReadableStream({
         start() { setTimeout(() => aborter.abort(reason), 0) },
         cancel(value) { cancelled = value; return new Promise(() => {}) },
@@ -322,7 +322,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
   it('reports an upstream rejection without waiting for the error body to close', async () => {
     let cancelled = false
     const request = options([user('audit')])
-    const connection = { accessToken: 'fake', project: 'test-project', version: null }
+    const connection = { accessToken: 'fake', project: 'test-project', model: 'gemini-4-hydrogen-high', version: null }
     await expect(collect(streamAgyForeman(request, connection, async () => {
       return new Response(new ReadableStream({ cancel() { cancelled = true; return new Promise(() => {}) } }), { status: 429 })
     }))).rejects.toThrow('HTTP 429')
@@ -331,7 +331,7 @@ describe('offline AGY process integration (fixture child, real adapter, real mir
 
   it('fails closed if direct inference returns a native tool call or a rate limit', async () => {
     const request = options([user('audit')], { model: 'gemini-4-hydrogen', system: FOREMAN_SYSTEM_PROMPT })
-    const connection = { accessToken: 'fake', project: 'test-project', version: null }
+    const connection = { accessToken: 'fake', project: 'test-project', model: 'gemini-4-hydrogen-high', version: null }
     const malformed = async () => new Response('data: ' + JSON.stringify({ candidates: [{ finishReason: 'STOP', content: {
       parts: [{ functionCall: { name: 'bash', args: { command: 'echo unexpected' } } }],
     } }] }) + '\n\n')

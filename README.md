@@ -95,7 +95,7 @@ Lead 亲自读代码 / 跑命令形成判断 → 定稿计划
 
 **改设置什么时候生效.** 组合本身是冻结的：一条会话一旦选定组合，Lead、Sidekick 和提示词就固定下来，任务记录、检查点与会话用量都绑定这个摘要。工长不算这份身份——它不持有会话、每次审查都带明确线路——所以保存新工长后，这条会话的**下一个任务**就会用它；当前任务里等待决定的候选仍用 `/fusion foreman-model` 指定。
 
-**选型与验证。** 本机 `gz/gpt-6.2-sol` 已通过真实网关的最小工长验收；`gz/deepseek-v4.1-flash` 有实际审查成功记录，但最近的同类验收曾中止，优先用 GPT。需要复测时，可显式开启 [工长线路验收](native-tests/foreman-routes.spec.ts) 的 `FUSION_FOREMAN_LIVE=1`，并从受控环境提供 `FUSION_FOREMAN_GATEWAY_URL` 和 `GZ_API_KEY`。验收只发送合成候选与临时证据，不派工。`devin/*` 走 ACP 时也已就绪（本机实测通过），但每次审查都会开一个隔离的空目录会话并计入该账户用量。
+**选型与验证。** 本机 `gz/gpt-6.2-sol` 已通过真实网关的最小工长验收；`gz/deepseek-v4.1-flash` 有实际审查成功记录，但最近的同类验收曾中止，优先用 GPT。需要复测时，可显式开启 [工长线路验收](native-tests/foreman-routes.spec.ts) 的 `FUSION_FOREMAN_LIVE=1`，并从受控环境提供 `FUSION_FOREMAN_GATEWAY_URL` 和 `GZ_API_KEY`。验收只发送合成候选与临时证据，不派工。`devin/*` 走 ACP 时也已就绪（本机实测通过），但每次审查都会开一个隔离的空目录会话并计入该账户用量。Antigravity 的 `gemini-4-hydrogen` 同样已本机实测通过：后端按推理强度发布实体（`gemini-4-hydrogen-high`），Fusion 会按目录里的 efforts 拼回该实体名，裸基础 id 不会被当作模型发送。
 
 ## 命令与工具
 

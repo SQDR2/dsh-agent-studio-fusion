@@ -928,12 +928,14 @@ describe('NativePlanReviewService execution and fail-open behavior', () => {
     const route = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'high' }
     let calls = 0
     const { service } = makeService(options => streamAgyForeman(options,
-      { accessToken: 'fixture', project: 'fixture', version: null },
+      { accessToken: 'fixture', project: 'fixture', model: 'gemini-4-hydrogen-high', version: null },
       async (_url, init) => {
         const request = JSON.parse(String(init?.body))
-        expect(request.model).toBe(route.model)
+        // The blocked defect: the backend answers only for the effort-suffixed entity, and a
+        // bare base id (or an argon one the warmup mapper rewrote) is not a model.
+        expect(request.model).toBe('gemini-4-hydrogen-high')
         expect(request.request).not.toHaveProperty('tools')
-        expect(request.request.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' })
+        expect(request.request.generationConfig).not.toHaveProperty('thinkingConfig')
         const transcript = JSON.parse(request.request.contents[0].parts[0].text)
         const payload = calls++ === 0 ? { foremanTool: { name: 'read', arguments: {
           file_path: 'src/plan-review.ts', offset: 1, limit: 2,

@@ -25,7 +25,7 @@ import { agyCommandDefinition } from './commands.js'
 import { writeDoctorReport } from './diagnostics.js'
 import { defineAgyMirrorTool } from './mirror-tool.js'
 import type { ToolExecution, PreToolDecision } from '@deepseek-ai/dsh-tools'
-import { ModelCatalog, sanitizeCatalogEntries } from './models.js'
+import { findEntry, ModelCatalog, sanitizeCatalogEntries } from './models.js'
 import { RunRegistry } from './recording.js'
 import { MIN_AGY_VERSION, compareVersions, ensureIsolatedKeychain, isolatedHomeEnv, openAccountTerminal, parseVersion, probeProcess, proxyEnvFor, purgeStaleIsolatedKeychain, repairMacSystemKeychain, resolveAgyBin } from './runner.js'
 import { SessionStore } from './sessions.js'
@@ -33,7 +33,7 @@ import { AccountPoolManager } from './pool.js'
 import { PoolAuthFlow } from './pool-auth.js'
 import { QuotaService } from './quota.js'
 import { WarmupService, type WarmupResult } from './warmup.js'
-import { streamAgyForeman } from './foreman.js'
+import { foremanModelSlug, streamAgyForeman } from './foreman.js'
 import { detectSystemProxy } from './wincred.js'
 import { resolvePrimaryCredential, findDuplicateCredentialIdentities } from './credential-slot.js'
 import { homedir } from 'node:os'
@@ -341,7 +341,11 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
       const proxy = account.proxyUrl?.trim() || getConfig().proxyUrl || detectSystemProxy() || undefined
       const project = await warmup.fetchProjectId(accessToken, proxy, options.signal)
       if (!project) throw new Error('Could not resolve the Antigravity Foreman project for this account')
-      yield* streamAgyForeman(options, { accessToken, project, proxy, version: version() })
+      // `options.model` is the catalog base id; the backend wants the effort-suffixed entity.
+      const entry = findEntry(catalog.get(account.id), options.model)
+      const model = foremanModelSlug(entry, options.model,
+        options.reasoningEffort === undefined ? undefined : String(options.reasoningEffort))
+      yield* streamAgyForeman(options, { accessToken, project, model, proxy, version: version() })
     },
     log,
     runs,
