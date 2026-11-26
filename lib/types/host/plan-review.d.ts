@@ -40,6 +40,17 @@ export declare const FOREMAN_FINAL_ANSWER_RESERVE_MS = 180000;
  */
 export declare const FOREMAN_FINAL_ANSWER_INSTRUCTION: string;
 /**
+ * The instruction that turns "your answer did not parse" into "write it again, correctly".
+ *
+ * This is the only repair a review gets, and it is deliberately narrow: it names the validation
+ * error the Host produced, asks for the same assessment rather than a second one, and takes away
+ * the tools so the turn can only be the corrected JSON. Content is not reopened — a finding the
+ * reviewer already wrote stays a finding — so an operator debugging a plan sees the same audit
+ * with its nesting fixed, and a reviewer cannot use the repair to change its mind about a verdict
+ * the Lead has already read.
+ */
+export declare function foremanRepairInstruction(reason: string): string;
+/**
  * The window a review gets before it has shown any work.
  *
  * A review used to be one model call, so one wall clock measured it fairly. It is now a tool

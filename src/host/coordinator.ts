@@ -12,7 +12,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { AuthorityAction, Digest, ExplorationReport, ForemanAssessment, ForemanDisposition, ForemanFinding, FusionEvent, PairProfile, PhysicalRoute, PlanReviewCandidate, PlanReviewCheckDefinition, PlanReviewRecord, RequirementCoverage, Role, RuntimeHandle, TaskId, WorkerReport, WorkOrder } from '../contracts.js'
 import { EpochId, OperationId, PUBLICATION_PROHIBITION, SessionId, SnapshotId, TaskId as asTaskId, WorkOrderId } from '../contracts.js'
-import { candidateDigest, semanticCandidateProjection, assertValidPlanReviewCandidate, lintPlanReviewCandidate, collectForemanFindings, foremanAssessmentSchema, planReviewGateDecision, FOREMAN_MAX_REVIEW_ROUNDS, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
+import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanUnavailableIsRetryable, candidateDigest, planDrift, semanticCandidateProjection, assertValidPlanReviewCandidate, lintPlanReviewCandidate, collectForemanFindings, foremanAssessmentSchema, planReviewGateDecision, FOREMAN_MAX_REVIEW_ROUNDS, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
 import { NativePlanReviewService } from './plan-review.js'
 import { PlanReviewJobs, planReviewJobs, type PlanReviewJob } from './plan-review-jobs.js'
 import { digestOf } from '../digest.js'
@@ -126,7 +126,21 @@ interface ForemanRecovery {
 }
 interface ExplorationGrant { commandId: string; scope: string; used?: true }
 interface PlanningDiscussion { openedAt: number; finalizedAt?: number }
-interface FrozenPlanInput { sourceSeq: number; args: DelegateInput; mode: 'text' | 'implement' }
+/**
+ * What a review was given, so `fusion_resume_plan` can hand it back without the model
+ * reproducing it.
+ *
+ * `candidate` is the exact object the reviewer audited. Storing the arguments alone was enough
+ * while every input was frozen, but the candidate is rebuilt from the live workspace, so the
+ * saved body is what lets a retry tell "the plan changed" from "the code moved" (see
+ * {@link planDrift}). Documents written by older versions have no `candidate`.
+ */
+interface FrozenPlanInput {
+  sourceSeq: number
+  args: DelegateInput
+  mode: 'text' | 'implement'
+  candidate?: PlanReviewCandidate
+}
 const FOREMAN_BLOCKED = 'Foreman review unavailable; Sidekick dispatch is blocked. Ask the user to use /fusion foreman-retry, /fusion foreman-model <provider/model>, or /fusion foreman-skip <reason>. Then call fusion_resume_plan for the exact saved plan.'
 
 /**
@@ -628,7 +642,8 @@ export class FusionCoordinator {
       // must not read it as the Worker's own next dispatch: `assertReady` answers with the
       // post-submit refusal, which landed on the very card that reports the submission and
       // ended the Worker turn as `blocked` (session-a1899929).
-      if (!this.#isTransportReplay(exec, owner.binding, owner.role)) {
+      const replayed = this.#isTransportReplay(exec, owner.binding, owner.role)
+      if (!replayed) {
         // A gated Lead may still read; only effects are closed, so pass that through.
         const readOnly = this.#readOnlyDispatch(exec, owner.role)
         try { this.#assertScope(exec.agent, readOnly) } catch (error) {
@@ -637,9 +652,16 @@ export class FusionCoordinator {
         }
       }
       const cwd = exec.agent.session.header.cwd
+      // A transport replay is presentation, not an effect: the route already executed the
+      // real call inside its own loop, and this Host never sees that call. Holding the write
+      // lease against the replay cannot stop that write, but it did refuse every Lead tool
+      // card — including `fusion_read_state`, `fusion_wait` and read-only shell commands —
+      // while the Sidekick ran (session-977ccd80: the Lead could neither observe the Worker
+      // nor wait for its report, and the turn ended `blocked`). The inner Fusion tools that DO
+      // pass through this Host are still guarded under their own names.
       return workspaceWriterDenial({
         fusionOwned: true,
-        exempt: isRead(exec) || FUSION_TOOLS.has(exec.name) || exec.name === 'run_code',
+        exempt: replayed || isRead(exec) || FUSION_TOOLS.has(exec.name) || exec.name === 'run_code',
         cwd,
         leaseHolder: cwd ? this.leases.current(cwd)?.holder : undefined,
         agentId: SessionId(exec.agent.id),
@@ -1264,19 +1286,44 @@ export class FusionCoordinator {
       const assessment = record.assessment!
       const findings = collectForemanFindings(assessment)
       const blocking = findings.filter(finding => finding.severity === 'blocking-concern').length
-      const verdict = assessment.verdict === 'ready'
-        ? bi('无异议，可以派工', 'ready — the plan may be dispatched')
-        : bi(`${findings.length} 条意见需要处理`, `${findings.length} finding(s) need an answer`)
       const reviewer = `${record.route.provider}/${record.route.model}`
+      /**
+       * The two verdicts need opposite instructions, and telling the Lead the wrong one costs a
+       * whole turn: `fusion_resume_plan` replays the reviewed candidate, so on `concerns` it can
+       * only hand the same findings back — the Lead then has to answer them in a second call.
+       * Only an approval is resumed; a concern is answered, and answering it is what requests
+       * the next round from the same call.
+       */
+      const text = assessment.verdict === 'ready'
+        ? bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：无异议，可以派工。调用 fusion_resume_plan 复用这份定稿计划派工，不要重新提交新的候选。`,
+          `The plan review finished (round ${record.round}, ${reviewer}): ready — the plan may be dispatched. Call fusion_resume_plan to dispatch the exact finalized plan; do not submit a new candidate.`)
+        : bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：${findings.length} 条意见需要处理${blocking ? `，其中 ${blocking} 条阻断` : ''}。`
+          + '用 fusion_delegate 提交修订后的候选并附 foremanDispositions：阻断意见只能 accepted（同时改计划），warning 可以 accepted 也可以 overridden 并说明理由。'
+          + '下一次审查由这次调用直接发起，不需要额外命令。',
+          `The plan review finished (round ${record.round}, ${reviewer}): ${findings.length} finding(s) need an answer${blocking ? `, ${blocking} blocking` : ''}. `
+          + 'Submit the revised candidate through fusion_delegate with foremanDispositions: a blocking finding can only be accepted (and the plan changed with it); a warning may be accepted or overridden with a reason. '
+          + 'The next review round is requested by that same call — no extra command is needed.')
       const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice',
         summary: bi('工长审查完成', 'The plan review finished') },
-        content: [{ type: 'text', text: bi(
-          `工长审查完成（第 ${record.round} 轮，${reviewer}）：${verdict}${blocking ? `，其中 ${blocking} 条阻断` : ''}。调用 fusion_resume_plan 复用这份定稿计划；不要重新提交新的候选。`,
-          `The plan review finished (round ${record.round}, ${reviewer}): ${verdict}${blocking ? `, ${blocking} blocking` : ''}. Call fusion_resume_plan to reuse the exact finalized plan; do not submit a new candidate.`) }] })
+        content: [{ type: 'text', text }] })
       agent.send(message, 'next-turn', true)
       this.store.writeDocument(id, 0, { schemaVersion: 1, taskId: binding.taskId,
         candidateDigest: record.candidateDigest, round: record.round })
     } catch (error) { this.ctx.logger.warn(`[dsh-fusion] plan-review verdict notice failed: ${String(error)}`) }
+  }
+
+  /**
+   * How many recorded restarts have already been resumed for this exact round.
+   *
+   * Counted from the ledger rather than kept in memory, because the thing being bounded is a
+   * crash loop: an in-process counter would reset with every crash and never bound anything. A
+   * resumed attempt leaves a second `unavailable` record for the same round (or an assessment),
+   * so counting those records is counting the attempts.
+   */
+  #interruptedResumes(reviews: readonly PlanReviewRecord[], record: PlanReviewRecord): number {
+    return reviews.filter(item => item.candidateDigest === record.candidateDigest
+      && item.round === record.round && item.outcome === 'unavailable'
+      && item.unavailableReason === 'interrupted plan review').length
   }
 
   /** Whether a task waits on human inspection of interrupted effects rather than on a pause. */
@@ -2340,9 +2387,18 @@ export class FusionCoordinator {
   /** Authorize the next attempt or bypass of exactly the failed candidate and round. */
   authorizeForemanRecovery(agent: Agent, commandId: string, action: 'retry' | 'skip', options: { route?: PhysicalRoute; note?: string } = {}): void {
     const binding = this.#binding(agent, 'lead'), state = this.state(binding.taskId), failure = state.latestPlanReview
+    /**
+     * The loop ends in the user's hands in three places: no verdict at all, a plan that has spent
+     * its rounds, and a task that has spent its review budget. All three are skippable, because
+     * none of them can continue without a person's decision about scope; a review with a round
+     * still to run is not, because answering it is cheaper than skipping it.
+     */
+    const exhausted = failure?.outcome === 'assessment' && failure.assessment?.verdict === 'concerns'
+      && (failure.round >= FOREMAN_MAX_REVIEW_ROUNDS || (state.planReviews?.length ?? 0) >= FOREMAN_MAX_PLAN_REVIEWS)
+    const skippable = failure?.outcome === 'unavailable' || (action === 'skip' && exhausted)
     if (agent.status !== 'idle' || !commandId || !binding.profile.foreman || state.control.mode !== 'running'
       || state.control.recovering || state.control.outcomeUnknown || state.pendingPlanReview
-      || failure?.outcome !== 'unavailable' || state.currentWorkOrder && state.currentWorkOrder.mode !== 'explore') {
+      || !skippable || state.currentWorkOrder && state.currentWorkOrder.mode !== 'explore') {
       throw new Error('No idle, undispatched candidate is waiting for a Foreman decision in this task.')
     }
     if (action === 'skip' && !options.note?.trim()) throw new Error('Provide a reason to explicitly skip this failed plan review.')
@@ -2366,10 +2422,28 @@ export class FusionCoordinator {
     const saved = this.store.readDocument(`foreman-input:${binding.taskId}:${source.workOrderId}`)?.value as FrozenPlanInput | undefined
     if (!saved) throw new Error('This older review did not save its plan input. Submit the original candidate through fusion_delegate.')
     const { foremanDispositions: _resolved, ...args } = saved.args
-    return this.delegate(agent, args, exec, saved.mode, source.candidateDigest)
+    // The saved body is passed so a digest mismatch can be diagnosed: same plan on a moved
+    // workspace is resumed, a changed plan is refused by name.
+    return this.delegate(agent, args, exec, saved.mode, source.candidateDigest, {
+      ...(saved.candidate === undefined ? {} : { candidate: saved.candidate }),
+      round: source.round,
+      sourceSeq: saved.sourceSeq,
+    })
   }
 
-  async delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode: 'explore' | 'implement' | 'text' = 'implement', expectedDigest?: Digest): Promise<string> {
+  async delegate(
+    agent: Agent,
+    args: DelegateInput,
+    exec: ToolRunContext,
+    mode: 'explore' | 'implement' | 'text' = 'implement',
+    expectedDigest?: Digest,
+    /**
+     * What the review was given, when this call resumes it: the candidate itself when the
+     * document stored it, the round it was in, and the user message the plan was written
+     * against (the only plan input not carried in `args`).
+     */
+    frozenReview?: { candidate?: PlanReviewCandidate; round: number; sourceSeq: number },
+  ): Promise<string> {
     const binding = await this.#readyBinding(agent, 'lead', exec.signal)
     const priorState = this.state(binding.taskId)
     const explorationGrantRow = mode === 'explore' ? this.store.readDocument(`explore-grant:${binding.taskId}`) : undefined
@@ -2484,8 +2558,29 @@ export class FusionCoordinator {
     }
     order.candidateDigest = candidateDigest(candidate)
     assertValidPlanReviewCandidate(candidate)
+    /**
+     * The round a rebinding keeps: set when the saved plan is unchanged and only its workspace
+     * binding moved, so the same plan is re-reviewed against the code in hand under the round it
+     * was already in — a workspace change is not a fresh review budget.
+     */
+    let reboundRound: number | undefined
     if (expectedDigest && order.candidateDigest !== expectedDigest) {
-      throw new Error('The original candidate no longer matches current requirements or workspace evidence; it cannot be retried or dispatched under the previous decision.')
+      if (frozenReview === undefined) {
+        throw new Error('The original candidate no longer matches current requirements or workspace evidence; it cannot be retried or dispatched under the previous decision. Re-submit the plan through fusion_delegate so the current one is reviewed.')
+      }
+      // Documents written before the candidate was stored still resume: the plan is the saved
+      // `args` replayed verbatim, so the user's words are the only plan input that can have
+      // changed, and the saved source sequence says whether they did.
+      const drift = frozenReview.candidate === undefined
+        ? (source.seq === frozenReview.sourceSeq ? [] : ['userMessages'])
+        : planDrift(frozenReview.candidate, candidate)
+      if (drift.length > 0) {
+        // The plan itself moved, so this is not the candidate that was audited. Name what
+        // changed: the Lead can act on "brief" or "checkDefinitions"; it cannot act on a digest.
+        throw new Error(`The saved plan is not the candidate that was reviewed: ${drift.join(', ')} changed since then. `
+          + 'Submit the revised plan through fusion_delegate so the change goes through its own review round.')
+      }
+      reboundRound = frozenReview.round
     }
 
     if (priorState.pendingPlanReview) {
@@ -2527,17 +2622,74 @@ export class FusionCoordinator {
       // request, without appending a second `plan-review/requested` for the same round.
     }
 
+    /**
+     * The user's skip: the plan dispatches with the recorded findings instead of asking for a
+     * review the loop cannot run, or for a new plan that would discard the audit and start the
+     * same cycle again.
+     */
+    const capRecovery = this.store.readDocument(`foreman-recovery:${binding.taskId}`)?.value as ForemanRecovery | undefined
+    const capReview = this.state(binding.taskId).latestPlanReview
+    /**
+     * A recorded skip is the user's decision about one exact review, and it stays binding.
+     *
+     * The bound is checked when the command is recorded, not here: re-checking it would drop a
+     * decision the user already made — the case of this upgrade, where a skip recorded against a
+     * three-round bound must still release the plan now that the bound is six. What is checked
+     * here is identity: the skip names this review, this candidate, and no newer review exists.
+     */
+    const capSkip = capRecovery?.action === 'skip' && mode !== 'explore'
+      && capReview?.outcome === 'assessment' && capReview.assessment?.verdict === 'concerns'
+      && capRecovery.failureWorkOrderId === capReview.workOrderId
+      && capRecovery.candidateDigest === capReview.candidateDigest
+      // The plan being released is either byte-identical to the reviewed one, or the same plan on
+      // a moved workspace (`reboundRound`, which is set only when nothing but the snapshot and
+      // evidence differ). A skip the user already made must not be voided by an unrelated commit.
+      && (capReview.candidateDigest === order.candidateDigest || reboundRound !== undefined)
+    if (capSkip && !this.state(binding.taskId).planReviewSkips?.some(skip => skip.failureWorkOrderId === capReview!.workOrderId)) {
+      // Once: a second delegate on the same released plan must not append the decision twice,
+      // and the reducer refuses a duplicate, which would look like a new failure instead of the
+      // dispatch that already has the user's answer.
+      this.append(binding.taskId, 'plan-review/skip-authorized', {
+        candidateDigest: capReview!.candidateDigest, round: capReview!.round,
+        failureWorkOrderId: capReview!.workOrderId, commandId: capRecovery!.commandId, reason: capRecovery!.note!,
+      })
+    }
+
     // An authorized read-only survey gathers inputs; it is not a finalized plan.
-    // Every finalized implementation or text candidate goes through the configured gate.
-    if (binding.profile.foreman && mode !== 'explore') {
+    // Every finalized implementation or text candidate goes through the configured gate — except
+    // the candidate the user just released from a capped review, whose open findings the skip
+    // above records.
+    if (binding.profile.foreman && mode !== 'explore' && !capSkip) {
       const currentState = this.state(binding.taskId)
       const reviews = currentState.planReviews ?? []
       const resolutions = currentState.planReviewResolutions ?? []
       const recovery = this.store.readDocument(`foreman-recovery:${binding.taskId}`)?.value as ForemanRecovery | undefined
       const latest = currentState.latestPlanReview
-      const frozen = { sourceSeq: source.seq, args, mode } satisfies FrozenPlanInput
+      const frozen = { sourceSeq: source.seq, args, mode, candidate } satisfies FrozenPlanInput
       const blocked = (reason?: string) => `${FOREMAN_BLOCKED} ${reason ?? ''}`.trimEnd()
-      if (latest?.outcome === 'unavailable' && latest.candidateDigest !== order.candidateDigest
+      /**
+       * The task-level bound: rounds bound one plan, this bounds the task.
+       *
+       * A Lead whose finding is blocking may write a new plan instead of repairing the one it
+       * has, which starts a fresh round count — so a task can spend reviews indefinitely while
+       * every individual plan looks reasonable. When the task has spent its budget the Host
+       * stops asking, and the sentence names what is still objected to: that is the decision the
+       * user makes, not one the loop can keep making for them.
+       */
+      const spentReviews = reviews.length
+      if (spentReviews >= FOREMAN_MAX_PLAN_REVIEWS) {
+        const open = latest?.outcome === 'assessment' && latest.assessment?.verdict === 'concerns'
+          ? collectForemanFindings(latest.assessment).map(finding => `- [${finding.id}] (${finding.severity}): ${finding.message}`)
+          : []
+        return blocked(`This task has already spent ${spentReviews} plan reviews without an approved plan, which is the `
+          + `Host's bound of ${FOREMAN_MAX_PLAN_REVIEWS}. Do not submit another plan: ask the user how to narrow the work so `
+          + 'the audit can pass, or approve dispatch with /fusion foreman-skip <reason>.'
+          + (open.length ? ` The latest audit still objects to:\n${open.join('\n')}` : ''))
+      }
+      // A rebound retry is the same plan on a moved workspace: the failed review's digest no
+      // longer matches, but the plan was never changed, so the "new user request supersedes it"
+      // guard does not apply — there is nothing to supersede.
+      if (reboundRound === undefined && latest?.outcome === 'unavailable' && latest.candidateDigest !== order.candidateDigest
         && !currentState.planReviewSkips?.some(skip => skip.failureWorkOrderId === latest.workOrderId)) {
         // A new genuine user request can supersede the failed draft. Rewording the plan
         // or repeatedly pressing the tool on the same request is not a retry grant.
@@ -2561,14 +2713,36 @@ export class FusionCoordinator {
         const record = reviews.findLast(r => r.candidateDigest === order.candidateDigest && r.round === decision.round)!
         const skipped = currentState.planReviewSkips?.some(skip => skip.failureWorkOrderId === record.workOrderId)
         if (!skipped) {
-          if (recovery?.failureWorkOrderId !== record.workOrderId || recovery.candidateDigest !== order.candidateDigest || recovery.round !== record.round) {
-            return blocked(record.unavailableReason)
-          }
-          if (recovery.action === 'skip') {
+          /**
+           * A restart is not a verdict, so it is not a reason to ask the user for a command.
+           *
+           * When the Host stops mid-review the request stays in the ledger and the model never
+           * answered; the plan is exactly as unaudited as before, which is what the resume path
+           * is for. Re-dispatching it here is the same review under the same round, and it is
+           * bounded so a crash loop cannot spend the task's budget: after
+           * {@link FOREMAN_INTERRUPTED_RETRIES} the hold stands and the user is asked.
+           */
+          const interrupted = record.unavailableReason === 'interrupted plan review'
+            && this.#interruptedResumes(reviews, record) < FOREMAN_INTERRUPTED_RETRIES
+          const granted = recovery?.failureWorkOrderId === record.workOrderId
+            && recovery.candidateDigest === order.candidateDigest && recovery.round === record.round
+          if (!interrupted && !granted) return blocked(record.unavailableReason)
+          /**
+           * The auto-resume records itself as a retry so the ledger stays coherent: the reducer
+           * accepts a second request for a round only as a retry of an unavailable record, and
+           * the command identity is what names it. `auto:` marks it as the Host's own decision
+           * rather than a `/fusion foreman-retry` the user typed, which is what it is.
+           */
+          const resume = granted ? recovery! : {
+            failureWorkOrderId: record.workOrderId, candidateDigest: record.candidateDigest,
+            round: record.round, action: 'retry' as const,
+            commandId: `auto-resume:${record.workOrderId}:${this.#interruptedResumes(reviews, record) + 1}`,
+          } satisfies ForemanRecovery
+          if (granted && recovery!.action === 'skip') {
             this.append(binding.taskId, 'plan-review/skip-authorized', { candidateDigest: record.candidateDigest,
               round: record.round, failureWorkOrderId: record.workOrderId, commandId: recovery.commandId, reason: recovery.note! })
           } else {
-            const outcome = await this.#runPlanReview(agent, binding, candidate, record.round, exec.signal, recovery, frozen, args.block !== true)
+            const outcome = await this.#runPlanReview(agent, binding, candidate, record.round, exec.signal, resume, frozen, args.block !== true)
             if (outcome.kind === 'dispatched') return reviewDispatchedReply(outcome.round, outcome.route)
             if (outcome.kind === 'concerns') return formatForemanConcerns(outcome.assessment, record.round)
             if (outcome.kind === 'unavailable') return blocked(outcome.reason)
@@ -2676,8 +2850,9 @@ export class FusionCoordinator {
           // `decision.round` is 2 exactly when an accepted round-1 resolution revised the
           // plan into this candidate and the process stopped before requesting round 2.
           // Re-running round 1 would ask the answered findings again and spend a third
-          // model call on a two-call budget.
-          const round = decision.round
+          // model call on a two-call budget. A rebound keeps its own round for the same
+          // reason: the plan was reviewed for that many rounds already.
+          const round = reboundRound ?? decision.round
           const outcome = await this.#runPlanReview(agent, binding, candidate, round, exec.signal, undefined, frozen, args.block !== true)
           if (outcome.kind === 'dispatched') return reviewDispatchedReply(outcome.round, outcome.route)
           if (outcome.kind === 'concerns') {
@@ -2861,7 +3036,8 @@ export class FusionCoordinator {
     const priorReview = currentState.planReviews?.findLast(
       r => r.candidateDigest === candidate.order.candidateDigest && r.round === round,
     )
-    if (priorReview && recovery?.failureWorkOrderId !== priorReview.workOrderId) {
+    if (priorReview && recovery?.failureWorkOrderId !== priorReview.workOrderId
+      && priorReview.unavailableReason !== 'interrupted plan review') {
       if (priorReview.outcome === 'assessment' && priorReview.assessment) {
         return { kind: priorReview.assessment.verdict, assessment: priorReview.assessment }
       }
@@ -2920,26 +3096,50 @@ export class FusionCoordinator {
     const startedAt = Date.now()
     let actualRoute = route
     let outcome: PlanReviewOutcome
-    try {
-      const backup = binding.profile.lead
-      // Only reuse a configured model route, never an external agent with its own tools.
-      const fallback = (backup.provider !== route.provider || backup.model !== route.model)
-        && !routeTransportName(backup.provider) && !this.options.acpRoutes?.().has(backup.provider)
-        && !this.state(binding.taskId).pendingPlanReview?.fallbackUsed ? {
-          route: backup,
-          onStart: () => {
-            this.append(binding.taskId, 'plan-review/fallback', {
-              workOrderId: candidate.order.id, candidateDigest: candidate.order.candidateDigest!, round, route: backup,
-            })
-            actualRoute = backup
-          },
-        } : undefined
-      const service = this.options.planReview
-        ? this.options.planReview(agent, reviewBinding)
-        : new NativePlanReviewService(this.ctx, agent, reviewBinding, this.#auxiliary, undefined, fallback)
-      outcome = await service.review(candidate, signal)
-    } catch (error) {
-      outcome = { kind: 'unavailable', reason: `Foreman review failed: ${error instanceof Error ? error.message : String(error)}` }
+    /**
+     * One attempt is not a review.
+     *
+     * A route that answers with something unusable — a key in the wrong place, a citation past
+     * the end of a file, a stream that went quiet, a transport reset — has not decided anything
+     * about the plan. Asking again is what a human used to do with `/fusion foreman-retry`, and
+     * it is the Host's job: the audit was already requested, so re-asking it costs one model
+     * call instead of a user turn, a re-plan and the rounds that follow. The retry keeps the
+     * round, the candidate and the route, and stops at a reason that would fail identically
+     * (no model configured, no quota, output budget too small) — see
+     * {@link foremanUnavailableIsRetryable}.
+     */
+    let attempt = 0
+    for (;;) {
+      attempt++
+      try {
+        const backup = binding.profile.lead
+        // Only reuse a configured model route, never an external agent with its own tools.
+        const fallback = (backup.provider !== route.provider || backup.model !== route.model)
+          && !routeTransportName(backup.provider) && !this.options.acpRoutes?.().has(backup.provider)
+          && !this.state(binding.taskId).pendingPlanReview?.fallbackUsed ? {
+            route: backup,
+            onStart: () => {
+              this.append(binding.taskId, 'plan-review/fallback', {
+                workOrderId: candidate.order.id, candidateDigest: candidate.order.candidateDigest!, round, route: backup,
+              })
+              actualRoute = backup
+            },
+          } : undefined
+        const service = this.options.planReview
+          ? this.options.planReview(agent, reviewBinding)
+          : new NativePlanReviewService(this.ctx, agent, reviewBinding, this.#auxiliary, undefined, fallback)
+        outcome = await service.review(candidate, signal)
+      } catch (error) {
+        outcome = { kind: 'unavailable', reason: `Foreman review failed: ${error instanceof Error ? error.message : String(error)}` }
+      }
+      if (outcome.kind !== 'unavailable' || signal?.aborted || attempt > FOREMAN_AUTO_RETRIES) break
+      if (!foremanUnavailableIsRetryable(outcome.reason)) break
+      this.ctx.logger.info(`[dsh-fusion] plan review round ${round} produced no verdict (${outcome.reason}); re-asking (attempt ${attempt + 1})`)
+    }
+    if (outcome.kind === 'unavailable' && attempt > 1) {
+      // Say how hard the Host tried: the Lead should not spend a user turn on "retry" when the
+      // answer to that is already in this sentence.
+      outcome = { kind: 'unavailable', reason: `${outcome.reason} (the Host re-asked this route ${attempt - 1} time(s); the same answer came back)` }
     }
     this.#recordPlanReviewOutcome(agent, binding, candidate, round, actualRoute, requestedAt, outcome, Date.now() - startedAt, announce)
     return outcome

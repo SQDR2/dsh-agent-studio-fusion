@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -7,7 +7,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ForemanAssessment, PlanReviewCandidate, PlanReviewCheckDefinition, PlanReviewRecord, RequirementCoverage, WorkOrder } from '../src/contracts.js'
 import { OperationId, SessionId, SnapshotId, TaskId, WorkOrderId } from '../src/contracts.js'
-import { assertValidPlanReviewCandidate, candidateDigest, collectForemanFindings, FOREMAN_MAX_FINDINGS, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, foremanAssessmentSchema, lintPlanReviewCandidate, parseForemanAssessment, planReviewGateDecision, semanticCandidateProjection } from '../src/plan-review.js'
+import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanReviewLoop, foremanUnavailableIsRetryable, assertValidPlanReviewCandidate, candidateDigest, collectForemanFindings, FOREMAN_ASSESSMENT_OUTLINE, FOREMAN_MAX_FINDINGS, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, foremanAssessmentSchema, lintPlanReviewCandidate, parseForemanAssessment, planDrift, planReviewGateDecision, semanticCandidateProjection } from '../src/plan-review.js'
 import { FOREMAN_BASE_BUDGET_MS, FOREMAN_MAX_TOOL_CALLS, FOREMAN_TOOL_CALL_BUDGET_MS, ForemanReviewClock, NativePlanReviewService } from '../src/host/plan-review.js'
 import { executeForemanTool, verifyForemanCitations } from '../src/host/plan-review-tools.js'
 import { FOREMAN_TIMEOUT_MS } from '../src/profile/foreman.js'
@@ -1056,6 +1056,82 @@ describe('NativePlanReviewService execution and fail-open behavior', () => {
     }
   })
 
+  /**
+   * The answer that ended a real review as unavailable: `decisionChallenges` written inside
+   * `acceptanceAudit`, which is legal JSON and a wrong shape. Session-2dbc59d5 lost a complete
+   * eight-finding audit to it on round 2, after round 1 on the same route had parsed.
+   */
+  const misnestedConcernsObj = () => {
+    const { decisionChallenges, ...rest } = validConcernsObj()
+    return { ...rest, acceptanceAudit: { ...rest.acceptanceAudit, decisionChallenges } }
+  }
+
+  it('re-asks once for the corrected shape when a section object is nested inside the other', async () => {
+    const requests: GenerateOptions[] = []
+    const { service, auxiliary } = makeService(async function* (options) {
+      requests.push(options)
+      yield* mockTextStream(JSON.stringify(requests.length === 1 ? misnestedConcernsObj() : validConcernsObj()))
+    })
+
+    const outcome = await service.review(candidate)
+    // The audit survives with its findings: nothing was re-judged, only re-shaped.
+    expect(outcome.kind).toBe('concerns')
+    if (outcome.kind === 'concerns') {
+      expect(outcome.assessment.acceptanceAudit.uncoveredRequirements[0]!.id).toBe('gap-1')
+      expect(outcome.assessment.decisionChallenges.unsupportedDecisions).toEqual([])
+    }
+
+    expect(requests).toHaveLength(2)
+    const repair = requests[1]!
+    // A repair is a turn of the same review: no tools, the rejected answer still in the
+    // transcript, and the Host's own error as the instruction.
+    expect(repair.tools).toEqual([])
+    expect(repair.messages.map(message => message.role)).toEqual(['user', 'assistant', 'user'])
+    const instruction = (repair.messages.at(-1) as unknown as { content: { text: string }[] }).content[0]!.text
+    expect(instruction).toContain('Unknown field in acceptanceAudit: "decisionChallenges"')
+    expect(instruction).toContain('repair of the shape')
+    expect(auxiliary.get(repair)?.purpose).toBe('foreman')
+  })
+
+  it('reports the defect, not another question, when the repaired answer is still invalid', async () => {
+    let calls = 0
+    const { service } = makeService(async function* () {
+      calls++
+      yield* mockTextStream(JSON.stringify(misnestedConcernsObj()))
+    })
+
+    const outcome = await service.review(candidate)
+    // One repair, never a third attempt: a route that cannot emit the shape is a route to change.
+    expect(calls).toBe(2)
+    expect(outcome.kind).toBe('unavailable')
+    if (outcome.kind === 'unavailable') {
+      expect(outcome.reason).toContain('still invalid after one repair request')
+      expect(outcome.reason).toContain('Unknown field in acceptanceAudit: "decisionChallenges"')
+    }
+  })
+
+  it('refuses a repair answer that asks for tools instead of the corrected assessment', async () => {
+    const requests: GenerateOptions[] = []
+    const arguments_ = JSON.stringify({ file_path: 'src/plan-review.ts', offset: 1, limit: 2 })
+    const { service } = makeService(async function* (options) {
+      requests.push(options)
+      if (requests.length === 1) {
+        yield* mockTextStream(JSON.stringify(misnestedConcernsObj()))
+        return
+      }
+      yield { type: 'tool-call-delta', index: 0, id: ToolCallId('read-1'), name: 'read', argumentsDelta: arguments_ } as StreamChunk
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('read-1'), name: 'read', arguments: arguments_ } } as StreamChunk
+      yield { type: 'finish', reason: { kind: 'tool-calls' } } as StreamChunk
+    })
+
+    const outcome = await service.review(candidate)
+    expect(requests).toHaveLength(2)
+    expect(outcome.kind).toBe('unavailable')
+    if (outcome.kind === 'unavailable') {
+      expect(outcome.reason).toContain('answered the repair request with 1 tool call(s)')
+    }
+  })
+
 describe('native plan review request and stream assembly', () => {
   const candidateWithSchema = () => makeCandidate({ assessmentSchema: foremanAssessmentSchema(),
     userMessages: ['Fix addition in calc.py.'], evidenceSummary: 'Exploration summary: calc.py subtracts' })
@@ -1075,6 +1151,10 @@ describe('native plan review request and stream assembly', () => {
     expect(sent.assessmentSchema).toEqual(foremanAssessmentSchema())
     expect(sent.userMessages).toEqual(['Fix addition in calc.py.'])
     expect(sent.evidenceSummary).toContain('calc.py subtracts')
+    // The contract travels with the candidate as its own block: the schema is machine-readable,
+    // the outline is the same contract a reviewer can actually follow while writing the answer.
+    const outline = String((seen!.messages[0] as unknown as { content: { type: string; text: string }[] }).content[1]!.text)
+    expect(outline).toBe(FOREMAN_ASSESSMENT_OUTLINE)
   })
 
   it('joins multiple text blocks in index order without duplicating a streamed block', async () => {
@@ -1350,12 +1430,28 @@ describe('foreman citation verification', () => {
     }
   })
 
-  it('refuses a range the file does not have, an absolute path, and a review with no workspace', () => {
-    const tooLong = verifyForemanCitations(assessment({
+  it('clamps a range that ends past the last line, and refuses one that starts there', () => {
+    // The reviewer writes the range it asked its read for; a read that ran off the end returned
+    // every line there is. Session-2dbc59d5 lost a whole third-round audit to exactly this:
+    // `sed -n 1,120p` on a 107-line file, cited back as 1-120.
+    const lineCount = readFileSync(fileURLToPath(new URL('../src/plan-review.ts', import.meta.url)), 'utf8').split('\n').length
+    const overrun = verifyForemanCitations(assessment({
       inspected: [{ path: 'src/plan-review.ts', startLine: 1, endLine: 1_000_000 }],
     }), WORKSPACE_ROOT)
-    expect(tooLong.ok).toBe(false)
-    if (!tooLong.ok) expect(tooLong.reason).toContain('so the range is not in it')
+    expect(overrun.ok).toBe(true)
+    if (overrun.ok) {
+      const citation = overrun.assessment.inspected![0]!
+      expect(citation.endLine).toBeLessThanOrEqual(lineCount)
+      // The clamp is visible in the record: the digest covers the bytes that really exist.
+      expect(citation.digest).toMatch(/^[0-9a-f]{64}$/)
+    }
+
+    // A range that starts beyond the last line names nothing, so the assessment is still lost.
+    const pastTheEnd = verifyForemanCitations(assessment({
+      inspected: [{ path: 'src/plan-review.ts', startLine: 1_000_000, endLine: 1_000_001 }],
+    }), WORKSPACE_ROOT)
+    expect(pastTheEnd.ok).toBe(false)
+    if (!pastTheEnd.ok) expect(pastTheEnd.reason).toContain('the range starts past its end')
 
     const absolute = verifyForemanCitations(assessment({
       inspected: [{ path: `${WORKSPACE_ROOT}/src/plan-review.ts`, startLine: 1, endLine: 2 }],
@@ -1370,6 +1466,20 @@ describe('foreman citation verification', () => {
 })
 
 describe('plan review candidate composition and assessment schema', () => {
+  it('separates a changed plan from a moved workspace when a review is resumed', () => {
+    const frozen = makeCandidate()
+    // The rebuilt candidate differs only in its workspace binding: same plan, new snapshot.
+    // The digest still moves (an approval is bound to the code it was given for) …
+    const moved = makeCandidate({ order: { baseSnapshot: SnapshotId('snapshot-moved') } })
+    expect(candidateDigest(moved)).not.toBe(candidateDigest(frozen))
+    // … but nothing the reviewer read about the plan changed, so a retry may re-review it.
+    expect(planDrift(frozen, moved)).toEqual([])
+    // A real plan change is named instead, which is what a retry must refuse to dispatch.
+    expect(planDrift(frozen, makeCandidate({ brief: 'a different brief' }))).toEqual(['brief'])
+    expect(planDrift(frozen, makeCandidate({ userMessages: ['new words from the user'] }))).toEqual(['userMessages'])
+    expect(planDrift(frozen, makeCandidate({ order: { allowedPaths: ['calc.py', 'extra.py'] } }))).toEqual(['allowedPaths'])
+  })
+
   it('includes user messages and exploration evidence in the semantic digest', () => {
     const base = makeCandidate()
     const withContext = makeCandidate({ userMessages: ['Fix addition in calc.py.'],
@@ -1402,6 +1512,48 @@ describe('plan review candidate composition and assessment schema', () => {
     expect(messages.map(issue => issue.field)).toContain('userMessages[1]')
     const summary = lintPlanReviewCandidate(makeCandidate({ evidenceSummary: 42 as unknown as string }))
     expect(summary.map(issue => issue.field)).toContain('evidenceSummary')
+  })
+
+  it('reports the review loop a build runs, so a stale bundle is answerable, not an experiment', () => {
+    // The plugin loads once per process from a built bundle, and the web profile mounts no
+    // console exporter: a log line is unreadable and an import check proves only the file on
+    // disk. This descriptor is what the plugin records at load and what `/fusion status`
+    // reports, so "is the running Host the new build?" has an answer either way.
+    expect(foremanReviewLoop()).toEqual({ rounds: 6, reAsk: 2, resumeAfterRestart: 2, taskReviewBudget: 12 })
+    expect(foremanReviewLoop()).toEqual({ rounds: FOREMAN_MAX_REVIEW_ROUNDS, reAsk: FOREMAN_AUTO_RETRIES,
+      resumeAfterRestart: FOREMAN_INTERRUPTED_RETRIES, taskReviewBudget: FOREMAN_MAX_PLAN_REVIEWS })
+  })
+
+  it('separates the failures a retry can fix from the ones it cannot', () => {
+    // A shape, citation or transport accident is repaired by asking again: the route answered,
+    // it just answered unusably. These are what the Host now retries on its own.
+    for (const reason of [
+      // The two failures that stalled session-2dbc59d5, verbatim from its review records.
+      'Unknown field in acceptanceAudit: "decisionChallenges"',
+      'inspected cites tests/fusion-settings-agy.spec.ts:1-120, which does not resolve: the file has 107 lines,'
+        + ' so the range is not in it. The whole assessment was discarded because its verdict is not bound to code that exists.',
+      'Foreman model stream failed: Connection reset by peer',
+      'Invalid JSON in Foreman output: Unexpected token }',
+      'interrupted plan review',
+    ]) expect(foremanUnavailableIsRetryable(reason)).toBe(true)
+
+    // A setting fails the same way however often it is asked, and a timeout may be a provider
+    // outage: re-asking either spends the Lead's whole patience for nothing. Cancellation is not
+    // in this list on purpose — the caller's abort arrives as a signal, not as matchable text.
+    for (const reason of [
+      'Foreman profile is not configured',
+      'Invalid API key',
+      'quota exhausted for this account',
+      'Foreman output exceeded maxOutputTokens reservation (finish reason: max-tokens)',
+      'model deepseek-v4.1-flash not found',
+      'model timeout',
+      // A hang is not a shape accident: the review already produced output and then went quiet,
+      // so re-asking restarts the whole audit rather than repairing one answer.
+      'Foreman review aborted: gz/deepseek-v4.1-flash stopped answering mid-review',
+    ]) expect(foremanUnavailableIsRetryable(reason)).toBe(false)
+
+    // The bound is finite: two re-asks, then the Lead hears about it.
+    expect(FOREMAN_AUTO_RETRIES).toBe(2)
   })
 
   it('declares exactly the plan 7.2 shape with additionalProperties false at every level', () => {
@@ -1443,6 +1595,28 @@ describe('plan review candidate composition and assessment schema', () => {
     expect(finding.properties.decisionIndexes).toMatchObject({ type: 'array', items: { type: 'integer' } })
     expect(finding.properties.message.type).toBe('string')
     expect(finding.properties.suggestedCorrection.type).toBe('string')
+  })
+
+  it('states every key of that schema in the outline sent with the candidate', () => {
+    // The outline duplicates the schema in prose for the reviewer, so a schema change that is
+    // not mirrored there would quietly bring back the guessing it exists to remove.
+    const schema = foremanAssessmentSchema() as {
+      required: string[]
+      properties: Record<string, any>
+    }
+    const names = [
+      ...schema.required,
+      ...schema.properties.acceptanceAudit.required,
+      ...schema.properties.decisionChallenges.required,
+      ...schema.properties.inspected.items.required,
+      ...schema.properties.acceptanceAudit.properties.uncoveredRequirements.items.required,
+    ]
+    for (const name of names) expect(FOREMAN_ASSESSMENT_OUTLINE).toContain(`"${name}"`)
+    expect(FOREMAN_ASSESSMENT_OUTLINE).toContain('"acceptanceAudit":{"uncoveredRequirements":[<finding>]')
+    // The nesting that was got wrong in session-2dbc59d5: the second section closes the first
+    // and starts its own, instead of being written inside it.
+    expect(FOREMAN_ASSESSMENT_OUTLINE).toContain('"falseGreenScenarios":[<finding>]},"decisionChallenges":{"unsupportedDecisions":[<finding>]')
+    expect(FOREMAN_ASSESSMENT_OUTLINE).toContain('are siblings')
   })
 
 })
@@ -1539,12 +1713,15 @@ describe('plan review gate decision', () => {
       .toMatchObject({ approved: true })
   })
 
-  // The loop runs three rounds: round 1 and 2 can send a repaired plan back for review, and
-  // round 3 is the last, so only there does overriding everything close the question.
-  it('reaches round 3 and stops there', () => {
-    expect(FOREMAN_MAX_REVIEW_ROUNDS).toBe(3)
+  // The loop runs up to FOREMAN_MAX_REVIEW_ROUNDS: every round before the last sends a repaired
+  // plan back for review, and only at the last does overriding everything close the question.
+  // The bound is high enough that accepting a finding is normally how a plan is approved; the
+  // override exists for an audit with nothing left to say, not as the usual ending.
+  it('reaches the last round and stops there', () => {
+    expect(FOREMAN_MAX_REVIEW_ROUNDS).toBe(6)
 
-    // An interrupted review continues at the round that was due, one round at a time.
+    // An interrupted review continues at the round that was due, one round at a time. A round
+    // *before* the last one always continues the sequence rather than closing it.
     expect(planReviewGateDecision({ candidateDigest: digest('b'),
       reviews: [review({ assessment: concernsAssessment(digest('a')) as never })],
       resolutions: [{ candidateDigest: digest('a'), round: 1, dispositions: dispositions('accepted'), revisedCandidateDigest: digest('b') }] }))
@@ -1553,23 +1730,29 @@ describe('plan review gate decision', () => {
       reviews: [review({ round: 2, assessment: concernsAssessment(digest('b')) as never }, digest('b'))],
       resolutions: [{ candidateDigest: digest('b'), round: 2, dispositions: dispositions('accepted'), revisedCandidateDigest: digest('c') }] }))
       .toMatchObject({ approved: false, round: 3 })
+    // The five-round case is the one that used to be impossible: a plan repaired five times still
+    // owns a sixth review instead of dead-ending a round short of the bound.
+    expect(planReviewGateDecision({ candidateDigest: digest('e'),
+      reviews: [review({ round: 5, assessment: concernsAssessment(digest('d')) as never }, digest('d'))],
+      resolutions: [{ candidateDigest: digest('d'), round: 5, dispositions: dispositions('accepted'), revisedCandidateDigest: digest('e') }] }))
+      .toMatchObject({ approved: false, round: 6 })
 
-    // Round 3 exists, is reached, and closes by overriding everything — it is the last round.
-    const third = [review({ round: 3, assessment: concernsAssessment(digest('c')) as never }, digest('c'))]
-    expect(planReviewGateDecision({ candidateDigest: digest('c'), reviews: third, resolutions: [] }))
+    // The last round exists, is reached, and closes by overriding everything.
+    const last = [review({ round: FOREMAN_MAX_REVIEW_ROUNDS, assessment: concernsAssessment(digest('c')) as never }, digest('c'))]
+    expect(planReviewGateDecision({ candidateDigest: digest('c'), reviews: last, resolutions: [] }))
       .toMatchObject({ approved: false })
-    expect(planReviewGateDecision({ candidateDigest: digest('c'), reviews: third,
-      resolutions: [{ candidateDigest: digest('c'), round: 3, dispositions: dispositions('overridden') }] }))
-      .toMatchObject({ approved: true, round: 3 })
+    expect(planReviewGateDecision({ candidateDigest: digest('c'), reviews: last,
+      resolutions: [{ candidateDigest: digest('c'), round: FOREMAN_MAX_REVIEW_ROUNDS, dispositions: dispositions('overridden') }] }))
+      .toMatchObject({ approved: true, round: FOREMAN_MAX_REVIEW_ROUNDS })
 
-    // There is no fourth round: a resolution recorded at round 3 does not continue anywhere,
-    // and a record claiming round 4 is not consulted at all.
+    // There is no round past the bound: a resolution recorded at the last round does not
+    // continue anywhere, and a record claiming a later round is not consulted at all.
     expect(planReviewGateDecision({ candidateDigest: digest('d'),
-      reviews: third,
-      resolutions: [{ candidateDigest: digest('c'), round: 3, dispositions: dispositions('accepted'), revisedCandidateDigest: digest('d') }] }))
+      reviews: last,
+      resolutions: [{ candidateDigest: digest('c'), round: FOREMAN_MAX_REVIEW_ROUNDS, dispositions: dispositions('accepted'), revisedCandidateDigest: digest('d') }] }))
       .toEqual({ approved: false, round: 1, reason: 'unreviewed' })
     expect(planReviewGateDecision({ candidateDigest: digest('d'),
-      reviews: [review({ round: 4, assessment: readyAssessment(digest('d')) as never }, digest('d'))], resolutions: [] }))
+      reviews: [review({ round: FOREMAN_MAX_REVIEW_ROUNDS + 1, assessment: readyAssessment(digest('d')) as never }, digest('d'))], resolutions: [] }))
       .toEqual({ approved: false, round: 1, reason: 'unreviewed' })
   })
 })

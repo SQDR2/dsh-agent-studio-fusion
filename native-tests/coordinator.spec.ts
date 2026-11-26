@@ -55,7 +55,7 @@ import { isFusionSourceKind } from '../src/message-source.js'
 import { KEEPALIVE_ATTEMPTS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROMPT } from '../src/host/native-keepalive.js'
 import type { KeepaliveClock, KeepaliveRecord } from '../src/host/native-keepalive.js'
 import { WorkOrderId, type PhysicalRoute, type PlanReviewCandidate, type PlanReviewRecord, type RequirementCoverage } from '../src/contracts.js'
-import { candidateDigest, FOREMAN_SYSTEM_PROMPT, semanticCandidateProjection, type PlanReviewModule, type PlanReviewOutcome } from '../src/plan-review.js'
+import { candidateDigest, FOREMAN_AUTO_RETRIES, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, semanticCandidateProjection, type PlanReviewModule, type PlanReviewOutcome } from '../src/plan-review.js'
 import { snapshotWorkspace } from '../src/host/workspace.js'
 import type { SessionBinding } from '../src/host/bindings.js'
 import type { NativeUsageRecord } from '../src/host/native-usage.js'
@@ -118,6 +118,11 @@ async function setup(script: Script, workerScript?: Script, options: {
    * adapter still script-drives it: the fixture asserts the ceiling, not agy.
    */
   bridgeTransport?: boolean
+  /**
+   * Put the LEAD on that same bridge route. Used to prove the write lease cannot
+   * refuse the Lead's own transport replay while the Sidekick holds the workspace.
+   */
+  leadBridgeTransport?: boolean
   foreman?: { route?: PhysicalRoute; maxOutputTokens?: number; timeoutMs?: number } | boolean
   /** The reviewer the saved combo names at the next rollover, for adoption coverage. */
   currentReviewer?: () => { foreman: SessionBinding['profile']['foreman'] } | undefined
@@ -212,7 +217,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   }
   const adapter = new ContextAdapter(script)
   const providers = new Set(['test-native'])
-  if (options.bridgeTransport) providers.add('antigravity')
+  if (options.bridgeTransport || options.leadBridgeTransport) providers.add('antigravity')
   if (typeof options.foreman === 'object' && options.foreman.route) providers.add(options.foreman.route.provider)
   ctx.llm.registerAdapter([...providers], adapter)
   // Faithful to dsh-agy-link: `agy` already ran the call in its own loop, and the
@@ -243,7 +248,7 @@ async function setup(script: Script, workerScript?: Script, options: {
         arguments: { run: 'run-1', step: 1 }, signal: exec.signal, agent: exec.agent })
       return text + '\nreplay: ' + replay.content.map(block => block.type === 'text' ? block.text : '').join('')
     } })
-  const bridgeDispose = options.bridgeTransport ? ctx.tools.register(bridgeTool) : undefined
+  const bridgeDispose = options.bridgeTransport || options.leadBridgeTransport ? ctx.tools.register(bridgeTool) : undefined
   if (bridgeDispose) cleanups.push(async () => { bridgeDispose() })
   // The Host's tool-skill plugin registers one global `skill` loader and publishes
   // the session catalog only while the calling agent resolves it; a user-invoked
@@ -274,7 +279,8 @@ async function setup(script: Script, workerScript?: Script, options: {
         ...(options.outputTokens ? { reserveOutputTokens: options.outputTokens.worker } : {}) },
     },
     ...(options.modelLike ? { interactionMode: 'model-like' } : {}),
-    ...(options.enforcedWorkflow ? { workflowPolicy: options.enforcedWorkflow === true ? 'enforced-v1' : options.enforcedWorkflow } : {}), lead: { provider: 'test-native', model: 'lead' },
+    ...(options.enforcedWorkflow ? { workflowPolicy: options.enforcedWorkflow === true ? 'enforced-v1' : options.enforcedWorkflow } : {}),
+    lead: options.leadBridgeTransport ? { provider: 'antigravity', model: 'lead' } : { provider: 'test-native', model: 'lead' },
     worker: options.bridgeTransport ? { provider: 'antigravity', model: 'worker' } : { provider: 'test-native', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
   const budget = options.keepalive && new NativeRequestBudget(store)
   const authorization = budget && authorizeConfiguredPair(store, [profile.lead, profile.worker], {
@@ -2662,6 +2668,31 @@ describe('complete native Fusion workflow', () => {
       upstreamHttpCalls: null, actualSubscriptionChargeUsd: null })]))
     expect(workerUsage.every(row => (row as { sessionId?: string }).sessionId === childId)).toBe(true)
     expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  })
+
+  /**
+   * A bridge route reports every step it ran inside its own loop through `agy_tool`, so the
+   * Host only sees the replay card, never the real Lead call. Holding the write lease against
+   * that card cannot stop the call it replays, but it used to refuse ALL of the Lead's cards
+   * while the Sidekick ran — reads, `fusion_read_state`, `fusion_wait` and takeover included —
+   * so the Lead could not observe or wait and the turn ended `blocked` (session-977ccd80).
+   */
+  it('lets a bridged Lead replay a step while the Sidekick holds the write lease', async () => {
+    const { parent, coordinator, adapter, taskId, ctx } = await setup([
+      delegate(false), textResponse('Worker is running.'),
+    ], ['hang-slow'], { bridgeTransport: true, leadBridgeTransport: true })
+    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Fix addition.' }] }))
+    await parent.whenIdle()
+    await waitForNative(() => expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(1))
+    const childId = coordinator.state(taskId).acceptedChild!
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'WORKER_RUNNING', lease: { holder: childId } })
+    const replay = await executeSingleTool(ctx.tools as unknown as ScopedToolService, {
+      name: 'agy_tool', callId: 'agy-lead-replay',
+      arguments: { run: 'run-1', step: 1 }, signal: new AbortController().signal, agent: parent,
+    })
+    const text = replay.content.map(block => (block as { text?: string }).text ?? '').join('')
+    expect(text).toContain('replayed bridge step')
+    expect(text).not.toContain('FUSION_LEAD_WRITE_CONFLICT')
   })
 
   it('waits for a background report and refuses duplicate acceptance checks', async () => {
@@ -5596,6 +5627,59 @@ describe('plan review candidate construction and deterministic lint in coordinat
   })
 })
 
+/**
+ * The exact candidate the coordinator builds for one plan, so a fixture can record reviews
+ * against the digest the gate will actually compare. A revised plan is a different brief,
+ * which is what makes it a different digest.
+ */
+function digestOfPlannedCandidate(ws: string, brief = 'Fix calc.py add and preserve the test. Submit a report after implementing.'): any {
+  const base = snapshotWorkspace(ws)
+  const cand: any = {
+    schemaVersion: 1,
+    brief,
+    order: {
+      schemaVersion: 1,
+      mode: 'implement',
+      taskId: 'dummy' as any,
+      id: 'dummy' as any,
+      operationId: 'dummy' as any,
+      revision: 1,
+      goal: 'Correct addition',
+      brief,
+      constraints: [
+        { id: 'constraint-0', text: 'Do not change test_calc.py', mandatory: true, provenance: 'inferred' },
+        { id: 'requirement-0', text: 'addition', mandatory: true, provenance: 'user' },
+      ],
+      allowedPaths: ['calc.py'],
+      forbiddenActions: [
+        'Change unrelated paths',
+        'Weaken frozen acceptance checks',
+        'Bypass native tool permissions',
+        'Commit, push, tag, publish, release, open a pull request or trigger CI; report the action instead',
+      ],
+      policy: { maxWorkerSteps: 150, maxReworkRounds: 3, maxCapabilityUpgrades: 0, commandMaxSeconds: 600 },
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+      baseSnapshot: base.id,
+      evidence: [],
+      decisions: [],
+      uncertainties: [],
+    },
+    requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+    // The user's own words are part of the semantic digest; a hand-built candidate must
+    // carry them or it hashes a different plan than the coordinator's.
+    userMessages: ['Correct addition.'],
+    checkDefinitions: [{
+      id: 'addition',
+      description: 'Existing addition test passes',
+      command: py('python3 -B -m unittest -v test_calc'),
+      kind: 'test',
+      parser: 'unittest',
+      definitionPaths: ['test_calc.py'],
+    }],
+  }
+  return candidateDigest(cand)
+}
+
 describe('plan review in coordinator', () => {
   const options = { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true } as const
 
@@ -6125,145 +6209,294 @@ describe('plan review in coordinator', () => {
     expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
   })
 
-  it('reaches round 3, refuses an acceptance there, and dispatches on an all-override at the last round', async () => {
+  it('refuses an acceptance at the last round, and dispatches on an all-override there', async () => {
+    const plan = (round: number, disposition: 'accepted' | 'overridden', tag = '') => toolCallResponse(`plan-${round}-${disposition}${tag}`, 'fusion_delegate', {
+      block: true,
+      requirements: ['addition'],
+      goal: `Correct addition, revision ${round}${tag}`,
+      brief: `Revised brief, round ${round}${tag}`,
+      constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes',
+        command: py('python3 -B -m unittest -v test_calc'), kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+      foremanDispositions: [disposition === 'accepted'
+        ? { findingId: 'finding-1', action: 'accepted', changeSummary: `Addressed the finding in revision ${round}` }
+        : { findingId: 'finding-1', action: 'overridden', reason: 'Proceeding with the current scope.' }],
+    })
     let callCount = 0
-    const delegateAcceptedRound1 = toolCallResponse('delegateAcceptedRound1', 'fusion_delegate', {
-      block: true,
-      requirements: ['addition'],
-      goal: 'Correct addition plan 2',
-      brief: 'Revised brief round 2',
-      constraints: ['Do not change test_calc.py'],
-      allowedPaths: ['calc.py'],
-      checks: [{
-        id: 'addition',
-        description: 'Existing addition test passes',
-        command: py('python3 -B -m unittest -v test_calc'),
-        kind: 'test',
-        parser: 'unittest',
-        definitionPaths: ['test_calc.py'],
-      }],
-      requirementCoverage: [{
-        requirementIndex: 0,
-        implementationNotes: ['Satisfy requirement 0'],
-        acceptanceIds: ['addition'],
-      }],
-      foremanDispositions: [{
-        findingId: 'finding-1',
-        action: 'accepted',
-        changeSummary: 'Addressed the finding',
-      }],
+    // Rounds 1..bound-1 revise in answer to the audit; at the bound an acceptance is refused
+    // (there is no round past it) and an all-override is what closes the gate.
+    const script = [delegateV3()]
+    for (let round = 2; round <= FOREMAN_MAX_REVIEW_ROUNDS; round++) script.push(plan(round, 'accepted'))
+    // At the bound, accepting again would mean a round that does not exist: refused, with the
+    // sentence that says so. Overriding everything is what closes the gate there.
+    script.push(plan(FOREMAN_MAX_REVIEW_ROUNDS, 'accepted', '-again'), plan(FOREMAN_MAX_REVIEW_ROUNDS, 'overridden'),
+      acceptV3(), textResponse('Verified.'))
+    const { parent, coordinator, store, taskId } = await setup(script, [edit(), report()], {
+      ...options,
+      foreman: true,
+      planReview: () => ({
+        review: async candidate => {
+          callCount++
+          return {
+            kind: 'concerns',
+            // A warning: overriding it is a legal answer, which is what the last round does.
+            assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding),
+          }
+        },
+      }),
     })
-    const delegateAcceptedRound2 = toolCallResponse('delegateAcceptedRound2', 'fusion_delegate', {
-      block: true,
-      requirements: ['addition'],
-      goal: 'Correct addition plan 3',
-      brief: 'Revised brief round 3',
-      constraints: ['Do not change test_calc.py'],
-      allowedPaths: ['calc.py'],
-      checks: [{
-        id: 'addition',
-        description: 'Existing addition test passes',
-        command: py('python3 -B -m unittest -v test_calc'),
-        kind: 'test',
-        parser: 'unittest',
-        definitionPaths: ['test_calc.py'],
-      }],
-      requirementCoverage: [{
-        requirementIndex: 0,
-        implementationNotes: ['Satisfy requirement 0'],
-        acceptanceIds: ['addition'],
-      }],
-      foremanDispositions: [{
-        findingId: 'finding-1',
-        action: 'accepted',
-        changeSummary: 'Addressed the finding',
-      }],
-    })
-    // The last round is round 3: accepting a finding there cannot earn a fourth review, so the
-    // Host refuses it instead of silently spending a round it will not run.
-    const delegateAcceptedRound3Invalid = toolCallResponse('delegateAcceptedRound3Invalid', 'fusion_delegate', {
-      block: true,
-      requirements: ['addition'],
-      goal: 'Correct addition plan 4',
-      brief: 'Revised brief round 4',
-      constraints: ['Do not change test_calc.py'],
-      allowedPaths: ['calc.py'],
-      checks: [{
-        id: 'addition',
-        description: 'Existing addition test passes',
-        command: py('python3 -B -m unittest -v test_calc'),
-        kind: 'test',
-        parser: 'unittest',
-        definitionPaths: ['test_calc.py'],
-      }],
-      requirementCoverage: [{
-        requirementIndex: 0,
-        implementationNotes: ['Satisfy requirement 0'],
-        acceptanceIds: ['addition'],
-      }],
-      foremanDispositions: [{
-        findingId: 'finding-1',
-        action: 'accepted',
-        changeSummary: 'Addressed the finding',
-      }],
-    })
-    // Round 3 is also the round where overriding everything closes the gate by itself.
-    const delegateOverrideRound3 = toolCallResponse('delegateOverrideRound3', 'fusion_delegate', {
-      block: true,
-      requirements: ['addition'],
-      goal: 'Correct addition plan 3',
-      brief: 'Revised brief round 3',
-      constraints: ['Do not change test_calc.py'],
-      allowedPaths: ['calc.py'],
-      checks: [{
-        id: 'addition',
-        description: 'Existing addition test passes',
-        command: py('python3 -B -m unittest -v test_calc'),
-        kind: 'test',
-        parser: 'unittest',
-        definitionPaths: ['test_calc.py'],
-      }],
-      requirementCoverage: [{
-        requirementIndex: 0,
-        implementationNotes: ['Satisfy requirement 0'],
-        acceptanceIds: ['addition'],
-      }],
-      foremanDispositions: [{
-        findingId: 'finding-1',
-        action: 'overridden',
-        reason: 'Proceeding with the current scope.',
-      }],
-    })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
 
-    const { parent, coordinator, store, taskId } = await setup(
-      [delegateV3(), delegateAcceptedRound1, delegateAcceptedRound2, delegateAcceptedRound3Invalid, delegateOverrideRound3, acceptV3(), textResponse('Verified.')],
-      [edit(), report()],
-      {
+    // One review per round, and none past the bound.
+    expect(callCount).toBe(FOREMAN_MAX_REVIEW_ROUNDS)
+    const results = JSON.stringify(toolResults(parent))
+    expect(results).toContain(`maximum of ${FOREMAN_MAX_REVIEW_ROUNDS} review rounds`)
+    const preparedEvents = store.events(taskId).filter(e => e.type === 'work-order/prepared')
+    expect(preparedEvents).toHaveLength(1)
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
+  /**
+   * The round cap used to be a dead end for a `concerns` verdict: accepting a finding needs a
+   * fourth round, a blocking finding is not the Lead's to overrule, and every `/fusion` recovery
+   * command required an *unavailable* review. The only way out was a new plan, which discarded
+   * three rounds of audit and started the same cycle — the loop this covers.
+   */
+  it('lets the user skip a capped concerns review, and dispatches the audited plan with the finding recorded', async () => {
+    const plan = (id: string, dispositions?: unknown) => toolCallResponse(id, 'fusion_delegate', {
+      block: true,
+      requirements: ['addition'],
+      goal: `Correct addition ${id}`,
+      brief: `Revised brief ${id}`,
+      constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes',
+        command: py('python3 -B -m unittest -v test_calc'), kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+      ...(dispositions === undefined ? {} : { foremanDispositions: dispositions }),
+    })
+    const accepted = (id: string) => plan(id, [{ findingId: 'finding-1', action: 'accepted', changeSummary: 'Addressed the finding' }])
+    // The Lead answers the audit round after round until the bound: every answer is a real
+    // revision, which is what a converging loop looks like.
+    const script = [plan('plan-1')]
+    for (let round = 2; round <= FOREMAN_MAX_REVIEW_ROUNDS; round++) script.push(accepted(`plan-${round}`))
+    script.push(textResponse('The audit is at its last round.'),
+      toolCallResponse('resume-plan', 'fusion_resume_plan', {}), acceptV3(), textResponse('Verified.'))
+    const { parent, coordinator, store, taskId, planningCommand } = await setup(script, [edit(), report()], {
+      ...options,
+      foreman: true,
+      planReview: () => ({ review: async candidate => ({
+        kind: 'concerns' as const,
+        assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding),
+      }) }),
+    })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+
+    // The user's own release of the capped review: the same plan, no further review, no new plan.
+    expect(await planningCommand('foreman-skip The audit has said all it gets to say; ship the planned refresh.')).toMatchObject({ kind: 'success' })
+    await parent.whenIdle()
+
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    const skip = store.events(taskId).find(event => event.type === 'plan-review/skip-authorized')
+    expect(skip?.payload).toMatchObject({ reason: 'The audit has said all it gets to say; ship the planned refresh.', round: FOREMAN_MAX_REVIEW_ROUNDS })
+    // The audit is not re-run: the finding stays on the record, the dispatch follows from the skip.
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(FOREMAN_MAX_REVIEW_ROUNDS)
+  })
+
+  /**
+   * The production state this release was cut for: a `concerns` review, a skip the user recorded
+   * while the bound was three, and a workspace that moved since (the plugin's own upgrade touched
+   * it). The decision must survive both the bound change and the digest change, and dispatch.
+   */
+  it('dispatches a plan released by a skip recorded under the old bound on a moved workspace', async () => {
+    const plan = (id: string) => toolCallResponse(id, 'fusion_delegate', {
+      block: true,
+      requirements: ['addition'],
+      goal: 'Correct addition',
+      brief: 'Fix calc.py add and preserve the test.',
+      constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes',
+        command: py('python3 -B -m unittest -v test_calc'), kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+    })
+    const { parent, coordinator, store, taskId, workspace } = await setup(
+      [plan('plan-1'), textResponse('The audit is open.'),
+        toolCallResponse('resume-plan', 'fusion_resume_plan', {}), acceptV3(), textResponse('Verified.')],
+      [edit(), report()], {
         ...options,
         foreman: true,
-        planReview: () => ({
-          review: async candidate => {
-            callCount++
-            return {
-              kind: 'concerns',
-              // A warning: overriding it is a legal answer, which is what the last round does.
-              assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding),
-            }
-          },
-        }),
+        planReview: () => ({ review: async candidate => ({
+          kind: 'concerns' as const,
+          assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding),
+        }) }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const reviewed = coordinator.state(taskId).latestPlanReview!
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+
+    // The decision as the live task has it: recorded against this review under the old
+    // three-round bound, before this release existed.
+    store.writeDocument(`foreman-recovery:${taskId}`, 0, {
+      commandId: 'cmd-under-old-bound', candidateDigest: reviewed.candidateDigest, round: reviewed.round,
+      failureWorkOrderId: reviewed.workOrderId, action: 'skip',
+      note: '已完成三轮独立审查，两项阻断已记录，按原定稿实现',
+    })
+    // ...and the checkout moves underneath it: the plugin's own upgrade, another session's
+    // commit. Neither the bound change nor the digest change may void the decision.
+    writeFileSync(join(workspace!, 'unrelated-output.txt'), 'built by something else\n')
+    // The Host's own recovery notice, which is what wakes the Lead in the real conversation. It
+    // is plugin-sourced: a *user* message here would be a new requirement, and the plan would
+    // rightly no longer match it.
+    parent.followup(createUserMessage({ source: { kind: 'plugin:dsh-agent-studio-fusion', form: 'notice' },
+      content: [{ type: 'text', text: 'The user recorded a recovery decision for the failed Foreman review.' }] }))
+    await parent.whenIdle()
+
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    const skip = store.events(taskId).find(event => event.type === 'plan-review/skip-authorized')
+    expect(skip?.payload).toMatchObject({ candidateDigest: reviewed.candidateDigest, round: reviewed.round })
+    // Released, not re-reviewed: the audit ran once and the finding stays on the record.
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(1)
+  })
+
+  /**
+   * The loop the user asked for: Lead plans, the reviewer audits, the Lead answers, and the plan
+   * is dispatched — without a `/fusion foreman-retry` anywhere in the conversation.
+   *
+   * This is the case that failed in session-2dbc59d5: a review that produced no verdict (a key in
+   * the wrong place, then a citation past the end of a file) used to stop the task until the user
+   * typed a recovery command. The Host now re-asks the same round itself.
+   */
+  it('re-asks a review that produced no verdict and dispatches once it answers, with no user command', async () => {
+    const digests: string[] = []
+    const { parent, coordinator, store, taskId } = await setup(
+      [delegateV3(), acceptV3(), textResponse('Verified.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async candidate => {
+          digests.push(candidate.order.candidateDigest!)
+          // The two answers session-2dbc59d5 actually got, verbatim from its review records,
+          // then the audit: what used to need `/fusion foreman-retry` twice is now two re-asks.
+          if (digests.length === 1) return { kind: 'unavailable', reason: 'Unknown field in acceptanceAudit: "decisionChallenges"' }
+          if (digests.length === 2) return { kind: 'unavailable', reason: 'inspected cites tests/fusion-settings-agy.spec.ts:1-120, '
+            + 'which does not resolve: the file has 107 lines, so the range is not in it. The whole assessment was discarded '
+            + 'because its verdict is not bound to code that exists.' }
+          return { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+        } }),
       },
     )
     parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
     await parent.whenIdle()
 
-    // One review per round, and no fourth: round 1, the round-2 revision, the round-3 revision.
-    expect(callCount).toBe(3)
-    const results = JSON.stringify(toolResults(parent))
-    expect(results).toContain('maximum of 3 review rounds')
-    const preparedEvents = store.events(taskId).filter(e => e.type === 'work-order/prepared')
-    expect(preparedEvents).toHaveLength(1)
+    // One round, three attempts, one dispatched Worker — and no recovery decision was recorded.
+    expect(digests).toHaveLength(3)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(1)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/unavailable')).toHaveLength(0)
     expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
   })
+
+  it('stops re-asking after its retries and tells the Lead the same answer came back', async () => {
+    let attempts = 0
+    const { parent, coordinator, store, taskId } = await setup(
+      [delegateV3(), textResponse('The review could not run.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async () => {
+          attempts++
+          return { kind: 'unavailable', reason: 'Unknown field in root: "summary"' }
+        } }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    // Bounded, not a spin: one attempt plus the retries, then one recorded failure.
+    expect(attempts).toBe(FOREMAN_AUTO_RETRIES + 1)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/unavailable')).toHaveLength(1)
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+    // The Lead is told not to spend a user turn on "retry": the retry already happened.
+    expect(JSON.stringify(toolResults(parent))).toContain('re-asked this route 2 time(s)')
+  })
+
+  it('does not re-ask a failure that is a setting, such as a missing model or no quota', async () => {
+    let attempts = 0
+    const { parent, coordinator, store, taskId } = await setup(
+      [delegateV3(), textResponse('The reviewer is not configured.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async () => {
+          attempts++
+          return { kind: 'unavailable', reason: 'model gz/typo-in-model-id not found' }
+        } }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    // A wrong model id answers the same way every time: re-asking would only spend calls.
+    expect(attempts).toBe(1)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/unavailable')).toHaveLength(1)
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+    // No "we tried again" sentence, because nothing was re-tried.
+    expect(JSON.stringify(toolResults(parent))).not.toContain('re-asked this route')
+  })
+
+  /**
+   * The other half of a self-driving loop: the Lead may keep answering the audit and resubmitting
+   * instead of the rounds running out at three. A review that keeps finding real gaps used to end
+   * with "reached the maximum of 3 review rounds" and nothing to do about it; now the same task
+   * converges to a dispatched Worker, and the audit's objections are answered one round at a time.
+   */
+  it('keeps reviewing a plan the Lead repairs, past the old three-round bound, until it is ready', async () => {
+    const plans = (round: number) => toolCallResponse(`plan-${round}`, 'fusion_delegate', {
+      block: true,
+      requirements: ['addition'],
+      goal: `Correct addition, revision ${round}`,
+      brief: `Revised brief, round ${round}`,
+      constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes',
+        command: py('python3 -B -m unittest -v test_calc'), kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+      foremanDispositions: [{ findingId: 'finding-1', action: 'accepted', changeSummary: `Addressed the finding in revision ${round}` }],
+    })
+    let reviews = 0
+    const { parent, coordinator, store, taskId } = await setup(
+      // Round 1 is the plain delegate; rounds 2..5 revise in answer to the audit, and round 5 is
+      // approved — a fifth review the old bound could never run.
+      [delegateV3(), plans(2), plans(3), plans(4), plans(5), acceptV3(), textResponse('Verified.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async candidate => {
+          reviews++
+          return reviews < 5
+            ? { kind: 'concerns' as const, assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding) }
+            : { kind: 'ready' as const, assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+        } }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    expect(reviews).toBe(5)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(5)
+    // Every round was answered by the Lead, not by a user recovery command.
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/resolved')).toHaveLength(4)
+    expect(JSON.stringify(toolResults(parent))).not.toContain('maximum of 3 review rounds')
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
 
   it('rejects missing, duplicate, and unknown disposition IDs when unresolved concerns exist', async () => {
     const twoFindingsAssessment = (digest: any) => ({
@@ -6490,6 +6723,88 @@ describe('plan review in coordinator', () => {
     expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
   })
 
+  /**
+   * The recovery that prompted this: `/fusion foreman-retry` was recorded, and the resume then
+   * failed with "The original candidate no longer matches current requirements or workspace
+   * evidence" — because the candidate is rebuilt from the live checkout, and an unrelated file
+   * had changed in it. The plan was never edited, so the retry deserved a review, not a re-plan.
+   */
+  it.each(['stored candidate', 'legacy document'])(
+    're-reviews the same plan when only the workspace moved, instead of losing the retry (%s)',
+    async flavour => {
+      const digests: string[] = []
+      const { parent, coordinator, store, taskId, workspace, planningCommand } = await setup(
+        [delegateV3(), textResponse('Waiting for your review decision.'), toolCallResponse('resume-plan', 'fusion_resume_plan', {}), acceptV3(), textResponse('Verified.')],
+        [edit(), report()], {
+          ...options, foreman: true,
+          planReview: () => ({ review: async candidate => {
+            digests.push(candidate.order.candidateDigest!)
+            return digests.length === 1 ? { kind: 'unavailable', reason: 'model timeout' }
+              : { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+          } }),
+        },
+      )
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+      await parent.whenIdle()
+      expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+
+      if (flavour === 'legacy document') {
+        // Written before the candidate was stored: the saved args plus the saved user-message
+        // sequence are all the resume has to work with, and they are enough.
+        const failure = coordinator.state(taskId).latestPlanReview!
+        const id = `foreman-input:${taskId}:${failure.workOrderId}`
+        const row = store.readDocument(id)!
+        const legacy = { ...(row.value as Record<string, unknown>) }
+        delete legacy.candidate
+        store.writeDocument(id, row.revision, legacy)
+      }
+
+      // A file outside the plan's allowed paths changes in the same checkout: another session,
+      // an untracked build output. The plan — goal, brief, constraints, requirements, checks —
+      // is byte-identical.
+      writeFileSync(join(workspace!, 'unrelated-output.txt'), 'built by something else\n')
+      expect(await planningCommand('foreman-retry')).toMatchObject({ kind: 'success' })
+      await parent.whenIdle()
+
+      expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+      expect(digests).toHaveLength(2)
+      // A new snapshot, so a new digest — the approval that follows is bound to the code it saw.
+      expect(digests[1]).not.toBe(digests[0])
+      // The round is kept: a moved workspace is not a fresh review budget.
+      const requests = store.events(taskId).filter(event => event.type === 'plan-review/requested')
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.payload).toMatchObject({ round: 1 })
+      expect(requests[1]?.payload.candidateDigest).toBe(digests[1])
+    },
+  )
+
+  it('refuses the retry by name when the saved plan itself changed', async () => {
+    const digests: string[] = []
+    const { parent, coordinator, store, taskId, planningCommand } = await setup(
+      [delegateV3(), textResponse('Waiting for your review decision.'), toolCallResponse('resume-plan', 'fusion_resume_plan', {}), textResponse('Waiting again.')],
+      [edit(), report()], {
+        ...options, foreman: true,
+        planReview: () => ({ review: async candidate => {
+          digests.push(candidate.order.candidateDigest!)
+          return { kind: 'unavailable', reason: 'model timeout' }
+        } }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    // The user's own words change after the review failed: the saved plan no longer answers
+    // the request it was written for, so this is a new plan to review, not a retry of the old one.
+    expect(await planningCommand('foreman-retry')).toMatchObject({ kind: 'success' })
+    parent.session.append('user/message', createUserMessage({ source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Also make add() accept three arguments.' }] }), { surfaceOp: 'append' })
+    await parent.whenIdle()
+    expect(digests).toHaveLength(1)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(1)
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+    // The refusal names what moved, so the Lead can act on it instead of guessing.
+    expect(JSON.stringify(toolResults(parent))).toContain('userMessages changed since then')
+  })
+
   it.each(['foreman-retry', 'foreman-model test-native/replacement-foreman', 'foreman-skip I accept an unaudited plan'])('unblocks the same candidate only after /fusion %s', async command => {
     const models: string[] = []
     const { parent, coordinator, store, taskId, planningCommand } = await setup(
@@ -6518,6 +6833,119 @@ describe('plan review in coordinator', () => {
       expect(requests).toHaveLength(2)
       expect(requests[1]?.payload).toMatchObject({ candidateDigest: requests[0]!.payload.candidateDigest, retryOf: requests[0]!.payload.workOrderId })
     }
+  })
+
+  /**
+   * The whole loop the user asked for, in one run: Lead plans, the reviewer fails to produce a
+   * verdict (twice), the Host re-asks itself, the review reports concerns, the Lead answers and
+   * revises, the next round is requested by that same call, its first attempt fails again, and
+   * the plan is finally approved and dispatched to the Sidekick — with no `/fusion` command
+   * anywhere in the conversation.
+   *
+   * This is the acceptance test for "I should not have to type foreman-retry".
+   */
+  it('runs the full plan-review loop to dispatch with no user recovery command at all', async () => {
+    const toolResultsSeen: string[] = []
+    let reviewAttempts = 0
+    const revise = (id: string) => toolCallResponse(id, 'fusion_delegate', {
+      block: true,
+      requirements: ['addition'],
+      goal: `Correct addition, ${id}`,
+      brief: `Fix calc.py add and preserve the test, revision ${id}.`,
+      constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes',
+        command: py('python3 -B -m unittest -v test_calc'), kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+      requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
+      foremanDispositions: [{ findingId: 'finding-1', action: 'accepted', changeSummary: 'Narrowed the plan as the audit asked.' }],
+    })
+    const { parent, coordinator, store, taskId } = await setup(
+      [delegateV3(), revise('revised'), acceptV3(), textResponse('Verified.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async candidate => {
+          reviewAttempts++
+          const digest = candidate.order.candidateDigest!
+          // Two unusable answers on round 1, then a concerns verdict; one more unusable answer
+          // on round 2, then the approval.
+          if (reviewAttempts === 1) return { kind: 'unavailable', reason: 'Unknown field in acceptanceAudit: "decisionChallenges"' }
+          if (reviewAttempts === 2) return { kind: 'unavailable', reason: 'Foreman model stream failed: Connection reset by peer' }
+          if (reviewAttempts === 3) return { kind: 'concerns' as const, assessment: testConcernsAssessment(digest, testWarningFinding) }
+          if (reviewAttempts === 4) return { kind: 'unavailable', reason: 'Invalid JSON in Foreman output: Unexpected token }' }
+          return { kind: 'ready' as const, assessment: testReadyAssessment(digest) }
+        } }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    toolResultsSeen.push(JSON.stringify(toolResults(parent)))
+
+    // Two rounds were run; the failures cost attempts, not rounds.
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(2)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/unavailable')).toHaveLength(0)
+    expect(store.events(taskId).filter(event => event.type === 'plan-review/resolved')).toHaveLength(1)
+    // Five attempts produced two verdicts: the reviewer never decided anything by failing.
+    expect(reviewAttempts).toBe(5)
+    // Nothing in this conversation asked the user for a command.
+    expect(toolResultsSeen.join('')).not.toContain('/fusion foreman-')
+    expect(toolResultsSeen.join('')).not.toContain('FOREMAN_BLOCKED')
+    expect(store.readDocument(`foreman-recovery:${taskId}`)).toBeUndefined()
+    // And the plan reached the Sidekick.
+    expect(coordinator.state(taskId), toolResultsSeen.join('')).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
+  /**
+   * A restart is not a verdict, and it is not a reason to ask the user for a command either.
+   *
+   * When the Host stops mid-review the request stays in the ledger and the model never answered,
+   * so the plan is exactly as unaudited as before. Boot reconciliation records that as an
+   * interrupted review; the next `fusion_delegate` resumes the same round instead of holding the
+   * task. That is the `/fusion foreman-retry` the user should not have to type.
+   */
+  it('resumes a review a restart interrupted, without the user typing foreman-retry', async () => {
+    let callCount = 0
+    const { parent, coordinator, store, taskId, ctx, workspace } = await setup(
+      [delegateV3(), acceptV3(), textResponse('Verified.')],
+      [edit(), report()], {
+        ...options,
+        foreman: true,
+        planReview: () => ({ review: async candidate => {
+          callCount++
+          return { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+        } }),
+      },
+    )
+    // The state a crash leaves: the request is durable, the verdict never arrived.
+    const digest = digestOfPlannedCandidate(workspace)
+    const workOrderId = WorkOrderId(randomUUID())
+    const requestedAt = new Date().toISOString()
+    coordinator.append(taskId, 'plan-review/requested', {
+      workOrderId, candidateDigest: digest, round: 1,
+      route: { provider: 'test-native', model: 'foreman' }, requestedAt,
+    })
+    await coordinator.close()
+
+    // A restart: boot reconciliation turns the dangling request into an interrupted review.
+    const restored = new FusionCoordinator(ctx, store, coordinator.options)
+    cleanups.push(async () => restored.close())
+    const interrupted = store.events(taskId).find(event => event.type === 'plan-review/unavailable')
+    expect((interrupted!.payload as any).reason).toBe('interrupted plan review')
+
+    // The Lead delegates the same plan again — no user command, no recovery document.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    // The review ran, the plan dispatched, and the user typed nothing.
+    expect(callCount).toBe(1)
+    expect(store.readDocument(`foreman-recovery:${taskId}`)).toBeUndefined()
+    expect(JSON.stringify(toolResults(parent))).toContain('review-ready')
+    expect(restored.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    // Same round, re-dispatched as the Host's own resume: the interruption did not cost a round.
+    const requests = store.events(taskId).filter(event => event.type === 'plan-review/requested')
+    expect(requests).toHaveLength(2)
+    expect(requests[1]?.payload).toMatchObject({ round: 1 })
+    expect((requests[1]?.payload as any).commandId).toMatch(/^auto-resume:/)
   })
 
   it('recovers pending requested review to unavailable on coordinator restart and dispatches without re-calling foreman', async () => {
@@ -6559,59 +6987,6 @@ describe('plan review in coordinator', () => {
   })
 
   it('handles restart recovery across all 3 gating points without calling foreman again and dispatching exactly once', async () => {
-    /**
-     * The exact candidate the coordinator builds for one plan, so a fixture can record reviews
-     * against the digest the gate will actually compare. A revised plan is a different brief,
-     * which is what makes it a different digest.
-     */
-    const candidateFor = (ws: string, brief = 'Fix calc.py add and preserve the test. Submit a report after implementing.'): any => {
-      const base = snapshotWorkspace(ws)
-      const cand: any = {
-        schemaVersion: 1,
-        brief,
-        order: {
-          schemaVersion: 1,
-          mode: 'implement',
-          taskId: 'dummy' as any,
-          id: 'dummy' as any,
-          operationId: 'dummy' as any,
-          revision: 1,
-          goal: 'Correct addition',
-          brief,
-          constraints: [
-            { id: 'constraint-0', text: 'Do not change test_calc.py', mandatory: true, provenance: 'inferred' },
-            { id: 'requirement-0', text: 'addition', mandatory: true, provenance: 'user' },
-          ],
-          allowedPaths: ['calc.py'],
-          forbiddenActions: [
-            'Change unrelated paths',
-            'Weaken frozen acceptance checks',
-            'Bypass native tool permissions',
-            'Commit, push, tag, publish, release, open a pull request or trigger CI; report the action instead',
-          ],
-          policy: { maxWorkerSteps: 150, maxReworkRounds: 3, maxCapabilityUpgrades: 0, commandMaxSeconds: 600 },
-          requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
-          baseSnapshot: base.id,
-          evidence: [],
-          decisions: [],
-          uncertainties: [],
-        },
-        requirementCoverage: [{ requirementIndex: 0, implementationNotes: ['Satisfy requirement 0'], acceptanceIds: ['addition'] }],
-        // The user's own words are part of the semantic digest; a hand-built candidate must
-        // carry them or it hashes a different plan than the coordinator's.
-        userMessages: ['Correct addition.'],
-        checkDefinitions: [{
-          id: 'addition',
-          description: 'Existing addition test passes',
-          command: py('python3 -B -m unittest -v test_calc'),
-          kind: 'test',
-          parser: 'unittest',
-          definitionPaths: ['test_calc.py'],
-        }],
-      }
-      return candidateDigest(cand)
-    }
-
     // Point 1: round1 override already persisted before dispatch
     {
       let callCount = 0
@@ -6630,7 +7005,7 @@ describe('plan review in coordinator', () => {
         },
       )
 
-      const cDigest = candidateFor(workspace)
+      const cDigest = digestOfPlannedCandidate(workspace)
       const wId = WorkOrderId(randomUUID())
       const reqAt1 = new Date().toISOString()
 
@@ -6701,8 +7076,8 @@ describe('plan review in coordinator', () => {
 
       // The Lead reviewed an earlier brief, accepted the finding and revised the plan into the
       // candidate the coordinator is about to send; round 2 reviewed that revised candidate.
-      const cDigest = candidateFor(workspace)
-      const originalDigest = candidateFor(workspace, 'Original brief before the finding was accepted.')
+      const cDigest = digestOfPlannedCandidate(workspace)
+      const originalDigest = digestOfPlannedCandidate(workspace, 'Original brief before the finding was accepted.')
       const wId = WorkOrderId(randomUUID())
       const reqAt1 = new Date().toISOString()
       const reqAt2 = new Date().toISOString()
@@ -6802,8 +7177,8 @@ describe('plan review in coordinator', () => {
 
       // Same shape as point 2: round 1 reviewed an earlier brief, the Lead accepted and revised
       // it into this candidate, and round 2 then raised one concern the Lead overrode.
-      const cDigest = candidateFor(workspace)
-      const originalDigest = candidateFor(workspace, 'Original brief before the finding was accepted.')
+      const cDigest = digestOfPlannedCandidate(workspace)
+      const originalDigest = digestOfPlannedCandidate(workspace, 'Original brief before the finding was accepted.')
       const wId = WorkOrderId(randomUUID())
       const reqAt1 = new Date().toISOString()
       const reqAt2 = new Date().toISOString()

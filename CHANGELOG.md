@@ -20,6 +20,49 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.6.0 — 2026-11-24
+
+- **「Lead 定稿 → 工长审查 → Lead 应答 → 派给 Sidekick」这个循环现在自己往下走，不再靠用户敲 `/fusion foreman-retry`。** 起因是 `session-2dbc59d5` 一次真实任务：三轮审查、两次「审查不可用」、一次轮次用尽，用户被要求反复手动恢复，最后还是没能派工。
+  - **无效裁决自动重问（`FOREMAN_AUTO_RETRIES = 2`）。** 审查返回「不可用」且属于**形状/传输**故障时，`#executePlanReview` 用同一轮、同一候选、同一线路重问，最多两次：错位字段、非法 JSON、引用越界、`candidateDigest` 不符、流中断、重启漏审都属此类。判定是**白名单**（`foremanUnavailableIsRetryable`）而不是黑名单——超时、额度、模型不存在、输出超限、未配置一律不重问，因为同样的问法只会得到同样的答案，而重问一次超时等于让 Lead 白等一整个超时。重试用尽后原因里会写明「已重问 N 次，结果相同」，Lead 不会再让你去 retry 一件已经 retry 过的事。
+  - **轮次上限 3 → 6（`FOREMAN_MAX_REVIEW_ROUNDS`）。** 旧上限下，最后一轮出现 `blocking-concern` 是个死结：`accepted` 需要不存在的下一轮，阻断意见又不许 override，唯一的出路是丢掉三轮审计另起一份计划——这正是本会话循环的成因。接受意见不算「震荡」，它正是审计在把计划改对，所以给了收敛所需的两倍轮次。最后一轮仍可全 override 收尾，但那是逃生口而不是常规结局。
+  - **任务级预算（`FOREMAN_MAX_PLAN_REVIEWS = 8`）。** 轮次只约束一份计划；被阻断意见挡住的 Lead 会另写新计划，等于重置轮次。现在整个任务最多 8 次审查，到顶就停下，并把审计仍在反对的条目原样列给你，由你决定缩小范围还是放行。
+  - **最后一轮的出口补全。** `/fusion foreman-skip <理由>` 现在对「不可用」「轮次用尽」「任务预算用尽」三种状态都生效，记一条含理由/轮次/候选摘要的跳过记录后直接派同一份候选派工；仍有下一轮可走的状态不放行（回答比跳过便宜）。**已记录的跳过是持久的**：升级后判定不再重算上限，本会话那条按 3 轮记下的 skip 依然放行同一份候选。
+  - **通知文案改对了方向。** `concerns` 的通知原来说「调用 fusion_resume_plan 复用这份定稿计划」，而 resume 只重放被审的候选——在 `concerns` 下它只能把同一批意见原样递回来，白费一轮。现在 `ready` 才提示 resume，`concerns` 直接说明要用 `fusion_delegate` + `foremanDispositions` 提交修订，并说明下一轮由那次调用发起。
+  - **进程重启打断的审查也自己续上（`FOREMAN_INTERRUPTED_RETRIES = 2`）。** 以前 Host 中途停掉时，boot 会把这个悬空请求记成 `interrupted plan review`，然后要求用户 `/fusion foreman-retry` —— 可模型根本没答过，这份计划就和没审过一样。现在下一次 `fusion_delegate` 直接续上同一轮（记录里写成 `auto-resume:` 的 retry，与用户敲的命令区分开），用完两次才停下问你。次数从**账本**统计（同轮同候选的 interrupted 记录条数），所以 crash loop 也被这份预算挡住，不会无限重来。
+  - **加载后可核对跑的是哪版循环.** 插件每次加载把 `foremanReviewLoop()`（`rounds`/`reAsk`/`resumeAfterRestart`/`taskReviewBudget`）记进账本 `fusion:review-loop`，`/fusion status` 也返回同一个 `reviewLoop`。web profile 不挂 console exporter，日志行读不到；记录在账本里的这份才回答得了"运行中的 Host 是不是新构建"。本机实测：一个独立 DSH home 里完整启动 web profile，运行中的 Host 自己写下 `{"rounds":6,"reAsk":2,"resumeAfterRestart":2,"taskReviewBudget":12}`。
+  - **Lead 提示词同步**（`prompts/model-lead.md`）：「最多三轮」→ 按 Host 报出的上限继续接受并重提；审查失败会**自动重试**，拿到 hold 通知才来找用户。
+  - 覆盖：`tests/plan-review.spec.ts` 新增重试白名单/黑名单用例与 6 轮门禁用例；`native-tests/coordinator.spec.ts` 新增「两次无效裁决后自动重问并派工、全程无用户命令」「重试用尽即停并告知已重问」 「设定类故障一次都不重问」「第 5 轮修订后仍能拿到第 6 轮并派工」「最后一轮拒收 accepted、全 override 收尾」「轮次用尽后 skip 直接派工」「旧上限下记录的 skip 在快照移动后仍派工」七例；其中自动重问用例直接使用该会话两次失败的原因原文。`native-tests/coordinator.spec.ts` 另加两例：「重启打断的审查无需 foreman-retry 自动续上」，以及一条把整段流程跑通的验收用例 —— 两轮审查、五次尝试（其中三次失败）、一次接受修订、最终派工，全程不出现任何 `/fusion` 恢复命令。`vitest run` 890 通过；`test:host` 359 通过。
+  - **未实测**：真实 `gz/deepseek-v4.1-flash` 在「自动重问后的第二次 / 第三次」服从率，以及 6 轮上限下真实审查的总耗时。**未改动**：阻断意见在轮次用尽前仍不可 override；`/fusion foreman-skip` 仍只放行，不等于审查通过。
+- **Sidekick 持锁时，Lead 的桥接回放不再被误拒。** Lead 走 Antigravity 桥接路由时，每个工具步骤都以 `agy_tool` 回放；写锁守卫此前只豁免读工具、Fusion 控制工具和 `run_code`，于是 Sidekick 一拿到租约，Lead 的 `fusion_read_state`、`fusion_wait`、只读 shell 与 `read_file` 全部返回 `FUSION_LEAD_WRITE_CONFLICT`——既看不到 Worker 状态也等不到报告，第 2 轮以 `blocked` 结束（`session-977ccd80`）。回放只是呈现，真正的调用发生在 agy 自己的循环里：拦它拦不住写，却挡死了读。守卫现在把 transport replay 一并豁免；直接路由上的 Lead 写操作仍照旧被锁拒绝。
+  - 覆盖：`native-tests/coordinator.spec.ts` 新增「Sidekick 持锁时 Lead 回放一步不被拒」用例，并逐字验证修复前复现同一错误。
+
+## 1.5.8 — 2026-11-24
+
+- **最后一轮出 `concerns` 不再是"只能新开一份计划"的死胡同。** 同一会话的第 3 轮审查（`gz/deepseek-v4.1-flash`）返回 7 条意见、2 条阻断后，Lead 既不能 `accepted`（第 3 轮的 accepted 直接报错，第四轮不存在），也不能 override（阻断意见只有 warning 可以覆盖），而 `/fusion foreman-retry`、`/fusion foreman-model`、`/fusion foreman-skip` 三条恢复命令**都要求审查结果是 `unavailable`** —— 于是唯一出路是"发起新一轮计划"，那会把三轮审计全部丢掉、从第 1 轮重来，正是用户看到的循环。
+  - `authorizeForemanRecovery`：`concerns` + 已到轮次上限现在也允许 `/fusion foreman-skip <理由>`（retry/model 仍只针对 `unavailable`，因为替换线路应当重跑同一轮而不是跳过）。
+  - `plan-review/skip-authorized` 的 reducer 守卫同步放宽：跳过可以指向"不可用"的审查，也可以指向"最后一轮 `concerns`"的审查；其它情形（已有 pending 请求、无理由、重复跳过）仍拒绝。
+  - `delegate`：命中的 skip 记录会对**同一份候选**记一条 `plan-review/skip-authorized` 并直接进入派工，**不再跑第四次审查**；那 2 条阻断意见以 `candidateDigest`/`round`/`failureWorkOrderId`/`reason` 留在账本里，`/fusion status` 与审查记录照旧可查。
+  - 覆盖：`native-tests/coordinator.spec.ts` 新增端到端用例（三轮 `concerns` → 用户 skip → 派工 → 验收完成，且 `plan-review/requested` 仍为 3 次）。全量 `vitest run` 881 通过、`test:host` 351 通过。
+  - **未改动**：阻断意见在最后一轮之前仍然不可 override，最后一轮的上限仍然是 3；这次只补上了"用户明确放行"的那条路。
+
+## 1.5.7 — 2026-11-24
+
+- **引用读到文件末尾不再被判为"引用不存在"。** 同一会话 `session-2dbc59d5` 的第 3 轮：工长用 `sed -n 1,120p` 读了 `tests/fusion-settings-agy.spec.ts`（实际 107 行），回来把 `inspected` 写成 `1-120`；`verifyForemanCitations` 要求 `endLine <= 行数`，于是整份第三轮审计被判 `unavailable`（`inspected cites tests/fusion-settings-agy.spec.ts:1-120, which does not resolve: the file has 107 lines`），计划再次停在未派工。
+  - 规则改为：区间**结尾**越界只夹取到文件真实末尾（这正是 `sed -n 1,Np` 在短文件上返回的内容，也是 Host 实际打开的字节，摘要照常记录）；区间**起点**越界（指向不存在的行）仍然整份作废，绝对路径、目录、文件不存在等失败一并保持致命。
+  - 覆盖：`tests/plan-review.spec.ts` 的引用校验用例改为「越界结尾被夹取且带摘要，起点越界仍作废」；全量 `vitest run` 880 通过。**未验证**：真实模型在越界引用上的出现频率（只按本次事件与 `sed`/`read` 的输出语义推断）。
+- **重试不再被"与计划无关的仓库改动"毁掉。** 同一会话 11:04 执行 `/fusion foreman-retry`：恢复决定记录成功，`fusion_resume_plan` 却报 `The original candidate no longer matches current requirements or workspace evidence`。原因是候选由**当前工作区**重建，而候选摘要含 `baseSnapshot`（[`src/plan-review.ts`](src/plan-review.ts) 的语义投影），那段时间同一个 checkout 被插件自身升级改过（`src/`、`tests/`、`lib/`、README、CHANGELOG 全变）→ 摘要必然不同 → 只能推翻重来（多花了约 20 分钟和两轮审查）。
+  - `FrozenPlanInput` 现在同时保存**审查时的候选本体**；`fusion_resume_plan` 把它交给 `delegate`，摘要不一致时用新增的 `planDrift()` 比较语义投影**去掉工作区绑定字段**（`baseSnapshot`、`evidence`）后的部分：差异为空＝同一份计划、代码动过 → 按**原来的轮次**对当前快照重新审一次（不重置轮次预算、不重新规划）；差异非空 → 直接点名变了哪个字段（`brief`、`userMessages`、`allowedPaths`…）而不是一句摘要不符。
+  - 覆盖：`tests/plan-review.spec.ts` 新增 `planDrift` 用例；`native-tests/coordinator.spec.ts` 新增两例端到端（改一个 allowedPaths 之外的文件后 retry → 第二轮审查用新摘要、轮次仍为 1 并派工，存了候选与旧格式文档两条路径各跑一遍；用户新增要求后 retry → 拒绝并点名 `userMessages`）。全量 `vitest run` 881 通过、`test:host` 350 通过。**未验证**：`allowedPaths` 内文件变动与改动后的快照重审在真实仓库里的耗时。
+
+## 1.5.6 — 2026-11-24
+
+- **一份审计不再因为一个键放错位置而整份作废。** 实测会话 `session-2dbc59d5` 第 2 轮：`gz/deepseek-v4.1-flash` 把 `decisionChallenges` 写进了 `acceptanceAudit`（合法 JSON、`candidateDigest`/`verdict` 都对，只是嵌套错位），解析器按 fail-closed 直接判 `unavailable`，8 条 finding、18 处引用全部丢弃，计划滞留未派工 —— 而卡住不答反而会自动重试一次。
+  - 新增一次**限定的修补请求**（`foremanRepairInstruction`）：答案解析失败时，把被拒的原文留在 transcript 里，用同一个候选、同一条线路、同一个 clock 再发一个**无工具**回合，指令只写明 Host 的确切校验错误并要求"同一份审计、只改正形状"。不重新审查、不允许改判、不产生新候选；修补后的答案仍走同一解析器与引用校验，而第二次仍不合规就明确报告"still invalid after one repair request"，不再追问。
+  - 修补请求若始终不回答（stall/超时），返回的仍是**形状错误本身**而不是"线路安静了"，因为要改哪个键是 Lead 唯一能处理的信息；用户取消仍按取消报告。
+  - 修补回合若索要工具，判为"answered the repair request with N tool call(s)"：形状问题是线路问题，不是检查预算问题。
+  - 新增 `FOREMAN_ASSESSMENT_OUTLINE`：与 `foremanAssessmentSchema()` 同义的紧凑契约文本，作为候选 JSON 之后的第二个 user 块随请求发出，明确写出 `acceptanceAudit` 与 `decisionChallenges` 是**兄弟节点**、每个 section 只含自己那三个数组。system prompt 保持逐字不变。
+  - 覆盖：`tests/plan-review.spec.ts` 新增四例（错位后修补成功且 finding 原样保留、两次不合规只问一次、修补回合索要工具、契约文本与 schema 键位不漂移；另断言首轮请求带 outline 块）。全量 `vitest run` 880 通过；`DSHX_HARNESS=… pnpm test:host` 347 通过。**未实测**：真实 `deepseek-v4.1-flash` 在修补回合的服从率，只验证了协议与错误路径。
+
 ## 1.5.5 — 2026-11-23
 
 - **接通 Antigravity 模型的工长审查（此前被误判为"没有无工具模式"）。** 直接推理通道其实已经可用，失败原因是模型实体名：后端按**每个推理强度一个实体**发布（`gemini-4-hydrogen-high`、`gemini-3.8-flash-medium`、`gemini-4-argon-high`），`agy models` 把它们折成"基础 id + efforts"，而 Fusion 直接把基础 id 当实体名发了出去；`toCanonicalWarmupModel` 又会把 `gemini-4-argon-high` 重写成 `gemini-4-argon`。裸 id 不是模型，实测 404/429。

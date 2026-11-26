@@ -356,7 +356,21 @@ function applyPayload(state: TaskState | undefined, event: FusionEvent): TaskSta
       const next = need(state, event)
       const { candidateDigest, round, failureWorkOrderId, commandId, reason } = event.payload
       const failure = next.planReviews?.findLast(r => r.candidateDigest === candidateDigest && r.round === round)
-      if (next.pendingPlanReview || failure?.outcome !== 'unavailable' || failure.workOrderId !== failureWorkOrderId
+      /**
+       * A skip names a review the Lead could not answer: an unavailable one, or a `concerns`
+       * verdict on the last round, where accepting a finding needs a round the cap forbids and
+       * a blocking finding is not the author's to overrule.
+       */
+      /**
+       * This guard is consistency, not authority: only a user command writes the recovery
+       * document, and `delegate` only appends this event when that document names this exact
+       * review. So it accepts a skip for any `concerns` review, and in particular for one whose
+       * round no longer reaches the bound — a skip recorded under an older bound is a decision the
+       * user already made, and it must not be re-judged here.
+       */
+      const skippable = failure !== undefined && (failure.outcome === 'unavailable'
+        || (failure.outcome === 'assessment' && failure.assessment?.verdict === 'concerns'))
+      if (next.pendingPlanReview || !skippable || failure.workOrderId !== failureWorkOrderId
         || !commandId || !reason.trim() || next.planReviewSkips?.some(skip => skip.failureWorkOrderId === failureWorkOrderId)) {
         throw new FusionError(EVENT_CONFLICT, 'A human skip must reference one currently unavailable review')
       }

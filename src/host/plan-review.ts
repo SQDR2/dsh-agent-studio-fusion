@@ -8,7 +8,7 @@ import type { PhysicalRoute, PlanReviewCandidate } from '../contracts.js'
 import type { SessionBinding } from './bindings.js'
 import { markForemanReview, type NativeAuxiliaryRequests } from './native-auxiliary.js'
 import { FOREMAN_NO_PROGRESS_TIMEOUT_MS } from '../profile/foreman.js'
-import { FOREMAN_SYSTEM_PROMPT, parseForemanAssessment, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
+import { FOREMAN_ASSESSMENT_OUTLINE, FOREMAN_SYSTEM_PROMPT, parseForemanAssessment, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
 import { executeForemanTool, foremanToolSchemas, verifyForemanCitations } from './plan-review-tools.js'
 import type { ScopedToolService } from './tool-seam.js'
 
@@ -65,6 +65,24 @@ export const FOREMAN_FINAL_ANSWER_INSTRUCTION =
   + 'defined by the schema, using only evidence you have already read. Do not ask for more tools and do not '
   + 'explain this instruction. If your findings are incomplete, report the ones you can support and set '
   + 'verdict to "concerns" rather than claiming "ready" without inspected ranges.'
+
+/**
+ * The instruction that turns "your answer did not parse" into "write it again, correctly".
+ *
+ * This is the only repair a review gets, and it is deliberately narrow: it names the validation
+ * error the Host produced, asks for the same assessment rather than a second one, and takes away
+ * the tools so the turn can only be the corrected JSON. Content is not reopened — a finding the
+ * reviewer already wrote stays a finding — so an operator debugging a plan sees the same audit
+ * with its nesting fixed, and a reviewer cannot use the repair to change its mind about a verdict
+ * the Lead has already read.
+ */
+export function foremanRepairInstruction(reason: string): string {
+  return `Your previous answer was rejected by the Host before it could be read as an assessment: ${reason}. `
+    + 'Return that same assessment again, as the single JSON object the output contract defines, with the invalid '
+    + 'field moved to the place the contract gives it. Keep the candidateDigest, the verdict and the findings you '
+    + 'already wrote; this is a repair of the shape, not a second review. Rewrite the whole object, do not explain '
+    + 'this instruction, and do not ask for tools.'
+}
 
 /**
  * The window a review gets before it has shown any work.
@@ -262,7 +280,9 @@ export class NativePlanReviewService implements PlanReviewModule {
    * the answer asked for, appends that turn and its results, and streams again. It ends when a
    * response asks for no tools (that text is the assessment), when a budget aborts it, or when
    * the review has spent its inspections — in which case it is asked for the verdict it can
-   * already write, rather than discarded.
+   * already write, rather than discarded. An answer that does not parse is not discarded either:
+   * it earns one tool-less repair request naming the exact defect (see
+   * {@link foremanRepairInstruction}), because a misplaced key is not a missing audit.
    *
    * Two budgets answer different questions. The stall window asks whether this request ever
    * started answering, so a route that produced nothing can be reported as a stall and retried
@@ -286,7 +306,13 @@ export class NativePlanReviewService implements PlanReviewModule {
 
     const messages: GenerateOptions['messages'] = [
       createUserMessage({
-        content: [{ type: 'text', text: JSON.stringify(candidate) }],
+        content: [
+          { type: 'text', text: JSON.stringify(candidate) },
+          // The contract travels with the candidate, not in the system prompt: the shape is
+          // stated where the answer is written, and the prompt stays the role instruction it
+          // was. See {@link FOREMAN_ASSESSMENT_OUTLINE} for why the nesting is spelled out.
+          { type: 'text', text: FOREMAN_ASSESSMENT_OUTLINE },
+        ],
         source: { kind: FUSION_SOURCE_KIND },
       }),
     ]
@@ -297,6 +323,10 @@ export class NativePlanReviewService implements PlanReviewModule {
     // Set once the review has been asked for its verdict: the next answer is the assessment,
     // and a request for more tools at that point is non-convergence rather than progress.
     let concluding = false
+    // The one shape repair this review is allowed, and the defect it is repairing: both stay
+    // undefined until an answer fails to parse.
+    let repairRequested = false
+    let shapeFailure: string | undefined
 
     for (;;) {
       if (combined.aborted) {
@@ -316,7 +346,7 @@ export class NativePlanReviewService implements PlanReviewModule {
         ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort as GenerateOptions['reasoningEffort'] } : {}),
         system: FOREMAN_SYSTEM_PROMPT,
         messages: [...messages],
-        tools: concluding ? [] : tools,
+        tools: concluding || repairRequested ? [] : tools,
         maxTokens: maxOutputTokens,
         signal,
         sessionId: this.agent.id,
@@ -338,17 +368,57 @@ export class NativePlanReviewService implements PlanReviewModule {
         clearTimeout(stallTimer)
       })
       clearTimeout(stallTimer)
-      if (turn.cause) return { cause: turn.cause, sawChunk, toolCalls }
+      if (turn.cause) {
+        // A repair request that never answers still ends the review on the defect that made it
+        // necessary: the Lead has to know which field to fix, not that the route went quiet
+        // afterwards. A cancellation keeps its own cause, because the user's reason is what
+        // matters there.
+        return shapeFailure !== undefined && turn.cause !== 'caller'
+          ? {
+            outcome: {
+              kind: 'unavailable',
+              reason: `Foreman answered with an invalid assessment (${shapeFailure}) and the repair request did not `
+                + 'answer; the plan was not reviewed.',
+            },
+            sawChunk,
+            toolCalls,
+          }
+          : { cause: turn.cause, sawChunk, toolCalls }
+      }
       if (turn.outcome) return { outcome: turn.outcome, sawChunk, toolCalls }
 
       const answered = turn.turn!
+      const assistantSource = {
+        provider: route.provider,
+        model: route.model,
+        ...(answered.replayState === undefined ? {} : { replayState: answered.replayState }),
+      }
       if (answered.calls.length === 0) {
         const outcome = parseForemanAssessment(answered.text, candidate)
-        return {
-          outcome: outcome.kind === 'unavailable' ? outcome : verified(outcome, root),
-          sawChunk,
-          toolCalls,
+        if (outcome.kind !== 'unavailable') return { outcome: verified(outcome, root), sawChunk, toolCalls }
+        // A shape error is a formatting mistake, not a missing review: the answer is already in
+        // the transcript, and one more turn naming the exact defect costs far less than a whole
+        // review round the Lead can only recover from by asking the user. It is bounded, not
+        // retried — one repair, no tools, the same candidate and the same clock — and the
+        // repaired answer goes through the same parser and citation check, so nothing becomes
+        // acceptable merely by being asked for twice.
+        if (repairRequested || combined.aborted || clock.remainingMs <= 0) {
+          return {
+            outcome: repairRequested
+              ? { kind: 'unavailable', reason: `Foreman output was still invalid after one repair request: ${outcome.reason}` }
+              : outcome,
+            sawChunk,
+            toolCalls,
+          }
         }
+        repairRequested = true
+        shapeFailure = outcome.reason
+        messages.push(createAssistantMessage({ content: answered.blocks, source: assistantSource }))
+        messages.push(createUserMessage({
+          content: [{ type: 'text', text: foremanRepairInstruction(outcome.reason) }],
+          source: { kind: FUSION_SOURCE_KIND },
+        }))
+        continue
       }
 
       // The guard is checked before the calls run. Reaching it does not throw the review away:
@@ -369,6 +439,18 @@ export class NativePlanReviewService implements PlanReviewModule {
       const atInspectionCap = toolCalls + answered.calls.length > FOREMAN_MAX_TOOL_CALLS
       // No ceiling means the review is never "out of room": it ends on its verdict.
       const outOfRoom = reserveMs > 0 && (clock.ceilingRemainingMs ?? Infinity) <= reserveMs
+      if (repairRequested) {
+        return {
+          outcome: {
+            kind: 'unavailable',
+            reason: `Foreman answered the repair request with ${answered.calls.length} tool call(s) instead of a `
+              + 'corrected assessment; the plan was not reviewed. Its output shape, not its inspection budget, is '
+              + 'what needs fixing, so point the review at a route that follows the contract.',
+          },
+          sawChunk,
+          toolCalls,
+        }
+      }
       if (concluding) {
         return {
           outcome: {
@@ -380,11 +462,6 @@ export class NativePlanReviewService implements PlanReviewModule {
           sawChunk,
           toolCalls,
         }
-      }
-      const assistantSource = {
-        provider: route.provider,
-        model: route.model,
-        ...(answered.replayState === undefined ? {} : { replayState: answered.replayState }),
       }
       if (atInspectionCap || outOfRoom) {
         clock.extend(Math.max(FOREMAN_TOOL_CALL_BUDGET_MS, reserveMs))

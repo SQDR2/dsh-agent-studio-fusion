@@ -429,6 +429,13 @@ function cited(citation: ForemanCitation, digest: string): ForemanCitation {
  * has told us its other claims are equally unchecked. The digest is recorded on the citation
  * so the persisted record proves which revision of those bytes the reviewer read, even after
  * the file changes underneath it.
+ *
+ * One failure is not fatal: a range that ends past the last line. The reviewer writes the range
+ * it *asked* its read for, and a read that ran off the end returns every line there is — a
+ * `sed -n 1,120p` on a 107-line file answers with 107 lines, and the reviewer then cites
+ * 1-120. That range names the whole file, so it is clamped to the last line and digested, which
+ * is the code the reviewer actually saw. A range that *starts* past the end names nothing and
+ * still discards the assessment, as does every other unresolved citation.
  */
 export function verifyForemanCitations(assessment: ForemanAssessment, root: string | undefined):
 { ok: true; assessment: ForemanAssessment } | { ok: false; reason: string } {
@@ -443,7 +450,7 @@ export function verifyForemanCitations(assessment: ForemanAssessment, root: stri
   ]
   const digests = new Map<string, string>()
   const problems: string[] = []
-  /** Resolve one cited range; returns the reason it does not resolve. */
+  /** Resolve one cited range; returns the reason it does not resolve, and clamps an overrun. */
   const check = (citation: ForemanCitation): string | undefined => {
     if (isAbsolute(citation.path)) return 'the path is absolute, and citations are workspace-relative'
     let absolute: string
@@ -455,7 +462,8 @@ export function verifyForemanCitations(assessment: ForemanAssessment, root: stri
       if (!lstatSync(absolute).isFile()) return 'the path is not a regular file'
       lines = fileLines(readFileSync(absolute, 'utf8'))
     } catch { return 'the file does not exist' }
-    if (citation.endLine > lines.length) return `the file has ${lines.length} lines, so the range is not in it`
+    if (citation.startLine > lines.length) return `the file has ${lines.length} lines, so the range starts past its end`
+    if (citation.endLine > lines.length) citation.endLine = lines.length
     if (!digests.has(citation.path)) digests.set(citation.path, sha256Hex(readFileSync(absolute)))
     return undefined
   }

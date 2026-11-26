@@ -336,9 +336,10 @@ describe('plan review reducer binding', () => {
 
   it('accepts only the rounds the gate can run', () => {
     // The bound is FOREMAN_MAX_REVIEW_ROUNDS, named once: a round the gate would never run must
-    // not be recorded, and a fourth round is past the point where the plan is oscillating.
-    expect(() => reduce(base(), requested({ round: FOREMAN_MAX_REVIEW_ROUNDS + 1 }))).toThrow(/round must be 1\.\.3/)
-    expect(() => reduce(base(), requested({ round: 0 }))).toThrow(/round must be 1\.\.3/)
+    // not be recorded, and one past the bound is past the point where the plan is oscillating.
+    const bound = new RegExp(`round must be 1\\.\\.${FOREMAN_MAX_REVIEW_ROUNDS}`)
+    expect(() => reduce(base(), requested({ round: FOREMAN_MAX_REVIEW_ROUNDS + 1 }))).toThrow(bound)
+    expect(() => reduce(base(), requested({ round: 0 }))).toThrow(bound)
     expect(() => reduce(base(), requested({ round: FOREMAN_MAX_REVIEW_ROUNDS }))).not.toThrow()
   })
 

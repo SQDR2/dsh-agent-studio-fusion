@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
-import type { Digest, ForemanDisposition, FusionEvent, PairProfile, PhysicalRoute, RequirementCoverage, Role, TaskId } from '../contracts.js';
+import type { Digest, ForemanDisposition, FusionEvent, PairProfile, PhysicalRoute, PlanReviewCandidate, RequirementCoverage, Role, TaskId } from '../contracts.js';
 import { type PlanReviewModule } from '../plan-review.js';
 import { WorkspaceWriteLease } from '../execution/write-lease.js';
 import type { ResolvedProfile } from '../profile/resolve.js';
@@ -247,7 +247,17 @@ export declare class FusionCoordinator {
         route?: PhysicalRoute;
         note?: string;
     }): void;
-    delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text', expectedDigest?: Digest): Promise<string>;
+    delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text', expectedDigest?: Digest, 
+    /**
+     * What the review was given, when this call resumes it: the candidate itself when the
+     * document stored it, the round it was in, and the user message the plan was written
+     * against (the only plan input not carried in `args`).
+     */
+    frozenReview?: {
+        candidate?: PlanReviewCandidate;
+        round: number;
+        sourceSeq: number;
+    }): Promise<string>;
     rework(agent: Agent, feedback: string, exec: ToolRunContext, block?: boolean, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[], authority?: readonly string[]): Promise<string>;
     review(agent: Agent, decision: 'accept' | 'rework' | 'needs-decision', reason: string, exec: ToolRunContext, verdicts?: readonly {
         index: number;

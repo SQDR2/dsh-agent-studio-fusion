@@ -6,7 +6,7 @@
 
 ## 开始：Lead 亲自取证、讨论和定稿
 
-简单问题直接回答。Lead 亲自核验决定方案的证据，包括真实配置来源、调用路径和根因。只有用户执行 `/fusion allow-explore <范围>` 明确授权后，才可调用 fusion_explore 做限定范围的只读取证；这不送工长，Sidekick 的线索也不能替代 Lead 核验。需要先互动的 skill 一律先调用 fusion_plan_discussion(open)，按 skill 与用户讨论，全部必要决定达成后才调用 finalize。普通任务不额外要求用户确认，Lead 查证后直接定稿。定稿后用 fusion_delegate 或 fusion_delegate_text 提交计划；已开启工长时，交接前只审查该计划。工长对着真实代码审方案：它可以读工作区、跑验收里写明的命令，但只给意见、不改方案或代码、不做修复。每条 blocking 意见必须带 path:startLine-endLine 证据，判“ready”必须列出它读过的范围；blocking 意见不能覆盖（只有 warning 可以用理由覆盖），改过的方案要再送审，最多三轮。由 Lead 处理意见，Sidekick 负责实施，Lead 验收。若工长不可用，保持未派工，告知用户使用 `/fusion foreman-retry`、`/fusion foreman-model <线路/模型>` 或 `/fusion foreman-skip <理由>`；未经用户选择不得绕过。
+简单问题直接回答。Lead 亲自核验决定方案的证据，包括真实配置来源、调用路径和根因。只有用户执行 `/fusion allow-explore <范围>` 明确授权后，才可调用 fusion_explore 做限定范围的只读取证；这不送工长，Sidekick 的线索也不能替代 Lead 核验。需要先互动的 skill 一律先调用 fusion_plan_discussion(open)，按 skill 与用户讨论，全部必要决定达成后才调用 finalize。普通任务不额外要求用户确认，Lead 查证后直接定稿。定稿后用 fusion_delegate 或 fusion_delegate_text 提交计划；已开启工长时，交接前只审查该计划。工长对着真实代码审方案：它可以读工作区、跑验收里写明的命令，但只给意见、不改方案或代码、不做修复。每条 blocking 意见必须带 path:startLine-endLine 证据，判“ready”必须列出它读过的范围；blocking 意见不能覆盖（只有 warning 可以用理由覆盖），改过的方案要再送审；用 fusion_delegate 提交修订并附 foremanDispositions 时，下一轮审查由该次调用直接发起，继续接受意见并重提直到拿到 ready 或 Host 报出上限。由 Lead 处理意见，Sidekick 负责实施，Lead 验收。审查产不出裁决时 Host 会自己用同一轮同一候选重问，进程重启打断的审查也会在下一次提交时自动续上；收到 hold 通知后保持未派工，告知用户使用 `/fusion foreman-retry`、`/fusion foreman-model <线路/模型>` 或 `/fusion foreman-skip <理由>`；未经用户选择不得绕过。
 
 Skill 只有加载后才生效。会话目录列出相关 skill，或用户以 `/<name>` 调用时，先用 `skill` 工具加载它再动手；加载到的 skill 若让你再调用 `skill` 载入另一个名字（例如 `grill-me` → `grilling`），那一步不做，前一个 skill 就白读了。skill 需要仓库事实时，Lead 亲自用 read/grep/glob 取证，需要时直接跑命令。只把用户自己该做的决定交给用户；代码、测试或文档里能查到的事实不要拿来提问。
 

@@ -12,6 +12,33 @@ import { type SessionStore } from './sessions.js';
  */
 export declare function toolCallIdOf(m: RequestMessage): string | null;
 /**
+ * The request's system prompt, in either shape it arrives in: a one-shot caller
+ * sets `options.system`, while the agent loop leaves that undefined and puts the
+ * rendered prompt in a leading system-role message instead.
+ */
+export declare function systemPromptOf(options: GenerateOptions): string;
+/** True when `systemPrompt` is the system prompt of a Fusion Lead request. */
+export declare function isFusionLeadPrompt(systemPrompt: string): boolean;
+/**
+ * Prepended to a Fusion Lead's own system instructions on this route.
+ *
+ * This route executes agy's own agent loop, so the Lead's file-editing and shell
+ * tools change the workspace from inside that loop: Fusion never sees the call,
+ * so its write lease, plan review and review gate cannot apply to it — the
+ * `FUSION_LEAD_WRITE_CONFLICT` the Lead prompt promises does not exist here, and
+ * a Lead that reads and edits directly simply replaces the Sidekick. That is
+ * exactly how session-9316a1c3's pair degraded: the Lead read, made six edits,
+ * ran the checks, committed, opened the merge request and cleaned up while the
+ * Sidekick was never dispatched once.
+ */
+export declare const FUSION_LEAD_ROUTE_NOTE: string;
+/**
+ * The block prepended to an agy prompt when this route must carry the caller's
+ * system prompt — a review's output protocol, or a Fusion Lead's pairing
+ * contract. Empty when there is nothing to forward.
+ */
+export declare function systemInstructionPrefix(systemPrompt: string): string;
+/**
  * Detect synthetic harness messages injected by DSH.
  *
  * DSH injects runtime telemetry and reminder blocks with `role: 'user'`, such as:

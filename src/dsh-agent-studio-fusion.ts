@@ -9,6 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ModelModality } from '@deepseek-ai/dsh-llm'
 import { runPlanningCommand } from './host/planning-commands.js'
+import { foremanReviewLoop } from './plan-review.js'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -502,7 +503,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             control: state.control, workerId: state.acceptedChild, modelCalls: usage.length,
             cacheKeepaliveCalls: usage.filter(row => row.purpose === 'cache-keepalive').length,
             compactionCalls: usage.filter(row => row.purpose === 'compaction').length,
-            unfinishedEffects, ...(unfinishedEffects.length ? { recoveryHint: bi('请核对中断的工具操作，确认对应命令及子进程已停止；Host 退出不代表这些操作已结束。', 'Check the interrupted tool operations and confirm their commands and child processes stopped; a Host exit does not end them.') } : {}),
+            unfinishedEffects,
+            // Which review loop this process is running. A stale bundle is otherwise invisible
+            // until behaviour differs, and the behaviour that differs is the loop a user waits on.
+            reviewLoop: foremanReviewLoop(),
+            ...(unfinishedEffects.length ? { recoveryHint: bi('请核对中断的工具操作，确认对应命令及子进程已停止；Host 退出不代表这些操作已结束。', 'Check the interrupted tool operations and confirm their commands and child processes stopped; a Host exit does not end them.') } : {}),
             ...(() => {
               // The same money the panel shows, so `/fusion status` and the panel
               // never disagree. Read-only: this never starts an agent or a model call.
@@ -548,5 +553,19 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     const selected = bindings.selected()[0]
     if (selected) await getRuntime({ profile: selected.profile, prompts: selected.prompts })
   }
-  ctx.logger.info('[my-plugins/dsh-fusion] loaded')
+  /**
+   * Record which review loop this process is running, where a running Host can be asked.
+   *
+   * The plugin is loaded once per process from a built bundle, so a stale bundle is invisible
+   * until behaviour differs — and the behaviour that differs is exactly the loop a user is
+   * waiting on. A log line is not enough: the web profile mounts no console exporter, so the
+   * line never reaches anywhere a user or a probe can read. This durable row is, and
+   * `/fusion status` reports the same numbers.
+   */
+  const reviewLoop = foremanReviewLoop()
+  try { store.writeDocument('fusion:review-loop', 0, { schemaVersion: 1, ...reviewLoop }) }
+  catch (error) { ctx.logger.warn(`[my-plugins/dsh-fusion] could not record the review loop: ${String(error)}`) }
+  ctx.logger.info(`[my-plugins/dsh-fusion] loaded (review loop: rounds=${reviewLoop.rounds},`
+    + ` re-ask=${reviewLoop.reAsk}, resume-after-restart=${reviewLoop.resumeAfterRestart},`
+    + ` task-review-budget=${reviewLoop.taskReviewBudget})`)
 }

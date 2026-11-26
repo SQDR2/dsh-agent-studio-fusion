@@ -549,7 +549,7 @@ function renderFamilyQuotaBar(
 			? `${(rawFraction * 100).toFixed(1)}% (raw: ${rawFraction})${rawReset ? ` · reset: ${rawReset}` : ''}`
 			: resetStr ? `↻ ${resetStr}` : undefined;
 		return h('div', { style: { display: 'flex', alignItems: 'center', fontSize: '11.5px', margin: '4px 0' } },
-			h('span', { style: { width: '52px', color: 'var(--agy-text-window-label)', fontSize: '11px', fontWeight: 700, flexShrink: 0 } }, windowName),
+			h('span', { style: { minWidth: '72px', whiteSpace: 'nowrap', color: 'var(--agy-text-secondary)', fontSize: '12px', fontWeight: 500, flexShrink: 0 } }, windowName),
 			h('div', {
 				className: isShimmer ? 'agy-shimmer-track' : '',
 				style: S.progressBarBg,
@@ -560,32 +560,34 @@ function renderFamilyQuotaBar(
 						width: `${percent < 0 ? 100 : percent}%`,
 						height: '100%',
 						background: c.bar,
-						borderRadius: '3px',
+						borderRadius: '999px',
 					},
 				}),
 			),
-			h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: '140px', justifyContent: 'flex-end', flexShrink: 0 } },
+			h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: '185px', justifyContent: 'flex-end', flexShrink: 0, fontVariantNumeric: 'tabular-nums' } },
 				h('span', {
 					title: tooltipText,
 					style: {
-						padding: '2px 7px',
+						padding: '2px 6px',
 						borderRadius: '4px',
 						background: c.bg,
 						color: c.text,
 						border: `1px solid ${c.border}`,
-						fontWeight: 700,
+						fontWeight: 600,
 						fontSize: '11.5px',
+						minWidth: '46px',
+						textAlign: 'center',
 						lineHeight: 1.2,
 						cursor: tooltipText ? 'help' : 'default',
 					},
 				}, percent < 0 ? '—' : `${percent}%`),
-				resetStr ? h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '11px', fontWeight: 500 } }, `↻ ${resetStr}`) : null,
+				resetStr ? h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '11px', fontWeight: 500, minWidth: '132px', textAlign: 'right', whiteSpace: 'nowrap' } }, `↻ ${resetStr}`) : null,
 			),
 		);
 	};
 
-	return h('div', { style: { margin: '6px 0', padding: '8px 10px', background: 'var(--agy-bg-subbox)', borderRadius: '7px', border: '1px solid var(--agy-border-box)' } },
-		h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700, fontSize: '12.5px', marginBottom: '5px', color: 'var(--agy-text-primary)' } },
+	return h('div', { key: familyKey, style: { padding: '8px 0', borderTop: familyKey === 'google' ? 'none' : '1px solid var(--agy-border-divider)' } },
+		h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600, fontSize: '12.5px', marginBottom: '5px', color: 'var(--agy-text-primary)' } },
 			brandIcon(FAMILY_BRAND[familyKey], 14),
 			h('span', null, label),
 		),
@@ -613,241 +615,268 @@ export const AGY_CONSOLE_CSS = `
 
 .agy-console {
 	--agy-font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif);
-	--agy-bg-panel: var(--dsw-alias-bg-layer-2, #ffffff);
-	--agy-bg-card: var(--dsw-alias-bg-layer-2, #ffffff);
-	--agy-bg-card-primary: #f0f7ff;
-	--agy-bg-header: var(--dsw-alias-bg-layer-1, #f8fafc);
+	--agy-bg-panel: var(--dsw-alias-bg-module-platform, #ffffff);
+	--agy-bg-card: var(--dsw-alias-bg-module-platform, #ffffff);
+	--agy-bg-card-primary: var(--dsw-alias-bg-layer-1, #f8fafc);
+	--agy-bg-header: var(--dsw-alias-bg-module-platform, #f8fafc);
 	--agy-bg-box: var(--dsw-alias-bg-layer-1, #f8fafc);
-	--agy-bg-subbox: var(--dsw-alias-bg-layer-3, #f1f5f9);
+	--agy-bg-subbox: var(--dsw-alias-bg-layer-2, #f1f5f9);
 	--agy-bg-input: var(--dsw-alias-bg-layer-1, #ffffff);
-	--agy-bg-btn: var(--dsw-alias-bg-layer-3, #f1f5f9);
+	--agy-bg-btn: var(--dsw-alias-bg-layer-1, #f1f5f9);
 	--agy-bg-btn-hover: var(--dsw-alias-interactive-bg-hover, #e2e8f0);
-	--agy-bg-btn-primary: var(--dsw-alias-state-business-primary, #2563eb);
-	--agy-bg-progress-track: #e2e8f0;
+	--agy-bg-btn-primary: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #1677ff));
+	--agy-bg-progress-track: var(--dsw-alias-bg-layer-2, #e2e8f0);
 
 	--agy-border-card: var(--dsw-alias-border-l2, #e2e8f0);
-	--agy-border-card-primary: #3b82f6;
-	--agy-border-box: var(--dsw-alias-border-l1, #e2e8f0);
-	--agy-border-subbox: var(--dsw-alias-border-l2, #cbd5e1);
+	--agy-border-card-primary: var(--dsw-alias-border-l1, #cbd5e1);
+	--agy-border-box: var(--dsw-alias-border-l2, #e2e8f0);
+	--agy-border-subbox: var(--dsw-alias-border-l1, #cbd5e1);
 	--agy-border-input: var(--dsw-alias-border-l2, #cbd5e1);
-	--agy-border-input-focus: var(--dsw-alias-state-business-primary, #2563eb);
+	--agy-border-input-focus: var(--dsw-alias-brand-primary, #1677ff);
 	--agy-border-btn: var(--dsw-alias-border-l2, #cbd5e1);
-	--agy-border-btn-primary: #2563eb;
-	--agy-border-divider: var(--dsw-alias-border-l2, #e2e8f0);
+	--agy-border-btn-primary: transparent;
+	--agy-border-divider: var(--dsw-alias-border-l1, #e2e8f0);
 
 	--agy-text-primary: var(--dsw-alias-label-primary, #0f172a);
 	--agy-text-secondary: var(--dsw-alias-label-secondary, #334155);
 	--agy-text-tertiary: var(--dsw-alias-label-tertiary, #64748b);
 	--agy-text-muted: var(--dsw-alias-label-caption, #94a3b8);
 	--agy-text-btn: var(--dsw-alias-label-primary, #0f172a);
-	--agy-text-btn-primary: #ffffff;
-	--agy-text-window-label: #2563eb;
+	--agy-text-btn-primary: var(--dsw-alias-label-primary-foreground, #ffffff);
+	--agy-text-window-label: var(--dsw-alias-label-secondary, #334155);
 
-	--agy-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.05);
-	--agy-shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.08);
-	--agy-shadow-card-primary: 0 0 0 1px #3b82f6, 0 4px 14px rgba(37, 99, 235, 0.12);
+	--agy-shadow-card: none;
+	--agy-shadow-card-hover: 0 1px 3px rgba(0, 0, 0, 0.05);
+	--agy-shadow-card-primary: none;
 	--agy-shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.18);
 	--agy-modal-backdrop: rgba(15, 23, 42, 0.5);
 
 	/* Badges */
-	--agy-badge-primary-bg: #dbeafe;
-	--agy-badge-primary-text: #1e40af;
-	--agy-badge-primary-border: #60a5fa;
+	--agy-badge-primary-bg: var(--dsw-alias-bg-layer-1, #eff6ff);
+	--agy-badge-primary-text: var(--dsw-alias-brand-primary, #1677ff);
+	--agy-badge-primary-border: var(--dsw-alias-border-l2, #bfdbfe);
 
-	--agy-badge-tag-bg: #f1f5f9;
-	--agy-badge-tag-text: #334155;
-	--agy-badge-tag-border: #cbd5e1;
+	--agy-badge-tag-bg: var(--dsw-alias-bg-layer-1, #f1f5f9);
+	--agy-badge-tag-text: var(--dsw-alias-label-secondary, #334155);
+	--agy-badge-tag-border: var(--dsw-alias-border-l2, #cbd5e1);
 
-	--agy-badge-email-bg: #eff6ff;
-	--agy-badge-email-text: #1d4ed8;
-	--agy-badge-email-border: #bfdbfe;
+	--agy-badge-email-bg: var(--dsw-alias-bg-layer-1, #f8fafc);
+	--agy-badge-email-text: var(--dsw-alias-label-secondary, #334155);
+	--agy-badge-email-border: var(--dsw-alias-border-l2, #cbd5e1);
 
-	--agy-badge-proxy-bg: #ecfdf5;
-	--agy-badge-proxy-text: #047857;
-	--agy-badge-proxy-border: #a7f3d0;
+	--agy-badge-proxy-bg: var(--dsw-alias-bg-layer-1, #f8fafc);
+	--agy-badge-proxy-text: var(--dsw-alias-label-secondary, #334155);
+	--agy-badge-proxy-border: var(--dsw-alias-border-l2, #cbd5e1);
 
-	--agy-badge-ready-bg: #ecfdf5;
-	--agy-badge-ready-text: #047857;
-	--agy-badge-ready-border: #a7f3d0;
+	--agy-badge-ready-bg: rgba(16, 185, 129, 0.12);
+	--agy-badge-ready-text: #059669;
+	--agy-badge-ready-border: rgba(16, 185, 129, 0.35);
 
-	--agy-badge-unready-bg: #eff6ff;
-	--agy-badge-unready-text: #1d4ed8;
-	--agy-badge-unready-border: #bfdbfe;
+	--agy-badge-unready-bg: rgba(245, 158, 11, 0.12);
+	--agy-badge-unready-text: #d97706;
+	--agy-badge-unready-border: rgba(245, 158, 11, 0.35);
 
 	/* Quota status pills */
-	--agy-quota-high-bg: #ecfdf5;
-	--agy-quota-high-text: #047857;
-	--agy-quota-high-border: #a7f3d0;
-	--agy-quota-med-bg: #fffbeb;
+	--agy-quota-high-bg: rgba(16, 185, 129, 0.12);
+	--agy-quota-high-text: #059669;
+	--agy-quota-high-border: rgba(16, 185, 129, 0.3);
+	--agy-quota-med-bg: rgba(217, 119, 6, 0.12);
 	--agy-quota-med-text: #b45309;
-	--agy-quota-med-border: #fde68a;
-	--agy-quota-low-bg: #fef2f2;
+	--agy-quota-med-border: rgba(217, 119, 6, 0.3);
+	--agy-quota-low-bg: rgba(220, 38, 38, 0.12);
 	--agy-quota-low-text: #b91c1c;
-	--agy-quota-low-border: #fecaca;
-	--agy-quota-none-bg: #f1f5f9;
-	--agy-quota-none-text: #64748b;
-	--agy-quota-none-border: #cbd5e1;
+	--agy-quota-low-border: rgba(220, 38, 38, 0.3);
+	--agy-quota-none-bg: var(--dsw-alias-bg-layer-1, #f1f5f9);
+	--agy-quota-none-text: var(--dsw-alias-label-tertiary, #64748b);
+	--agy-quota-none-border: var(--dsw-alias-border-l2, #cbd5e1);
 
 	/* Danger button */
-	--agy-danger-bg: #fef2f2;
+	--agy-danger-bg: rgba(220, 38, 38, 0.08);
 	--agy-danger-text: #b91c1c;
-	--agy-danger-border: #fecaca;
-	--agy-danger-hover-bg: #fee2e2;
+	--agy-danger-border: rgba(220, 38, 38, 0.25);
+	--agy-danger-hover-bg: rgba(220, 38, 38, 0.15);
 
 	/* Warning banner */
-	--agy-warn-bg: #fffbeb;
+	--agy-warn-bg: rgba(217, 119, 6, 0.1);
 	--agy-warn-text: #92400e;
-	--agy-warn-border: #fcd34d;
-	--agy-warn-btn-bg: #fef3c7;
+	--agy-warn-border: rgba(217, 119, 6, 0.3);
+	--agy-warn-btn-bg: rgba(217, 119, 6, 0.15);
 	--agy-warn-btn-text: #92400e;
-	--agy-warn-btn-border: #f59e0b;
+	--agy-warn-btn-border: rgba(217, 119, 6, 0.35);
 
 	/* Toast notices */
-	--agy-toast-success-bg: #ecfdf5;
+	--agy-toast-success-bg: rgba(16, 185, 129, 0.12);
 	--agy-toast-success-text: #065f46;
-	--agy-toast-success-border: #6ee7b7;
-	--agy-toast-info-bg: #eff6ff;
-	--agy-toast-info-text: #1e40af;
-	--agy-toast-info-border: #93c5fd;
-	--agy-toast-warn-bg: #fffbeb;
+	--agy-toast-success-border: rgba(16, 185, 129, 0.3);
+	--agy-toast-info-bg: var(--dsw-alias-bg-layer-1, #eff6ff);
+	--agy-toast-info-text: var(--dsw-alias-label-primary, #0f172a);
+	--agy-toast-info-border: var(--dsw-alias-border-l2, #93c5fd);
+	--agy-toast-warn-bg: rgba(217, 119, 6, 0.1);
 	--agy-toast-warn-text: #92400e;
-	--agy-toast-warn-border: #fcd34d;
-	--agy-toast-error-bg: #fef2f2;
+	--agy-toast-warn-border: rgba(217, 119, 6, 0.3);
+	--agy-toast-error-bg: rgba(220, 38, 38, 0.1);
 	--agy-toast-error-text: #991b1b;
-	--agy-toast-error-border: #fca5a5;
+	--agy-toast-error-border: rgba(220, 38, 38, 0.3);
 
 	/* Auth Modal / Box */
-	--agy-auth-box-bg: #f0f7ff;
-	--agy-auth-box-border: #3b82f6;
+	--agy-auth-box-bg: var(--dsw-alias-bg-layer-1, #f0f7ff);
+	--agy-auth-box-border: var(--dsw-alias-border-l2, #3b82f6);
 
 	/* Segment control */
-	--agy-seg-group-bg: #e2e8f0;
-	--agy-seg-group-border: #cbd5e1;
-	--agy-seg-btn-text: #475569;
-	--agy-seg-btn-active-bg: var(--dsw-alias-state-business-primary, #2563eb);
-	--agy-seg-btn-active-text: #ffffff;
+	--agy-seg-group-bg: var(--dsw-alias-bg-module-platform, #e2e8f0);
+	--agy-seg-group-border: var(--dsw-alias-border-l2, #cbd5e1);
+	--agy-seg-btn-text: var(--dsw-alias-label-secondary, #475569);
+	--agy-seg-btn-active-bg: var(--dsw-alias-bg-layer-1, #ffffff);
+	--agy-seg-btn-active-text: var(--dsw-alias-label-primary, #0f172a);
 	--agy-seg-danger-bg: #dc2626;
 	--agy-seg-danger-text: #ffffff;
-	--agy-seg-danger-border: #b91c1c;
+	--agy-seg-danger-border: transparent;
 }
 
 :where(body[data-ds-dark-theme], body.dark, [data-theme="dark"]) .agy-console {
-	--agy-bg-panel: var(--dsw-alias-bg-layer-2, #0f172a);
-	--agy-bg-card: var(--dsw-alias-bg-layer-2, #1e293b);
-	--agy-bg-card-primary: #111d33;
-	--agy-bg-header: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-bg-panel: var(--dsw-alias-bg-module-platform, #0f172a);
+	--agy-bg-card: var(--dsw-alias-bg-module-platform, #1e293b);
+	--agy-bg-card-primary: var(--dsw-alias-bg-layer-1, #111d33);
+	--agy-bg-header: var(--dsw-alias-bg-module-platform, #1e293b);
 	--agy-bg-box: var(--dsw-alias-bg-layer-1, #0f172a);
-	--agy-bg-subbox: var(--dsw-alias-bg-layer-3, #090d16);
-	--agy-bg-input: var(--dsw-alias-bg-layer-3, #090d16);
-	--agy-bg-btn: var(--dsw-alias-bg-layer-3, #334155);
+	--agy-bg-subbox: var(--dsw-alias-bg-layer-2, #090d16);
+	--agy-bg-input: var(--dsw-alias-bg-layer-1, #090d16);
+	--agy-bg-btn: var(--dsw-alias-bg-layer-1, #334155);
 	--agy-bg-btn-hover: var(--dsw-alias-interactive-bg-hover, #475569);
-	--agy-bg-btn-primary: var(--dsw-alias-state-business-primary, #2563eb);
-	--agy-bg-progress-track: #1e293b;
+	--agy-bg-btn-primary: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #1677ff));
+	--agy-bg-progress-track: var(--dsw-alias-bg-layer-2, #1e293b);
 
 	--agy-border-card: var(--dsw-alias-border-l2, #334155);
-	--agy-border-card-primary: #3b82f6;
-	--agy-border-box: var(--dsw-alias-border-l1, #1e293b);
-	--agy-border-subbox: var(--dsw-alias-border-l2, #334155);
+	--agy-border-card-primary: var(--dsw-alias-border-l1, #3b82f6);
+	--agy-border-box: var(--dsw-alias-border-l2, #1e293b);
+	--agy-border-subbox: var(--dsw-alias-border-l1, #334155);
 	--agy-border-input: var(--dsw-alias-border-l2, #334155);
-	--agy-border-input-focus: #3b82f6;
+	--agy-border-input-focus: var(--dsw-alias-brand-primary, #3b82f6);
 	--agy-border-btn: var(--dsw-alias-border-l2, #475569);
-	--agy-border-btn-primary: #3b82f6;
-	--agy-border-divider: var(--dsw-alias-border-l2, #334155);
+	--agy-border-btn-primary: transparent;
+	--agy-border-divider: var(--dsw-alias-border-l1, #334155);
 
 	--agy-text-primary: var(--dsw-alias-label-primary, #f8fafc);
 	--agy-text-secondary: var(--dsw-alias-label-secondary, #cbd5e1);
 	--agy-text-tertiary: var(--dsw-alias-label-tertiary, #94a3b8);
 	--agy-text-muted: var(--dsw-alias-label-caption, #64748b);
 	--agy-text-btn: var(--dsw-alias-label-primary, #ffffff);
-	--agy-text-btn-primary: #ffffff;
-	--agy-text-window-label: #93c5fd;
+	--agy-text-btn-primary: var(--dsw-alias-label-primary-foreground, #ffffff);
+	--agy-text-window-label: var(--dsw-alias-label-secondary, #cbd5e1);
 
-	--agy-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.3);
-	--agy-shadow-card-hover: 0 6px 16px rgba(0, 0, 0, 0.4);
-	--agy-shadow-card-primary: 0 0 16px rgba(59, 130, 246, 0.25);
+	--agy-shadow-card: none;
+	--agy-shadow-card-hover: 0 1px 3px rgba(0, 0, 0, 0.2);
+	--agy-shadow-card-primary: none;
 	--agy-shadow-modal: 0 25px 60px rgba(0, 0, 0, 0.8);
 	--agy-modal-backdrop: rgba(0, 0, 0, 0.75);
 
 	/* Badges */
-	--agy-badge-primary-bg: #1e3a8a;
+	--agy-badge-primary-bg: rgba(59, 130, 246, 0.15);
 	--agy-badge-primary-text: #93c5fd;
-	--agy-badge-primary-border: #3b82f6;
+	--agy-badge-primary-border: rgba(59, 130, 246, 0.35);
 
-	--agy-badge-tag-bg: #0f172a;
-	--agy-badge-tag-text: #cbd5e1;
-	--agy-badge-tag-border: #334155;
+	--agy-badge-tag-bg: var(--dsw-alias-bg-layer-1, #0f172a);
+	--agy-badge-tag-text: var(--dsw-alias-label-secondary, #cbd5e1);
+	--agy-badge-tag-border: var(--dsw-alias-border-l2, #334155);
 
-	--agy-badge-email-bg: #1e293b;
-	--agy-badge-email-text: #93c5fd;
-	--agy-badge-email-border: #3b82f6;
+	--agy-badge-email-bg: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-badge-email-text: var(--dsw-alias-label-secondary, #cbd5e1);
+	--agy-badge-email-border: var(--dsw-alias-border-l2, #334155);
 
-	--agy-badge-proxy-bg: #064e3b;
-	--agy-badge-proxy-text: #6ee7b7;
-	--agy-badge-proxy-border: #059669;
+	--agy-badge-proxy-bg: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-badge-proxy-text: var(--dsw-alias-label-secondary, #cbd5e1);
+	--agy-badge-proxy-border: var(--dsw-alias-border-l2, #334155);
 
 	--agy-badge-ready-bg: rgba(16, 185, 129, 0.15);
 	--agy-badge-ready-text: #34d399;
 	--agy-badge-ready-border: rgba(16, 185, 129, 0.35);
 
-	--agy-badge-unready-bg: rgba(59, 130, 246, 0.15);
-	--agy-badge-unready-text: #93c5fd;
-	--agy-badge-unready-border: rgba(59, 130, 246, 0.35);
+	--agy-badge-unready-bg: rgba(245, 158, 11, 0.15);
+	--agy-badge-unready-text: #fbbf24;
+	--agy-badge-unready-border: rgba(245, 158, 11, 0.35);
 
 	/* Quota status pills */
-	--agy-quota-high-bg: #064e3b;
-	--agy-quota-high-text: #6ee7b7;
-	--agy-quota-high-border: #059669;
-	--agy-quota-med-bg: #451a03;
-	--agy-quota-med-text: #fde68a;
-	--agy-quota-med-border: #d97706;
-	--agy-quota-low-bg: #450a0a;
-	--agy-quota-low-text: #fca5a5;
-	--agy-quota-low-border: #dc2626;
-	--agy-quota-none-bg: #1e293b;
-	--agy-quota-none-text: #94a3b8;
-	--agy-quota-none-border: #475569;
+	--agy-quota-high-bg: rgba(16, 185, 129, 0.15);
+	--agy-quota-high-text: #34d399;
+	--agy-quota-high-border: rgba(16, 185, 129, 0.35);
+	--agy-quota-med-bg: rgba(217, 119, 6, 0.15);
+	--agy-quota-med-text: #fbbf24;
+	--agy-quota-med-border: rgba(217, 119, 6, 0.35);
+	--agy-quota-low-bg: rgba(220, 38, 38, 0.15);
+	--agy-quota-low-text: #f87171;
+	--agy-quota-low-border: rgba(220, 38, 38, 0.35);
+	--agy-quota-none-bg: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-quota-none-text: var(--dsw-alias-label-tertiary, #94a3b8);
+	--agy-quota-none-border: var(--dsw-alias-border-l2, #475569);
 
 	/* Danger button */
-	--agy-danger-bg: #450a0a;
+	--agy-danger-bg: rgba(220, 38, 38, 0.15);
 	--agy-danger-text: #fca5a5;
-	--agy-danger-border: #ef4444;
-	--agy-danger-hover-bg: #5f1313;
+	--agy-danger-border: rgba(220, 38, 38, 0.35);
+	--agy-danger-hover-bg: rgba(220, 38, 38, 0.25);
 
 	/* Warning banner */
-	--agy-warn-bg: #451a03;
-	--agy-warn-text: #fde68a;
-	--agy-warn-border: #d97706;
-	--agy-warn-btn-bg: #78350f;
-	--agy-warn-btn-text: #fde68a;
-	--agy-warn-btn-border: #d97706;
+	--agy-warn-bg: rgba(217, 119, 6, 0.15);
+	--agy-warn-text: #fbbf24;
+	--agy-warn-border: rgba(217, 119, 6, 0.35);
+	--agy-warn-btn-bg: rgba(217, 119, 6, 0.25);
+	--agy-warn-btn-text: #fbbf24;
+	--agy-warn-btn-border: rgba(217, 119, 6, 0.4);
 
 	/* Toast notices */
-	--agy-toast-success-bg: #064e3b;
-	--agy-toast-success-text: #6ee7b7;
-	--agy-toast-success-border: #059669;
-	--agy-toast-info-bg: #1e3a8a;
-	--agy-toast-info-text: #93c5fd;
-	--agy-toast-info-border: #3b82f6;
-	--agy-toast-warn-bg: #451a03;
-	--agy-toast-warn-text: #fde68a;
-	--agy-toast-warn-border: #d97706;
-	--agy-toast-error-bg: #450a0a;
+	--agy-toast-success-bg: rgba(16, 185, 129, 0.15);
+	--agy-toast-success-text: #34d399;
+	--agy-toast-success-border: rgba(16, 185, 129, 0.35);
+	--agy-toast-info-bg: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-toast-info-text: var(--dsw-alias-label-primary, #f8fafc);
+	--agy-toast-info-border: var(--dsw-alias-border-l2, #3b82f6);
+	--agy-toast-warn-bg: rgba(217, 119, 6, 0.15);
+	--agy-toast-warn-text: #fbbf24;
+	--agy-toast-warn-border: rgba(217, 119, 6, 0.35);
+	--agy-toast-error-bg: rgba(220, 38, 38, 0.15);
 	--agy-toast-error-text: #fca5a5;
-	--agy-toast-error-border: #dc2626;
+	--agy-toast-error-border: rgba(220, 38, 38, 0.35);
 
 	/* Auth Modal / Box */
-	--agy-auth-box-bg: #0f223a;
-	--agy-auth-box-border: #3b82f6;
+	--agy-auth-box-bg: var(--dsw-alias-bg-layer-1, #0f223a);
+	--agy-auth-box-border: var(--dsw-alias-border-l2, #3b82f6);
 
 	/* Segment control */
-	--agy-seg-group-bg: #090d16;
-	--agy-seg-group-border: #334155;
-	--agy-seg-btn-text: #94a3b8;
-	--agy-seg-btn-active-bg: var(--dsw-alias-state-business-primary, #2563eb);
-	--agy-seg-btn-active-text: #ffffff;
-	--agy-seg-danger-bg: #7f1d1d;
-	--agy-seg-danger-text: #fca5a5;
-	--agy-seg-danger-border: #ef4444;
+	--agy-seg-group-bg: var(--dsw-alias-bg-module-platform, #090d16);
+	--agy-seg-group-border: var(--dsw-alias-border-l2, #334155);
+	--agy-seg-btn-text: var(--dsw-alias-label-secondary, #94a3b8);
+	--agy-seg-btn-active-bg: var(--dsw-alias-bg-layer-1, #1e293b);
+	--agy-seg-btn-active-text: var(--dsw-alias-label-primary, #ffffff);
+	--agy-seg-danger-bg: #dc2626;
+	--agy-seg-danger-text: #ffffff;
+	--agy-seg-danger-border: transparent;
+}
+
+.agy-settings-card {
+	border-radius: 10px;
+	padding: 4px 18px;
+	background: var(--agy-bg-card);
+	border: 1px solid var(--agy-border-card);
+}
+.agy-settings-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 12px 0;
+	gap: 12px;
+	flex-wrap: wrap;
+	border-top: 1px solid var(--agy-border-divider);
+}
+.agy-settings-row:first-child {
+	border-top: none;
+}
+@media (prefers-reduced-motion: reduce) {
+	.agy-console *, .agy-console *::after {
+		animation: none !important;
+		transition: none !important;
+		transform: none !important;
+	}
+}
 }
 
 .agy-spinner {
@@ -975,13 +1004,15 @@ const S: Record<string, Record<string, unknown>> = {
 		display: 'flex',
 		alignItems: 'center',
 		justifyContent: 'space-between',
-		padding: '12px 16px',
+		padding: '14px 18px',
 		background: 'var(--agy-bg-header)',
 		border: '1px solid var(--agy-border-card)',
 		borderRadius: '10px',
 		marginBottom: '12px',
 		color: 'var(--agy-text-primary)',
-		boxShadow: 'var(--agy-shadow-card)',
+		boxShadow: 'none',
+		flexWrap: 'wrap',
+		gap: '10px',
 	},
 	badgePrimary: {
 		display: 'inline-flex',
@@ -1034,36 +1065,35 @@ const S: Record<string, Record<string, unknown>> = {
 	card: {
 		background: 'var(--agy-bg-card)',
 		border: '1px solid var(--agy-border-card)',
-		borderRadius: '8px',
-		padding: '10px 14px',
-		marginBottom: '8px',
+		borderRadius: '10px',
+		padding: '16px 18px',
+		marginBottom: '10px',
 		color: 'var(--agy-text-primary)',
-		boxShadow: 'var(--agy-shadow-card)',
-		transition: 'border-color 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease',
+		boxShadow: 'none',
+		transition: 'border-color 0.15s ease',
 	},
 	cardPrimary: {
 		background: 'var(--agy-bg-card)',
 		border: '1px solid var(--agy-border-card)',
-		borderRadius: '8px',
-		padding: '10px 14px',
-		marginBottom: '8px',
+		borderRadius: '10px',
+		padding: '16px 18px',
+		marginBottom: '10px',
 		color: 'var(--agy-text-primary)',
-		boxShadow: 'var(--agy-shadow-card)',
-		transition: 'border-color 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease',
+		boxShadow: 'none',
+		transition: 'border-color 0.15s ease',
 	},
 	quotaBox: {
 		background: 'var(--agy-bg-box)',
 		border: '1px solid var(--agy-border-box)',
 		borderRadius: '8px',
-		padding: '8px 10px',
-		marginTop: '8px',
+		padding: '10px 14px',
+		marginTop: '10px',
 	},
 	progressBarBg: {
 		flex: '1',
-		height: '8px',
-		borderRadius: '4px',
+		height: '6px',
+		borderRadius: '999px',
 		background: 'var(--agy-bg-progress-track)',
-		border: '1px solid var(--agy-border-box)',
 		overflow: 'hidden',
 		margin: '0 10px',
 	},
@@ -1071,95 +1101,102 @@ const S: Record<string, Record<string, unknown>> = {
 		display: 'inline-flex',
 		alignItems: 'center',
 		justifyContent: 'center',
-		padding: '5px 12px',
-		borderRadius: '6px',
+		padding: '6px 12px',
+		borderRadius: '8px',
 		border: '1px solid var(--agy-border-btn)',
 		background: 'var(--agy-bg-btn)',
 		color: 'var(--agy-text-btn)',
 		cursor: 'pointer',
-		fontSize: '12px',
-		fontWeight: 600,
+		fontSize: '12.5px',
+		fontWeight: 500,
+		transition: 'background-color 0.15s ease, border-color 0.15s ease',
 	},
 	btnPrimary: {
 		display: 'inline-flex',
 		alignItems: 'center',
 		justifyContent: 'center',
-		padding: '5px 13px',
-		borderRadius: '6px',
-		border: '1px solid var(--agy-border-btn-primary)',
+		padding: '6px 14px',
+		borderRadius: '8px',
+		border: '1px solid transparent',
 		background: 'var(--agy-bg-btn-primary)',
 		color: 'var(--agy-text-btn-primary)',
 		cursor: 'pointer',
-		fontSize: '12px',
-		fontWeight: 700,
-		boxShadow: '0 2px 6px rgba(37, 99, 235, 0.35)',
+		fontSize: '12.5px',
+		fontWeight: 500,
+		boxShadow: 'none',
+		transition: 'background-color 0.15s ease, transform 0.12s ease',
 	},
 	btnDanger: {
 		display: 'inline-flex',
 		alignItems: 'center',
 		justifyContent: 'center',
-		padding: '4px 9px',
+		padding: '4px 8px',
 		borderRadius: '6px',
 		border: '1px solid var(--agy-danger-border)',
 		background: 'var(--agy-danger-bg)',
 		color: 'var(--agy-danger-text)',
 		cursor: 'pointer',
 		fontSize: '11px',
-		fontWeight: 600,
+		fontWeight: 500,
+		transition: 'background-color 0.15s ease',
 	},
 	btnSm: {
 		display: 'inline-flex',
 		alignItems: 'center',
 		justifyContent: 'center',
-		padding: '4px 9px',
-		borderRadius: '5px',
+		padding: '4px 10px',
+		borderRadius: '6px',
 		border: '1px solid var(--agy-border-btn)',
 		background: 'var(--agy-bg-btn)',
 		color: 'var(--agy-text-btn)',
 		cursor: 'pointer',
-		fontSize: '11.5px',
-		fontWeight: 600,
+		fontSize: '12px',
+		fontWeight: 500,
+		transition: 'background-color 0.15s ease, border-color 0.15s ease',
 	},
 	btnSmPrimary: {
 		display: 'inline-flex',
 		alignItems: 'center',
 		justifyContent: 'center',
-		padding: '4px 9px',
-		borderRadius: '5px',
-		border: '1px solid var(--agy-border-btn-primary)',
+		padding: '4px 10px',
+		borderRadius: '6px',
+		border: '1px solid transparent',
 		background: 'var(--agy-bg-btn-primary)',
 		color: 'var(--agy-text-btn-primary)',
 		cursor: 'pointer',
-		fontSize: '11.5px',
-		fontWeight: 700,
+		fontSize: '12px',
+		fontWeight: 500,
+		boxShadow: 'none',
+		transition: 'background-color 0.15s ease',
 	},
 	segGroup: {
 		display: 'inline-flex',
 		background: 'var(--agy-seg-group-bg)',
-		borderRadius: '7px',
+		borderRadius: '8px',
 		padding: '3px',
 		border: '1px solid var(--agy-seg-group-border)',
 	},
 	segBtn: {
 		padding: '4px 10px',
-		borderRadius: '4px',
+		borderRadius: '6px',
 		border: 'none',
 		background: 'transparent',
 		color: 'var(--agy-seg-btn-text)',
 		cursor: 'pointer',
-		fontSize: '11.5px',
-		fontWeight: 600,
+		fontSize: '12px',
+		fontWeight: 500,
+		transition: 'background-color 0.15s ease, color 0.15s ease',
 	},
 	segBtnActive: {
 		padding: '4px 10px',
-		borderRadius: '4px',
+		borderRadius: '6px',
 		border: 'none',
 		background: 'var(--agy-seg-btn-active-bg)',
 		color: 'var(--agy-seg-btn-active-text)',
 		cursor: 'pointer',
-		fontSize: '11.5px',
-		fontWeight: 700,
-		boxShadow: '0 2px 4px rgba(37, 99, 235, 0.4)',
+		fontSize: '12px',
+		fontWeight: 600,
+		boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
 	},
 	input: {
 		flex: '1',
@@ -1622,6 +1659,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 			const displayAlias = acc.defaultAlias || legacyDefault
 				? acc.systemHome ? t('account.defaultAlias') : t('account.aliasDefault', { number: accIndex + 1 })
 				: acc.alias;
+			const effectiveProxy = acc.proxyUrl || pool?.systemProxy;
 
 			const googleModels = acc.quotas.google?.models ?? [];
 			const argonModels = acc.quotas.argon?.models ?? [];
@@ -1647,7 +1685,8 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 						justifyContent: 'space-between',
 						userSelect: 'none',
 						gap: '8px',
-						marginBottom: '8px',
+						marginBottom: (acc.email || effectiveProxy) ? '6px' : '8px',
+						flexWrap: 'wrap',
 					},
 				},
 					h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flex: '1', minWidth: 0 } },
@@ -1729,19 +1768,6 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 								fontWeight: 700,
 							},
 						}, uiIcon('alert', 10, '#f59e0b'), '冷却中') : null,
-						acc.email ? h('span', {
-							style: {
-								...S.badgeTag,
-								background: 'var(--agy-badge-email-bg)',
-								color: 'var(--agy-badge-email-text)',
-								borderColor: 'var(--agy-badge-email-border)',
-								gap: '4px',
-								fontSize: '11px',
-								padding: '1px 6px',
-								whiteSpace: 'nowrap',
-							},
-							title: acc.email,
-						}, uiIcon('mail', 10, 'var(--agy-badge-email-text)'), acc.email) : null,
 						isInUse ? h('span', {
 							style: {
 								...S.badgeTag,
@@ -1755,21 +1781,6 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							},
 							title: t('status.inUse'),
 						}, uiIcon('zap', 10, '#10b981'), t('status.inUse')) : null,
-						(() => {
-							const effectiveProxy = acc.proxyUrl || pool?.systemProxy;
-							return effectiveProxy ? h('span', {
-								style: {
-									...S.badgeTag,
-									background: 'var(--agy-badge-proxy-bg)',
-									color: 'var(--agy-badge-proxy-text)',
-									borderColor: 'var(--agy-badge-proxy-border)',
-									gap: '4px',
-									fontSize: '10px',
-									padding: '1px 5px',
-								},
-								title: effectiveProxy,
-							}, uiIcon('globe', 10, 'var(--agy-badge-proxy-text)'), t('status.proxy')) : null;
-						})(),
 						!acc.enabled ? h('span', {
 							style: {
 								...S.badgeTag,
@@ -1796,9 +1807,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							title: acc.enabled ? t('account.disableTitle') : t('account.enableTitle'),
 							disabled: accountActionBusy(acc, 'enable'),
 							onClick: () => void toggleAccountEnabled(acc),
-						}, loadingAction === `enable:${acc.id}`
-							? [renderSpinner(), acc.enabled ? t('account.disable') : t('account.enable')]
-							: [uiIcon('power', 10, acc.enabled ? 'var(--agy-text-secondary)' : '#ffffff'), ` ${acc.enabled ? t('account.disable') : t('account.enable')}`]),
+						}, loadingAction === `enable:${acc.id}` ? renderSpinner() : uiIcon('power', 10, acc.enabled ? 'var(--agy-text-secondary)' : '#ffffff'), ` ${acc.enabled ? t('account.disable') : t('account.enable')}`),
 						h('button', {
 							type: 'button',
 							className: 'agy-btn',
@@ -1806,7 +1815,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							title: t('account.syncTitle'),
 							disabled: accountActionBusy(acc, 'refresh'),
 							onClick: () => void refreshQuota(acc.id),
-						}, loadingAction === `refresh:${acc.id}` ? [renderSpinner(), t('account.syncing')] : [uiIcon('refresh', 10), ` ${t('account.sync')}`]),
+						}, loadingAction === `refresh:${acc.id}` ? renderSpinner() : uiIcon('refresh', 10), ` ${t('account.sync')}`),
 						acc.enabled && !acc.authRequired ? h('button', {
 							type: 'button',
 							className: 'agy-btn',
@@ -1814,7 +1823,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							title: t('account.warmupTitle'),
 							disabled: accountActionBusy(acc, 'warmup'),
 							onClick: () => void warmupAccount(acc.id),
-						}, loadingAction === `warmup:${acc.id}` ? [renderSpinner(), t('account.warmingUp')] : [uiIcon('flame', 10, '#f97316'), ` ${t('account.warmup')}`]) : null,
+						}, loadingAction === `warmup:${acc.id}` ? renderSpinner() : uiIcon('flame', 10, '#f97316'), ` ${t('account.warmup')}`) : null,
 						acc.enabled && !isInUse ? h('button', {
 							type: 'button',
 							className: 'agy-btn',
@@ -1822,7 +1831,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							title: t('account.setActive'),
 							disabled: accountActionBusy(acc, 'active'),
 							onClick: () => void setActiveAccount(acc.id),
-						}, loadingAction === `active:${acc.id}` ? [renderSpinner(), t('account.settingActive')] : [uiIcon('zap', 10), ` ${t('account.setActive')}`]) : null,
+						}, loadingAction === `active:${acc.id}` ? renderSpinner() : uiIcon('zap', 10), ` ${t('account.setActive')}`) : null,
 
 						h('button', {
 							type: 'button',
@@ -1830,7 +1839,7 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 							style: isEditingProxy ? { ...S.btnSmPrimary, gap: '3px', fontSize: '11px', padding: '2px 6px' } : { ...S.btnSm, gap: '3px', fontSize: '11px', padding: '2px 6px' },
 							disabled: accountActionBusy(acc, 'proxy'),
 							onClick: () => setEditingProxyId(isEditingProxy ? null : acc.id),
-						}, [uiIcon('globe', 10), ` ${t('proxy.button')}`]),
+						}, uiIcon('globe', 10), ` ${t('proxy.button')}`),
 						accounts.length > 1 ? h('button', {
 							type: 'button',
 							className: 'agy-btn',
@@ -1842,8 +1851,29 @@ export function AgyConsole(props?: { isModal?: boolean }): ReactNode {
 						}, loadingAction === `remove:${acc.id}` ? renderSpinner() : uiIcon('trash', 11, 'var(--agy-danger-text)')) : null,
 					),
 				),
+				(acc.email || effectiveProxy) ? h('div', {
+					style: {
+						display: 'flex',
+						alignItems: 'center',
+						gap: '12px',
+						fontSize: '12px',
+						color: 'var(--agy-text-secondary)',
+						marginBottom: '8px',
+						padding: '0 2px',
+						flexWrap: 'wrap',
+					},
+				},
+					acc.email ? h('span', {
+						style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+						title: acc.email,
+					}, uiIcon('mail', 11, 'var(--agy-text-tertiary)'), acc.email) : null,
+					effectiveProxy ? h('span', {
+						style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+						title: effectiveProxy,
+					}, uiIcon('globe', 11, 'var(--agy-text-tertiary)'), `${t('status.proxy')}: ${effectiveProxy}`) : null,
+				) : null,
 				// Body: Always directly visible, showing quota
-h('div', { key: 'agy-body', style: S.quotaBox },
+				h('div', { key: 'agy-body', style: S.quotaBox },
 						renderQuotaBar('Gemini', 'google', acc),
 						// Gemini 4 Argon (Pro/Ultra only): the backend reports its own
 						// quota group/weekly bucket ONLY for accounts that have the
@@ -1859,14 +1889,14 @@ h('div', { key: 'agy-body', style: S.quotaBox },
 								alignItems: 'center',
 								justifyContent: 'center',
 								gap: '5px',
-								marginTop: '6px',
-								padding: '5px 10px',
-								fontSize: '11px',
-								fontWeight: 600,
+								marginTop: '8px',
+								padding: '6px 10px',
+								fontSize: '11.5px',
+								fontWeight: 500,
 								cursor: 'pointer',
-								color: isExpanded ? 'var(--dsw-alias-state-business-primary, #3b82f6)' : 'var(--agy-text-secondary)',
-								background: 'var(--agy-bg-subbox)',
-								border: '1px dashed var(--agy-border-box)',
+								color: 'var(--agy-text-secondary)',
+								background: 'var(--agy-bg-btn)',
+								border: '1px solid var(--agy-border-btn)',
 								borderRadius: '6px',
 							},
 							onClick: () => toggleExpand(acc.id),
@@ -1881,7 +1911,7 @@ h('div', { key: 'agy-body', style: S.quotaBox },
 								style: {
 									marginTop: '8px',
 									paddingTop: '8px',
-									borderTop: '1px solid var(--agy-border-box)',
+									borderTop: '1px solid var(--agy-border-divider)',
 								},
 							},
 								h('div', { style: { color: 'var(--agy-text-secondary)', marginBottom: '6px', fontWeight: 600, fontSize: '11px' } }, t('account.models')),
