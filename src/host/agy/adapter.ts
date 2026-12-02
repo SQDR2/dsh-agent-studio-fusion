@@ -1094,8 +1094,16 @@ export class AgyAdapter extends LlmAdapter {
       // Plan mode is not a tool boundary. Never start agy, load its MCP
       // servers or access a Lead/Sidekick CLI conversation for this request.
       if (!this.deps.foreman) throw new LlmError('Foreman review is unavailable on Antigravity without an inference-only transport; agy itself is not tool-free', Err.AUX_DISABLED)
-      const release = await this.deps.acquire(options.signal)
-      try { yield* this.deps.foreman(options) } finally { release() }
+      /**
+       * The Foreman takes no CLI slot.
+       *
+       * `acquire` is the semaphore that bounds how many `agy` processes run at once. A Foreman
+       * review on this route is a direct HTTP call: it starts no process, opens no MCP server
+       * and reads no CLI conversation. Holding a slot for it made the two wait on each other —
+       * a Lead on Antigravity calling `fusion_delegate` with `block: true` waited for the CLI
+       * slot its own review then waited for, and with `maxConcurrent: 1` neither ever moved.
+       */
+      yield* this.deps.foreman(options)
       return
     }
     const cfg = this.deps.getConfig()

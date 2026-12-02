@@ -4,6 +4,7 @@ import type { PhysicalRoute, PlanReviewCandidate } from '../contracts.js';
 import type { SessionBinding } from './bindings.js';
 import { type NativeAuxiliaryRequests } from './native-auxiliary.js';
 import { type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js';
+import type { ToolExecutionOutcome } from './tool-seam.js';
 /**
  * How many tool calls one review may make before it is abandoned.
  *
@@ -141,6 +142,14 @@ export declare class NativePlanReviewService implements PlanReviewModule {
      */
     private readonly baseBudgetMs;
     private readonly fallback?;
+    /**
+     * Wrap the review's own tool dispatches in the authority the caller owns.
+     *
+     * The review runs on the Lead's Agent, so without this the Host reads the reviewer's
+     * reading as the Lead acting: it takes the workspace write lease on the Lead's behalf and
+     * tracks the command as the Lead's effect. See {@link ForemanToolHost.authorize}.
+     */
+    private readonly foremanToolGate?;
     constructor(ctx: Context, agent: Agent, binding: SessionBinding, auxiliary: NativeAuxiliaryRequests, 
     /**
      * The window a review gets before it demonstrates work.
@@ -152,6 +161,14 @@ export declare class NativePlanReviewService implements PlanReviewModule {
     baseBudgetMs?: number, fallback?: {
         route: PhysicalRoute;
         onStart: () => void;
-    } | undefined);
+    } | undefined, 
+    /**
+     * Wrap the review's own tool dispatches in the authority the caller owns.
+     *
+     * The review runs on the Lead's Agent, so without this the Host reads the reviewer's
+     * reading as the Lead acting: it takes the workspace write lease on the Lead's behalf and
+     * tracks the command as the Lead's effect. See {@link ForemanToolHost.authorize}.
+     */
+    foremanToolGate?: ((callId: string, run: () => Promise<ToolExecutionOutcome>) => Promise<ToolExecutionOutcome>) | undefined);
     review(candidate: PlanReviewCandidate, externalSignal?: AbortSignal): Promise<PlanReviewOutcome>;
 }

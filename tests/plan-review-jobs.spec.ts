@@ -64,4 +64,41 @@ describe('plan review jobs: one review per task, owned by whoever started it', (
     expect(after.start(job())).toBe(true)
     expect(planReviewJobs(ctx).get(TaskId('task-1'))).toBeDefined()
   })
+
+  /**
+   * Aborting is a request, not a result.
+   *
+   * The review still has to finish its stream and write its own `plan-review/unavailable`
+   * record. Closing the store while that write is in flight is what left a task holding a
+   * pending review that no later turn would resume, so a close waits on {@link settled}.
+   */
+  it('waits for the detached work a job owns before the Host closes', async () => {
+    const jobs = new PlanReviewJobs()
+    const running = job()
+    jobs.start(running)
+    let finished = false
+    let release!: () => void
+    const settled = new Promise<void>(resolve => { release = () => { finished = true; resolve() } })
+    jobs.attach(running, settled)
+
+    jobs.cancelAll('host closing')
+    expect(running.controller.signal.aborted).toBe(true)
+    expect(finished).toBe(false)
+
+    let closed = false
+    const closing = jobs.settled().then(() => { closed = true })
+    await Promise.resolve()
+    expect(closed).toBe(false)
+    release()
+    await closing
+    expect(closed).toBe(true)
+  })
+
+  it('never rejects a close because one review failed', async () => {
+    const jobs = new PlanReviewJobs()
+    const running = job()
+    jobs.start(running)
+    jobs.attach(running, Promise.reject(new Error('the settle path threw')))
+    await expect(jobs.settled()).resolves.toBeUndefined()
+  })
 })

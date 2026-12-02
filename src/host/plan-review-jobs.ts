@@ -35,9 +35,7 @@ export interface PlanReviewJob {
   readonly workOrderId: string
   readonly round: number
   readonly controller: AbortController
-}
-
-const jobsByContext = new WeakMap<Context, PlanReviewJobs>()
+}const jobsByContext = new WeakMap<Context, PlanReviewJobs>()
 
 /** The registry this Host shares with every coordinator it constructs. */
 export function planReviewJobs(ctx: Context): PlanReviewJobs {
@@ -50,6 +48,16 @@ export function planReviewJobs(ctx: Context): PlanReviewJobs {
 
 export class PlanReviewJobs {
   readonly #jobs = new Map<string, PlanReviewJob>()
+  /**
+   * The detached work of each running job.
+   *
+   * Aborting a review is a request, not a result: the review still has to finish its stream,
+   * write its `plan-review/unavailable` record and wake the Lead. Closing the Host used to
+   * only abort, so the store could be shut while that write was still in flight — the settle
+   * path then failed against a closed database and the task kept a pending review nobody would
+   * ever resume. {@link settled} is what a close awaits.
+   */
+  readonly #running = new Map<string, Promise<void>>()
 
   get(taskId: TaskId): PlanReviewJob | undefined {
     return this.#jobs.get(taskId)
@@ -66,6 +74,21 @@ export class PlanReviewJobs {
     if (this.#jobs.has(job.taskId)) return false
     this.#jobs.set(job.taskId, job)
     return true
+  }
+
+  /** Record the detached work a started job owns, so a close can wait for it. */
+  attach(job: PlanReviewJob, work: Promise<void>): void {
+    this.#running.set(job.taskId, work)
+    // The cleanup chain must not report a failed review as an unhandled rejection: the failure
+    // is already logged where it happened, and this registry only owns the lifetime.
+    void work.finally(() => {
+      if (this.#running.get(job.taskId) === work) this.#running.delete(job.taskId)
+    }).catch(() => undefined)
+  }
+
+  /** Resolve when every running review has settled (or been abandoned), never rejecting. */
+  async settled(): Promise<void> {
+    while (this.#running.size) await Promise.allSettled([...this.#running.values()])
   }
 
   /** Release only the job that is still recorded; a superseded job must not free its slot. */

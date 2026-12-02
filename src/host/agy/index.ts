@@ -325,6 +325,16 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
 
   const webServerPort: { current?: number } = {}
 
+  /**
+   * The Cloud Code project id per account, keyed by the access token that resolved it.
+   *
+   * Keyed by the token as well as the account because the project is a property of that
+   * credential: a re-login changes it, and reusing the old one would send the review to a
+   * project the new token cannot see. The map is small (one live entry per account) and is
+   * never persisted.
+   */
+  const foremanProjects = new Map<string, string>()
+
   const adapter = new AgyAdapter({
     getConfig,
     catalog,
@@ -339,7 +349,20 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
       options.signal?.throwIfAborted()
       if (!accessToken) throw new Error('Could not authenticate the Antigravity Foreman account')
       const proxy = account.proxyUrl?.trim() || getConfig().proxyUrl || detectSystemProxy() || undefined
-      const project = await warmup.fetchProjectId(accessToken, proxy, options.signal)
+      /**
+       * The project is an account property, not a per-turn one.
+       *
+       * Every Foreman tool round trip goes back through this function, and `loadCodeAssist` is a
+       * full account round trip of its own: asking it per round spent one extra request on a
+       * route where the reviewer may make a hundred calls, and each of those requests could
+       * fail — and a failed project lookup discards a review that was working.
+       */
+      const projectKey = `${account.id}\u0000${accessToken}`
+      let project = foremanProjects.get(projectKey)
+      if (project === undefined) {
+        project = await warmup.fetchProjectId(accessToken, proxy, options.signal)
+        if (project) foremanProjects.set(projectKey, project)
+      }
       if (!project) throw new Error('Could not resolve the Antigravity Foreman project for this account')
       // `options.model` is the catalog base id; the backend wants the effort-suffixed entity.
       const entry = findEntry(catalog.get(account.id), options.model)

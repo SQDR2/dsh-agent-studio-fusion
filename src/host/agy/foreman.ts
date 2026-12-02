@@ -4,6 +4,7 @@ import { agyFetch } from './net.js'
 import { AGY_ENDPOINTS } from './oauth.js'
 import { agyUserAgent } from './quota.js'
 import type { CatalogEntry } from './models.js'
+import { classifyForemanAnswer } from '../foreman-protocol.js'
 
 interface Connection {
   accessToken: string
@@ -212,17 +213,13 @@ export async function* streamAgyForeman(options: GenerateOptions, connection: Co
     return
   }
   if (finish !== 'STOP' || !text.trim()) throw new LlmError('Antigravity Foreman did not return a complete response', 'AGY_AUDIT_PROTOCOL')
-  let parsed: unknown
-  try { parsed = JSON.parse(text) } catch { /* Assessment parser supplies the canonical error. */ }
-  if (parsed && typeof parsed === 'object' && 'foremanTool' in parsed) {
-    const call = parsed.foremanTool as { name?: unknown; arguments?: unknown } | null
-    if (Object.keys(parsed).length !== 1 || !call || typeof call.name !== 'string'
-      || !options.tools?.some(tool => tool.name === call.name)
-      || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
-      throw new LlmError('Antigravity Foreman requested an unavailable or invalid inspection', 'AGY_AUDIT_PROTOCOL')
-    }
+  // The inspection protocol, including the fenced JSON models habitually emit and the case
+  // where the Host has already asked for the verdict: see {@link classifyForemanAnswer}.
+  const answer = classifyForemanAnswer(text, options.tools)
+  if (answer.kind === 'invalid-tool') throw new LlmError(`Antigravity Foreman requested an invalid inspection: ${answer.reason}`, 'AGY_AUDIT_PROTOCOL')
+  if (answer.kind === 'tool') {
     yield { type: 'block-start', index: 1, blockType: 'tool-call' }
-    yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId(`foreman:${randomUUID()}`), name: call.name, arguments: JSON.stringify(call.arguments) } }
+    yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId(`foreman:${randomUUID()}`), name: answer.request.name, arguments: JSON.stringify(answer.request.arguments) } }
     yield { type: 'finish', reason: { kind: 'tool-calls' } }
     return
   }

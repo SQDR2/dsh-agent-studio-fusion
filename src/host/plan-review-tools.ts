@@ -22,7 +22,7 @@ import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ForemanAssessment, ForemanCitation, ForemanFinding } from '../contracts.js'
 import { sha256Hex } from '../digest.js'
 import { nativeShellTool } from './shell.js'
-import { executeSingleTool, type ScopedToolService } from './tool-seam.js'
+import { executeSingleTool, type ScopedToolService, type ToolExecutionOutcome } from './tool-seam.js'
 import { workspacePath, workspaceRelative } from './workspace.js'
 
 /**
@@ -155,6 +155,21 @@ export interface ForemanToolHost {
    * two minutes to observe it. Production calls leave it unset.
    */
   readonly commandTimeoutMs?: number
+  /**
+   * Run the Host-dispatched shell call under the caller's own authority.
+   *
+   * The review runs on the Lead's own Agent, so the call reaches every gate the Lead's tools
+   * pass: the writer lease, the effect tracker and the workflow observer. None of those
+   * describe what this is. The reviewer reads the workspace and runs the checks an acceptance
+   * claim names; it is not the Lead acting on the workspace. Without this seam the difference
+   * is invisible to the Host, and the consequences are concrete: a lease taken on the Lead's
+   * behalf left the Sidekick's dispatch refused with `LEASE_BUSY`, and a command that never
+   * returned marked the Lead's effect `outcome-unknown` and put the whole task in `RECOVERING`.
+   *
+   * The caller receives the exact call id the Host will see, so it can exempt that one call
+   * and nothing else.
+   */
+  readonly authorize?: (callId: string, run: () => Promise<ToolExecutionOutcome>) => Promise<ToolExecutionOutcome>
 }
 
 class ForemanToolError extends Error {}
@@ -384,11 +399,13 @@ export async function executeForemanTool(name: string, rawArguments: string, hos
       const limited = (): boolean => commandTimeout.aborted && host.signal?.aborted !== true
       const limitNote = `${nativeShellTool}: this command hit the ${limitMs}ms limit one review command may run; narrow it to the files this finding depends on`
       let outcome
+      const callId = `${host.callIdPrefix}-${host.nextCallId()}`
+      const run = () => executeSingleTool(host.tools!, {
+        name: nativeShellTool, arguments: { command, description }, agent: host.agent,
+        callId, signal,
+      })
       try {
-        outcome = await executeSingleTool(host.tools, {
-          name: nativeShellTool, arguments: { command, description }, agent: host.agent,
-          callId: `${host.callIdPrefix}-${host.nextCallId()}`, signal,
-        })
+        outcome = host.authorize ? await host.authorize(callId, run) : await run()
       } catch (error) {
         // The command runtime reports a cancelled command as a plain failure; naming this
         // limit keeps it out of "the shell is broken", where it would hide the real cause.

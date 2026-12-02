@@ -8,6 +8,7 @@ import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { SessionBinding } from './bindings.js'
 import { compactHandoffs, workerHandoffProjection } from './native-worker-brief.js'
 import { FUSION_SOURCE_KIND, isFusionSourceKind } from '../message-source.js'
+import { collectForemanFindings, summarizeForemanFinding, type ForemanFindingSummary } from '../plan-review.js'
 
 export const FUSION_TASK_CONTEXT = 'fusion:task'
 export type ContextDetail = 'compact' | 'full'
@@ -20,7 +21,8 @@ type Facts = Record<string, unknown> & {
   /** The plan audit: what is running now and what the last round concluded. */
   planReview: {
     pending: { round: number; workOrderId: string; requestedAt: string; route: unknown } | null
-    latest: { round: number; outcome: string; verdict?: string; unavailableReason?: string } | null
+    latest: { round: number; outcome: string; verdict?: string; unavailableReason?: string
+      findings?: readonly ForemanFindingSummary[] } | null
   }
 }
 
@@ -40,7 +42,11 @@ function compactFacts(facts: Facts, role: Role): Record<string, unknown> {
         requestedAt: planReview.pending.requestedAt, route: planReview.pending.route },
       latest: planReview.latest && { round: planReview.latest.round, outcome: planReview.latest.outcome,
         ...(planReview.latest.verdict === undefined ? {} : { verdict: planReview.latest.verdict }),
-        ...(planReview.latest.unavailableReason === undefined ? {} : { reason: planReview.latest.unavailableReason }) },
+        ...(planReview.latest.unavailableReason === undefined ? {} : { reason: planReview.latest.unavailableReason }),
+        // Findings stay in the compact form too: `foremanDispositions` is keyed by finding id,
+        // so a Lead that lost the notice in a compaction would otherwise have to re-ask for an
+        // audit it already paid for.
+        ...(planReview.latest.findings === undefined ? {} : { findings: planReview.latest.findings }) },
     },
   }
 }
@@ -153,7 +159,17 @@ export class NativeTaskContext {
         latest: state.latestPlanReview
           ? { round: state.latestPlanReview.round, outcome: state.latestPlanReview.outcome,
               ...(state.latestPlanReview.assessment ? { verdict: state.latestPlanReview.assessment.verdict } : {}),
-              ...(state.latestPlanReview.unavailableReason === undefined ? {} : { unavailableReason: state.latestPlanReview.unavailableReason }) }
+              ...(state.latestPlanReview.unavailableReason === undefined ? {} : { unavailableReason: state.latestPlanReview.unavailableReason }),
+              /**
+               * The unanswered findings, by id.
+               *
+               * `fusion_read_state` is the only way back to a verdict whose notice has been
+               * compacted out of native history, and the Lead's answer is keyed by these ids.
+               * An approval carries none: there is nothing left to answer.
+               */
+              ...(state.latestPlanReview.assessment?.verdict === 'concerns'
+                ? { findings: collectForemanFindings(state.latestPlanReview.assessment).map(summarizeForemanFinding) }
+                : {}) }
           : null,
       },
       verification: state.verification,

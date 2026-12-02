@@ -92,7 +92,16 @@ export function validateForemanGuardRequest(
   if (tag.profileDigest !== owner.binding.profile.digest) {
     throw new Error('Benchmark Foreman tag profileDigest does not match binding')
   }
-  if (request.provider !== foremanConfig.route.provider || request.model !== foremanConfig.route.model) {
+  /**
+   * Compare against the route this review was actually sent on.
+   *
+   * The tag records it, because a review does not always run on the combo's own route: an
+   * override, a resumed request or a fallback all name their own. The benchmark configures no
+   * such thing, so this is the configured route there — comparing the tag keeps the rule in one
+   * place instead of letting the benchmark disagree with the Host about which route is legal.
+   */
+  const expected = tag.route ?? foremanConfig.route
+  if (request.provider !== expected.provider || request.model !== expected.model) {
     throw new Error('Benchmark Foreman request diverged from configured Foreman route')
   }
   if (request.maxTokens !== foremanConfig.maxOutputTokens) {

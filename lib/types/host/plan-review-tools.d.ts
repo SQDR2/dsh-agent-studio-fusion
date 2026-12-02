@@ -1,6 +1,6 @@
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import type { ForemanAssessment } from '../contracts.js';
-import { type ScopedToolService } from './tool-seam.js';
+import { type ScopedToolService, type ToolExecutionOutcome } from './tool-seam.js';
 /** The default window of one `read`, matching the Lead's own default. */
 export declare const FOREMAN_READ_DEFAULT_LIMIT = 2000;
 /**
@@ -51,6 +51,21 @@ export interface ForemanToolHost {
      * two minutes to observe it. Production calls leave it unset.
      */
     readonly commandTimeoutMs?: number;
+    /**
+     * Run the Host-dispatched shell call under the caller's own authority.
+     *
+     * The review runs on the Lead's own Agent, so the call reaches every gate the Lead's tools
+     * pass: the writer lease, the effect tracker and the workflow observer. None of those
+     * describe what this is. The reviewer reads the workspace and runs the checks an acceptance
+     * claim names; it is not the Lead acting on the workspace. Without this seam the difference
+     * is invisible to the Host, and the consequences are concrete: a lease taken on the Lead's
+     * behalf left the Sidekick's dispatch refused with `LEASE_BUSY`, and a command that never
+     * returned marked the Lead's effect `outcome-unknown` and put the whole task in `RECOVERING`.
+     *
+     * The caller receives the exact call id the Host will see, so it can exempt that one call
+     * and nothing else.
+     */
+    readonly authorize?: (callId: string, run: () => Promise<ToolExecutionOutcome>) => Promise<ToolExecutionOutcome>;
 }
 /**
  * One glob pattern as a path regex.

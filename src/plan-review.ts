@@ -145,6 +145,53 @@ export function collectForemanFindings(assessment: ForemanAssessment): readonly 
 }
 
 /**
+ * One finding as the Lead has to read it in order to answer it.
+ *
+ * `foremanDispositions` is keyed by `id`, so a verdict notice that repeats only a count
+ * leaves the Lead with nothing it can name — it would have to guess an identifier the
+ * Host then rejects, or answer a finding it never saw.
+ */
+export interface ForemanFindingSummary {
+  readonly id: string
+  readonly category: ForemanFinding['category']
+  readonly severity: ForemanFinding['severity']
+  readonly message: string
+  readonly suggestedCorrection: string
+  readonly evidence: readonly { path: string; startLine: number; endLine: number }[]
+}
+
+/** The parts of a finding a Lead needs, without the citation digests it cannot act on. */
+export function summarizeForemanFinding(finding: ForemanFinding): ForemanFindingSummary {
+  return {
+    id: finding.id,
+    category: finding.category,
+    severity: finding.severity,
+    message: finding.message,
+    suggestedCorrection: finding.suggestedCorrection ?? '',
+    evidence: (finding.evidence ?? []).map(citation => ({ path: citation.path,
+      startLine: citation.startLine, endLine: citation.endLine })),
+  }
+}
+
+/**
+ * A `concerns` verdict's findings as plain lines, most material first as the Foreman
+ * ordered them.
+ *
+ * The Foreman is told to report at most eight findings, so this is also the ceiling the
+ * Lead should expect; the limit only guards a hand-written candidate or an older record.
+ */
+export function formatForemanFindings(findings: readonly ForemanFinding[], limit = 8): string[] {
+  return findings.slice(0, limit).map(finding => {
+    const summary = summarizeForemanFinding(finding)
+    const where = summary.evidence.length
+      ? ` @ ${summary.evidence.map(item => `${item.path}:${item.startLine}-${item.endLine}`).join(', ')}`
+      : ''
+    return `- [${summary.id}] ${summary.severity} · ${summary.category}${where}: ${summary.message}`
+      + (summary.suggestedCorrection ? `\n  fix: ${summary.suggestedCorrection}` : '')
+  })
+}
+
+/**
  * Host lint performs deterministic structural validation on a candidate
  * before any model review or Worker dispatch.
  */

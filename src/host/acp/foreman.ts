@@ -12,6 +12,7 @@ import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { applyConfigOptions } from './agent-process.js'
 import { addUsage, metaUsage, usageDelta } from './chunk-translator.js'
 import { noteToolCall } from './permission.js'
+import { classifyForemanAnswer } from '../foreman-protocol.js'
 
 const MAX_OUTPUT_CHARS = 2_000_000
 const CANCEL_GRACE_MS = 5_000
@@ -250,15 +251,11 @@ export async function* streamAcpForeman(
     if (!trimmed)
       throw new LlmError('ACP Foreman ended the turn without any content', 'EMPTY_RESPONSE')
 
-    let parsed: unknown
-    try { parsed = JSON.parse(trimmed) } catch { /* Assessment parser supplies the canonical error. */ }
-    if (parsed && typeof parsed === 'object' && 'foremanTool' in parsed) {
-      const call = (parsed as { foremanTool?: unknown }).foremanTool as { name?: unknown; arguments?: unknown } | null
-      if (Object.keys(parsed).length !== 1 || !call || typeof call.name !== 'string'
-        || !options.tools?.some(tool => tool.name === call.name)
-        || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
-        throw new LlmError('ACP Foreman requested an unavailable or invalid inspection', 'ACP_AUDIT_PROTOCOL')
-      }
+    // The inspection protocol, shared with the Antigravity route so both transports accept the
+    // same shapes: a fenced JSON object, and a request for a tool the Host did not offer.
+    const answer = classifyForemanAnswer(trimmed, options.tools)
+    if (answer.kind === 'invalid-tool') throw new LlmError(`ACP Foreman requested an invalid inspection: ${answer.reason}`, 'ACP_AUDIT_PROTOCOL')
+    if (answer.kind === 'tool') {
       yield { type: 'block-start', index: 1, blockType: 'tool-call' }
       yield {
         type: 'block-end',
@@ -266,8 +263,8 @@ export async function* streamAcpForeman(
         block: {
           type: 'tool-call',
           id: ToolCallId(`foreman:${randomUUID()}`),
-          name: call.name,
-          arguments: JSON.stringify(call.arguments),
+          name: answer.request.name,
+          arguments: JSON.stringify(answer.request.arguments),
         },
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }

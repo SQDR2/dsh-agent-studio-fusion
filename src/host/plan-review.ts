@@ -10,7 +10,7 @@ import { markForemanReview, type NativeAuxiliaryRequests } from './native-auxili
 import { FOREMAN_NO_PROGRESS_TIMEOUT_MS } from '../profile/foreman.js'
 import { FOREMAN_ASSESSMENT_OUTLINE, FOREMAN_SYSTEM_PROMPT, parseForemanAssessment, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
 import { executeForemanTool, foremanToolSchemas, verifyForemanCitations } from './plan-review-tools.js'
-import type { ScopedToolService } from './tool-seam.js'
+import type { ScopedToolService, ToolExecutionOutcome } from './tool-seam.js'
 
 /** Which budget ended an attempt, and how far the attempt had got. */
 type AbortCause = 'caller' | 'total' | 'no-progress'
@@ -220,6 +220,14 @@ export class NativePlanReviewService implements PlanReviewModule {
      */
     private readonly baseBudgetMs: number = FOREMAN_BASE_BUDGET_MS,
     private readonly fallback?: { route: PhysicalRoute; onStart: () => void },
+    /**
+     * Wrap the review's own tool dispatches in the authority the caller owns.
+     *
+     * The review runs on the Lead's Agent, so without this the Host reads the reviewer's
+     * reading as the Lead acting: it takes the workspace write lease on the Lead's behalf and
+     * tracks the command as the Lead's effect. See {@link ForemanToolHost.authorize}.
+     */
+    private readonly foremanToolGate?: (callId: string, run: () => Promise<ToolExecutionOutcome>) => Promise<ToolExecutionOutcome>,
   ) {}
 
   async review(candidate: PlanReviewCandidate, externalSignal?: AbortSignal): Promise<PlanReviewOutcome> {
@@ -359,6 +367,7 @@ export class NativePlanReviewService implements PlanReviewModule {
         sessionId: this.agent.id,
         profileDigest: this.binding.profile.digest,
         role: 'lead',
+        route,
       })
 
       const turn = await this.#streamTurn(request, signal, combined, stalled, externalSignal, () => {
@@ -501,6 +510,7 @@ export class NativePlanReviewService implements PlanReviewModule {
             shellSeq += 1
             return `${shellSeq}`
           },
+          ...(this.foremanToolGate === undefined ? {} : { authorize: this.foremanToolGate }),
         })
         // The call completed, so the review has demonstrated work: buy it another window.
         // Recorded before the result is replayed, because the next request has to have a budget

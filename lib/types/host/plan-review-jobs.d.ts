@@ -48,6 +48,10 @@ export declare class PlanReviewJobs {
      * same pending round.
      */
     start(job: PlanReviewJob): boolean;
+    /** Record the detached work a started job owns, so a close can wait for it. */
+    attach(job: PlanReviewJob, work: Promise<void>): void;
+    /** Resolve when every running review has settled (or been abandoned), never rejecting. */
+    settled(): Promise<void>;
     /** Release only the job that is still recorded; a superseded job must not free its slot. */
     finish(job: PlanReviewJob): void;
     /** Abort the running review for one task. Returns false when nothing was running. */

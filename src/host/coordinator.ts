@@ -12,7 +12,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { AuthorityAction, Digest, ExplorationReport, ForemanAssessment, ForemanDisposition, ForemanFinding, FusionEvent, PairProfile, PhysicalRoute, PlanReviewCandidate, PlanReviewCheckDefinition, PlanReviewRecord, RequirementCoverage, Role, RuntimeHandle, TaskId, WorkerReport, WorkOrder } from '../contracts.js'
 import { EpochId, OperationId, PUBLICATION_PROHIBITION, SessionId, SnapshotId, TaskId as asTaskId, WorkOrderId } from '../contracts.js'
-import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanUnavailableIsRetryable, candidateDigest, planDrift, semanticCandidateProjection, assertValidPlanReviewCandidate, lintPlanReviewCandidate, collectForemanFindings, foremanAssessmentSchema, planReviewGateDecision, FOREMAN_MAX_REVIEW_ROUNDS, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
+import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanUnavailableIsRetryable, candidateDigest, planDrift, semanticCandidateProjection, assertValidPlanReviewCandidate, lintPlanReviewCandidate, collectForemanFindings, formatForemanFindings, foremanAssessmentSchema, planReviewGateDecision, FOREMAN_MAX_REVIEW_ROUNDS, type PlanReviewModule, type PlanReviewOutcome } from '../plan-review.js'
 import { NativePlanReviewService } from './plan-review.js'
 import { PlanReviewJobs, planReviewJobs, type PlanReviewJob } from './plan-review-jobs.js'
 import { digestOf } from '../digest.js'
@@ -471,6 +471,41 @@ export class FusionCoordinator {
     if (nested === undefined || nested.agent !== exec.agent) return false
     return nested.parent === exec.parent || exec.parent === undefined
   }
+  /**
+   * The Foreman's own audit calls, keyed by the id the review generated for that call.
+   *
+   * A plan review runs on the Lead's Agent, so its shell command arrives at these gates
+   * looking exactly like the Lead acting on the workspace. It is not: the reviewer reads and
+   * runs the checks an acceptance claim names, and it never owns the workspace. Reading it as
+   * the Lead had three concrete costs — a write lease taken on the Lead's behalf refused the
+   * Sidekick's dispatch with `LEASE_BUSY`; a command that was cut off marked the Lead's effect
+   * `outcome-unknown` and put the task in `RECOVERING`; and its failures counted against the
+   * Lead's own no-progress window.
+   *
+   * Only the review service can mint these ids (`foreman:<taskId>-<n>`), and it registers the
+   * exact id around the one dispatch it makes, so this exempts that call and nothing else.
+   */
+  readonly #foremanCalls = new Map<string, { agent: Agent; taskId: TaskId }>()
+  /** Whether this call is the Foreman's audit of the workspace rather than the Lead's own. */
+  #isForemanCall(exec: Readonly<ToolExecution>): boolean {
+    const entry = this.#foremanCalls.get(exec.callId)
+    return entry !== undefined && entry.agent === exec.agent
+  }
+  /**
+   * Run one Foreman tool call outside the Lead's own gates.
+   *
+   * The registration is scoped to the dispatch, so a finished call leaves nothing behind —
+   * including a call whose command was cancelled, which is exactly the case that used to leave
+   * a task in `RECOVERING` forever.
+   */
+  async #runForemanTool<T>(agent: Agent, taskId: TaskId, callId: string, run: () => Promise<T>): Promise<T> {
+    const prior = this.#foremanCalls.get(callId)
+    this.#foremanCalls.set(callId, { agent, taskId })
+    try { return await run() } finally {
+      if (prior === undefined) this.#foremanCalls.delete(callId)
+      else this.#foremanCalls.set(callId, prior)
+    }
+  }
   readonly #reads = new Map<string, number>()
   readonly #held = new Map<TaskId, LeaseRecord>()
   readonly #installErrors = new Map<string, string>()
@@ -599,7 +634,7 @@ export class FusionCoordinator {
     this.effects = new NativeEffects(ctx, store, { owner: agent => this.owner(agent),
       // A bridge-route transport replays a step its own loop already executed, so
       // it is never an outstanding effect this Host must settle.
-      track: exec => !isRead(exec) && !FUSION_TOOLS.has(exec.name) && !isRouteTransportName(exec.name),
+      track: exec => !isRead(exec) && !FUSION_TOOLS.has(exec.name) && !isRouteTransportName(exec.name) && !this.#isForemanCall(exec),
       backgroundMaxMs: (_exec, binding) => binding.profile.interactionMode === 'model-like' ? null : (this.state(binding.taskId).currentWorkOrder?.policy.commandMaxSeconds ?? this.options.commandMaxSeconds ?? DEFAULT_POLICY.commandMaxSeconds) * 1000,
       failed: (agent, error) => this.#trackingFailed(agent, `Fusion native effect tracking failed: ${String(error)}`) })
     this.#dispose.push(this.effects.install())
@@ -661,7 +696,7 @@ export class FusionCoordinator {
       // pass through this Host are still guarded under their own names.
       return workspaceWriterDenial({
         fusionOwned: true,
-        exempt: replayed || isRead(exec) || FUSION_TOOLS.has(exec.name) || exec.name === 'run_code',
+        exempt: replayed || isRead(exec) || FUSION_TOOLS.has(exec.name) || exec.name === 'run_code' || this.#isForemanCall(exec),
         cwd,
         leaseHolder: cwd ? this.leases.current(cwd)?.holder : undefined,
         agentId: SessionId(exec.agent.id),
@@ -729,6 +764,10 @@ export class FusionCoordinator {
     this.#dispose.push(ctx.on('tools/result', (exec, result) => {
       const owner = exec.agent && this.owner(exec.agent)
       if (!owner || !enforcedWorkflow(owner.binding)) return
+      // The reviewer's own reading is not the Lead's progress: counting it would let a review
+      // that keeps failing commands look like a Lead that keeps making progress, and it would
+      // reset the very window that notices a Lead going in circles.
+      if (this.#isForemanCall(exec)) return
       try {
         if (this.workflow.observe(exec, result, owner.binding, owner.role, isRead(exec))) {
           if (!this.workflow.repairProgress(exec.agent!, owner.binding, owner.role)) this.modelControl.failure(owner.binding, owner.role, { code: 'NO_PROGRESS', message: 'Repeated unchanged results after a local replanning opportunity' })
@@ -1293,8 +1332,14 @@ export class FusionCoordinator {
        * only hand the same findings back — the Lead then has to answer them in a second call.
        * Only an approval is resumed; a concern is answered, and answering it is what requests
        * the next round from the same call.
+       *
+       * The findings themselves belong in this sentence. This notice is the only thing that
+       * starts the Lead's next turn, and the dispositions it must return are keyed by finding
+       * id. Telling the Lead a count without the ids leaves it with nothing it can legally
+       * answer, so it either guesses an id the Host rejects or re-submits the unchanged plan.
        */
-      const text = assessment.verdict === 'ready'
+      const findingsBlock = assessment.verdict === 'ready' ? '' : `\n\n${formatForemanFindings(findings).join('\n')}`
+      const text = (assessment.verdict === 'ready'
         ? bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：无异议，可以派工。调用 fusion_resume_plan 复用这份定稿计划派工，不要重新提交新的候选。`,
           `The plan review finished (round ${record.round}, ${reviewer}): ready — the plan may be dispatched. Call fusion_resume_plan to dispatch the exact finalized plan; do not submit a new candidate.`)
         : bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：${findings.length} 条意见需要处理${blocking ? `，其中 ${blocking} 条阻断` : ''}。`
@@ -1302,7 +1347,7 @@ export class FusionCoordinator {
           + '下一次审查由这次调用直接发起，不需要额外命令。',
           `The plan review finished (round ${record.round}, ${reviewer}): ${findings.length} finding(s) need an answer${blocking ? `, ${blocking} blocking` : ''}. `
           + 'Submit the revised candidate through fusion_delegate with foremanDispositions: a blocking finding can only be accepted (and the plan changed with it); a warning may be accepted or overridden with a reason. '
-          + 'The next review round is requested by that same call — no extra command is needed.')
+          + 'The next review round is requested by that same call — no extra command is needed.')) + findingsBlock
       const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice',
         summary: bi('工长审查完成', 'The plan review finished') },
         content: [{ type: 'text', text }] })
@@ -1829,6 +1874,18 @@ export class FusionCoordinator {
 
   #toolBlocked(exec: Readonly<ToolExecution>, binding: SessionBinding, role: Role): string | undefined {
     if (!exec.agent) return 'Fusion tools require a native Agent'
+    /**
+     * The Foreman's audit is not the Lead acting.
+     *
+     * Every gate below describes a role doing work on the workspace: the phase gate, the
+     * role-separation gate, the workflow deny, the Lead write boundary, and the rule that the
+     * Lead acquires the write lease before an effectful tool. A plan review satisfies none of
+     * them by construction — it reads and runs the checks an acceptance claim names, and it
+     * must not leave a lease, an intent or an effect behind for the Sidekick's dispatch to
+     * trip over. The review service registers the exact call id it is about to dispatch, so
+     * this only ever exempts the reviewer's own calls.
+     */
+    if (this.#isForemanCall(exec)) return undefined
     // A bridge route (Antigravity's agy) reports each step it ran inside its own loop through
     // its transport (`agy_tool`), which only replays the recorded output. Resolve that once:
     // the post-submit gate below must not refuse the very card that reports the submission.
@@ -2409,7 +2466,7 @@ export class FusionCoordinator {
     } satisfies ForemanRecovery)
   }
 
-  async #resumeForemanPlan(agent: Agent, exec: ToolRunContext): Promise<string> {
+  async #resumeForemanPlan(agent: Agent, exec: ToolRunContext, foremanDispositions?: readonly ForemanDisposition[]): Promise<string> {
     const binding = this.#binding(agent, 'lead'), state = this.state(binding.taskId)
     if (this.#reviewJobs.get(binding.taskId)) {
       throw new Error('The plan review is still running; its verdict arrives as a notice in this conversation. Resume after it settles.')
@@ -2423,8 +2480,10 @@ export class FusionCoordinator {
     if (!saved) throw new Error('This older review did not save its plan input. Submit the original candidate through fusion_delegate.')
     const { foremanDispositions: _resolved, ...args } = saved.args
     // The saved body is passed so a digest mismatch can be diagnosed: same plan on a moved
-    // workspace is resumed, a changed plan is refused by name.
-    return this.delegate(agent, args, exec, saved.mode, source.candidateDigest, {
+    // workspace is resumed, a changed plan is refused by name. Dispositions are not part of
+    // the candidate, so answering them here cannot move that digest.
+    const resumed = foremanDispositions?.length ? { ...args, foremanDispositions: [...foremanDispositions] } : args
+    return this.delegate(agent, resumed, exec, saved.mode, source.candidateDigest, {
       ...(saved.candidate === undefined ? {} : { candidate: saved.candidate }),
       round: source.round,
       sourceSeq: saved.sourceSeq,
@@ -3109,6 +3168,14 @@ export class FusionCoordinator {
      * {@link foremanUnavailableIsRetryable}.
      */
     let attempt = 0
+    /**
+     * The binding this attempt actually asks.
+     *
+     * A fallback route that took over must keep the re-ask: `actualRoute` is what the record
+     * and the ledger entry name, so re-asking the stalled route through the frozen binding
+     * would both repeat the stall and bill the answer to a route that never produced it.
+     */
+    let activeBinding = reviewBinding
     for (;;) {
       attempt++
       try {
@@ -3123,11 +3190,14 @@ export class FusionCoordinator {
                 workOrderId: candidate.order.id, candidateDigest: candidate.order.candidateDigest!, round, route: backup,
               })
               actualRoute = backup
+              activeBinding = { ...reviewBinding, profile: { ...reviewBinding.profile,
+                foreman: { ...reviewBinding.profile.foreman!, route: backup } } }
             },
           } : undefined
         const service = this.options.planReview
-          ? this.options.planReview(agent, reviewBinding)
-          : new NativePlanReviewService(this.ctx, agent, reviewBinding, this.#auxiliary, undefined, fallback)
+          ? this.options.planReview(agent, activeBinding)
+          : new NativePlanReviewService(this.ctx, agent, activeBinding, this.#auxiliary, undefined, fallback,
+            (callId, run) => this.#runForemanTool(agent, binding.taskId, callId, run))
         outcome = await service.review(candidate, signal)
       } catch (error) {
         outcome = { kind: 'unavailable', reason: `Foreman review failed: ${error instanceof Error ? error.message : String(error)}` }
@@ -3173,7 +3243,7 @@ export class FusionCoordinator {
       // covers this round, so there is nothing to start and nothing to report as broken.
       return
     }
-    void (async () => {
+    const work = (async () => {
       try {
         await this.#executePlanReview(agent, binding, reviewBinding, candidate, round, route, requestedAt, true, job.controller.signal)
       } catch (error) {
@@ -3184,6 +3254,9 @@ export class FusionCoordinator {
         this.#reviewJobs.finish(job)
       }
     })()
+    // The close path awaits this: an aborted review still writes its own record, and the
+    // store must not be shut underneath that write.
+    this.#reviewJobs.attach(job, work)
   }
 
   /** Record one settled review, then tell the Lead how the work continues. */
@@ -3929,8 +4002,6 @@ export class FusionCoordinator {
         this.append(binding.taskId, 'task/completed', { snapshot, verification: 'unverified' })
         return 'Direct task recorded; describe the checks you actually ran and any remaining uncertainty.'
       } })))
-    dispose.push(scope.tools.register(defineTool({ name: 'fusion_resume_plan', description: 'Resume the unchanged finalized plan after the user records a Foreman recovery decision. No new plan or permissions can be supplied.',
-      parameters: {}, output: textOutput, execute: (_args, exec) => this.#resumeForemanPlan(agent, exec) })))
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_plan_discussion', description: 'When any skill requires interactive planning, open this before questioning the user, and finalize only after the skill’s discussion and all required user decisions are complete. Do not use this for an ordinary task that needs no discussion.',
       parameters: { action: { type: 'string', enum: ['open', 'finalize'], required: true } }, output: textOutput,
       execute: async args => this.#planDiscussion(agent, args.action as 'open' | 'finalize') })))
@@ -3967,12 +4038,25 @@ export class FusionCoordinator {
       changeSummary: { type: 'string', description: 'Summary of candidate changes made when action is "accepted"' },
       reason: { type: 'string', description: 'Rationale when action is "overridden"' },
     } } as const
+    /**
+     * Resume the reviewed plan, and answer its findings in the same call.
+     *
+     * `foremanDispositions` is what makes this tool enough for a round whose findings are all
+     * warnings: without it the Lead had to rebuild the entire `fusion_delegate` argument list
+     * byte for byte to say "I disagree with this advice", and any slip in that reconstruction
+     * changed the candidate digest and lost the review. The plan itself still cannot be
+     * supplied here — resume means the candidate the Foreman actually read.
+     */
+    dispose.push(scope.tools.register(defineTool({ name: 'fusion_resume_plan', description: 'Resume the exact finalized plan that was reviewed, after the Foreman settled it or the user recorded a recovery decision. No new plan or permissions can be supplied, but the reviewed findings can be answered here with foremanDispositions.',
+      parameters: { foremanDispositions: { type: 'array', items: foremanDispositionItem,
+        description: 'Optional. Answer the open Foreman findings of the plan being resumed; omit when the verdict was ready or the user already recorded a recovery decision. All open findings must be addressed. A warning may be overridden with a reason; a blocking concern must be accepted, which changes the plan and therefore has to go through fusion_delegate instead.' } },
+      output: textOutput, execute: (args, exec) => this.#resumeForemanPlan(agent, exec, args.foremanDispositions as ForemanDisposition[] | undefined) })))
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Delegate a bounded implementation to an independent persistent Worker. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
       parameters: { goal: { type: 'string', description: 'The complete implementation outcome, including all planned stages.', required: true },
         brief: { type: 'string', description: 'The current stage plan. Put temporary deferrals and sequencing here; later feedback may advance this stage.', required: true },
         constraints: { ...optionalStringList, description: 'Default none. Only durable requirements that remain true across every planned implementation stage. Do not freeze a temporary deferral such as not implementing stage two yet.' },
         allowedPaths: { ...stringList, description: 'Workspace-relative files or directories the Worker may change across all planned stages, including regression tests. A directory grants every file under it; a trailing /** is accepted as the same grant, other wildcards are refused. The Worker cannot expand this set; after a report you can add paths with fusion_rework addAllowedPaths.' },
-        block: { type: 'boolean', description: 'Default true. False permits read-only Lead work while the Worker retains write ownership.' },
+        block: { type: 'boolean', description: 'Default false. The plan review is dispatched and this call returns; the Foreman verdict arrives as a notice in this conversation, and you then answer it (fusion_resume_plan, or fusion_delegate with foremanDispositions) — no extra command is needed. `true` waits for the review inside this call (older scripts and fixtures). While the Worker runs, this flag decides whether the call waits for its report.' },
         checks: { type: 'array', required: true, items: checkItem, description: 'Acceptance commands the Host runs after the Worker reports; [] for review-only work.' },
         requirements: { ...optionalStringList, description: 'The user\'s hard requirements as exact quotes of their messages (required behaviour, names, strings, formats, acceptance criteria), 1-20 items. The Host verifies each quote against the user\'s words, freezes them for the Sidekick, and your accept must give one verdict per item.' },
         authority: { type: 'array', items: { type: 'string', enum: [...AUTHORITY_ACTIONS] },
@@ -4017,6 +4101,16 @@ export class FusionCoordinator {
 
   async close(): Promise<void> {
     this.#statusAbort.abort()
+    /**
+     * A running plan review is detached work that owns a write.
+     *
+     * Cancelling the turn does not cancel it: the review has its own controller precisely so it
+     * can outlive the tool call that asked for it. Abort first, then wait for it to record its
+     * own outcome — closing the store underneath that write left the task holding a pending
+     * review that no later turn would resume.
+     */
+    this.#reviewJobs.cancelAll('Fusion runtime is unloading')
+    await this.#reviewJobs.settled()
     await this.modelControl.close()
     this.#closing = true
     const auxiliaryStopped = this.keepalive.close()

@@ -61,6 +61,35 @@ export declare function planDrift(frozen: PlanReviewCandidate, rebuilt: PlanRevi
  */
 export declare function collectForemanFindings(assessment: ForemanAssessment): readonly ForemanFinding[];
 /**
+ * One finding as the Lead has to read it in order to answer it.
+ *
+ * `foremanDispositions` is keyed by `id`, so a verdict notice that repeats only a count
+ * leaves the Lead with nothing it can name — it would have to guess an identifier the
+ * Host then rejects, or answer a finding it never saw.
+ */
+export interface ForemanFindingSummary {
+    readonly id: string;
+    readonly category: ForemanFinding['category'];
+    readonly severity: ForemanFinding['severity'];
+    readonly message: string;
+    readonly suggestedCorrection: string;
+    readonly evidence: readonly {
+        path: string;
+        startLine: number;
+        endLine: number;
+    }[];
+}
+/** The parts of a finding a Lead needs, without the citation digests it cannot act on. */
+export declare function summarizeForemanFinding(finding: ForemanFinding): ForemanFindingSummary;
+/**
+ * A `concerns` verdict's findings as plain lines, most material first as the Foreman
+ * ordered them.
+ *
+ * The Foreman is told to report at most eight findings, so this is also the ceiling the
+ * Lead should expect; the limit only guards a hand-written candidate or an older record.
+ */
+export declare function formatForemanFindings(findings: readonly ForemanFinding[], limit?: number): string[];
+/**
  * Host lint performs deterministic structural validation on a candidate
  * before any model review or Worker dispatch.
  */

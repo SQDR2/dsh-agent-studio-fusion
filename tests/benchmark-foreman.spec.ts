@@ -65,11 +65,11 @@ describe('benchmark foreman manifest and stream guard', () => {
         profile: { digest: 'd' as Digest },
       },
     }
-    auxiliary.tag(validRequest, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any })
+    auxiliary.tag(validRequest, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any, route })
 
     function makeTaggedRequest(patch: Record<string, any> = {}) {
       const req = { ...validRequest, ...patch }
-      auxiliary.tag(req, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any })
+      auxiliary.tag(req, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any, route })
       return req
     }
 
@@ -96,25 +96,25 @@ describe('benchmark foreman manifest and stream guard', () => {
 
     // Throws if tag role is not lead
     const reqWorkerTag = { ...validRequest }
-    auxiliary.tag(reqWorkerTag, { purpose: 'foreman', taskId: 't-1' as any, role: 'worker', sessionId: 's-1', profileDigest: 'd' as any })
+    auxiliary.tag(reqWorkerTag, { purpose: 'foreman', taskId: 't-1' as any, role: 'worker', sessionId: 's-1', profileDigest: 'd' as any, route })
     expect(() => validateForemanGuardRequest(reqWorkerTag, profileWithForeman, auxiliary.get(reqWorkerTag), defaultOwner))
       .toThrow('Foreman tag has invalid role')
 
     // Throws if tag taskId does not match binding
     const reqWrongTask = { ...validRequest }
-    auxiliary.tag(reqWrongTask, { purpose: 'foreman', taskId: 't-2' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any })
+    auxiliary.tag(reqWrongTask, { purpose: 'foreman', taskId: 't-2' as any, role: 'lead', sessionId: 's-1', profileDigest: 'd' as any, route })
     expect(() => validateForemanGuardRequest(reqWrongTask, profileWithForeman, auxiliary.get(reqWrongTask), defaultOwner))
       .toThrow('taskId does not match binding')
 
     // Throws if tag sessionId does not match binding
     const reqWrongSession = { ...validRequest }
-    auxiliary.tag(reqWrongSession, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-2', profileDigest: 'd' as any })
+    auxiliary.tag(reqWrongSession, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-2', profileDigest: 'd' as any, route })
     expect(() => validateForemanGuardRequest(reqWrongSession, profileWithForeman, auxiliary.get(reqWrongSession), defaultOwner))
       .toThrow('sessionId does not match binding')
 
     // Throws if tag profileDigest does not match binding
     const reqWrongDigest = { ...validRequest }
-    auxiliary.tag(reqWrongDigest, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'other-digest' as any })
+    auxiliary.tag(reqWrongDigest, { purpose: 'foreman', taskId: 't-1' as any, role: 'lead', sessionId: 's-1', profileDigest: 'other-digest' as any, route })
     expect(() => validateForemanGuardRequest(reqWrongDigest, profileWithForeman, auxiliary.get(reqWrongDigest), defaultOwner))
       .toThrow('profileDigest does not match binding')
 

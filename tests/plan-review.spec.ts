@@ -5,9 +5,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import type { ForemanAssessment, PlanReviewCandidate, PlanReviewCheckDefinition, PlanReviewRecord, RequirementCoverage, WorkOrder } from '../src/contracts.js'
+import type { ForemanAssessment, ForemanFinding, PlanReviewCandidate, PlanReviewCheckDefinition, PlanReviewRecord, RequirementCoverage, WorkOrder } from '../src/contracts.js'
 import { OperationId, SessionId, SnapshotId, TaskId, WorkOrderId } from '../src/contracts.js'
-import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanReviewLoop, foremanUnavailableIsRetryable, assertValidPlanReviewCandidate, candidateDigest, collectForemanFindings, FOREMAN_ASSESSMENT_OUTLINE, FOREMAN_MAX_FINDINGS, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, foremanAssessmentSchema, lintPlanReviewCandidate, parseForemanAssessment, planDrift, planReviewGateDecision, semanticCandidateProjection } from '../src/plan-review.js'
+import { FOREMAN_AUTO_RETRIES, FOREMAN_INTERRUPTED_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, foremanReviewLoop, foremanUnavailableIsRetryable, assertValidPlanReviewCandidate, candidateDigest, collectForemanFindings, formatForemanFindings, summarizeForemanFinding, FOREMAN_ASSESSMENT_OUTLINE, FOREMAN_MAX_FINDINGS, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, foremanAssessmentSchema, lintPlanReviewCandidate, parseForemanAssessment, planDrift, planReviewGateDecision, semanticCandidateProjection } from '../src/plan-review.js'
 import { FOREMAN_BASE_BUDGET_MS, FOREMAN_MAX_TOOL_CALLS, FOREMAN_TOOL_CALL_BUDGET_MS, ForemanReviewClock, NativePlanReviewService } from '../src/host/plan-review.js'
 import { executeForemanTool, verifyForemanCitations } from '../src/host/plan-review-tools.js'
 import { FOREMAN_TIMEOUT_MS } from '../src/profile/foreman.js'
@@ -2087,4 +2087,72 @@ describe('foreman command limit: one command cannot outlive the review', () => {
     expect(result.isError).toBe(true)
     expect(result.text).not.toContain('limit one review command may run')
   }, 20_000)
+})
+
+/**
+ * What the Lead is told about a `concerns` verdict.
+ *
+ * The verdict notice is the only thing that starts the Lead's next turn, and the dispositions
+ * it must return are keyed by finding id. A notice that reported only a count left the Lead
+ * with nothing it could legally answer — it guessed an id the Host rejected, or re-submitted
+ * the unchanged plan — so the findings have to travel with the sentence that announces them.
+ */
+describe('foreman findings as the Lead has to read them', () => {
+  const finding = (overrides: Partial<ForemanFinding> = {}): ForemanFinding => ({
+    id: 'f-1', category: 'acceptance-gap', severity: 'blocking-concern',
+    requirementIndexes: [0], decisionIndexes: [], message: 'the check cannot fail',
+    suggestedCorrection: 'assert on the parsed count', ...overrides,
+  })
+
+  it('keeps the id, the severity, the correction and where it showed up', () => {
+    const summary = summarizeForemanFinding(finding({
+      evidence: [{ path: 'src/a.ts', startLine: 10, endLine: 20, digest: 'x' as never }],
+    }))
+    expect(summary).toEqual({
+      id: 'f-1', category: 'acceptance-gap', severity: 'blocking-concern',
+      message: 'the check cannot fail', suggestedCorrection: 'assert on the parsed count',
+      evidence: [{ path: 'src/a.ts', startLine: 10, endLine: 20 }],
+    })
+    // The citation digest is proof for the ledger, not something the Lead can act on.
+    expect('digest' in summary.evidence[0]!).toBe(false)
+  })
+
+  it('writes one line per finding, with the id the dispositions must name', () => {
+    const lines = formatForemanFindings([
+      finding({ id: 'f-1', evidence: [{ path: 'src/a.ts', startLine: 10, endLine: 20 }] }),
+      finding({ id: 'f-2', severity: 'warning', category: 'material-ambiguity', message: 'two readings',
+        suggestedCorrection: '', evidence: undefined }),
+    ])
+    expect(lines[0]).toContain('[f-1]')
+    expect(lines[0]).toContain('blocking-concern')
+    expect(lines[0]).toContain('src/a.ts:10-20')
+    expect(lines[0]).toContain('the check cannot fail')
+    expect(lines[0]).toContain('fix: assert on the parsed count')
+    expect(lines[1]).toContain('[f-2]')
+    expect(lines[1]).toContain('two readings')
+    // No correction to offer is not a reason to print an empty one.
+    expect(lines[1]).not.toContain('fix:')
+  })
+
+  it('stops at the ceiling the reviewer is held to', () => {
+    const many = Array.from({ length: 12 }, (_, i) => finding({ id: `f-${i}` }))
+    expect(formatForemanFindings(many)).toHaveLength(8)
+    expect(formatForemanFindings(many, 3)).toHaveLength(3)
+  })
+
+  it('finds every section of the assessment, in the reviewer\'s order', () => {
+    const assessment = {
+      schemaVersion: 1 as const, candidateDigest: 'd', verdict: 'concerns' as const, inspected: [],
+      acceptanceAudit: {
+        uncoveredRequirements: [finding({ id: 'a' })], weakOracles: [finding({ id: 'b' })],
+        falseGreenScenarios: [finding({ id: 'c' })],
+      },
+      decisionChallenges: {
+        unsupportedDecisions: [finding({ id: 'd' })], counterexamples: [finding({ id: 'e' })],
+        unresolvedCriticalAssumptions: [finding({ id: 'f' })],
+      },
+      materialAmbiguities: [finding({ id: 'g' })],
+    }
+    expect(collectForemanFindings(assessment).map(item => item.id)).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  })
 })
