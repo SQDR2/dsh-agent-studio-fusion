@@ -86,11 +86,14 @@ function describeExploration(report: ExplorationReport, limit = 4_000): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}\n[truncated]`
 }
 
-function formatForemanConcerns(assessment: ForemanAssessment, round: number): string {
+function formatForemanConcerns(assessment: ForemanAssessment, round: number, mode: 'implement' | 'text' = 'implement'): string {
   const findings = collectForemanFindings(assessment)
+  // The plan was submitted through one of two tools; naming the wrong one sends the Lead to a
+  // schema that cannot carry a text plan's disposition, which is the dead end this answers.
+  const tool = mode === 'text' ? 'fusion_delegate_text' : 'fusion_delegate'
   const lines: string[] = [
     `Foreman plan review raised concerns on candidate work order (round ${round}). The Worker was NOT dispatched.`,
-    `Address each finding by re-invoking fusion_delegate with updated candidate fields (if accepting) and foremanDispositions for every finding ID:`,
+    `Address each finding by re-invoking ${tool} with updated candidate fields (if accepting) and foremanDispositions for every finding ID:`,
     '',
   ]
   for (const f of findings) {
@@ -104,6 +107,12 @@ function formatForemanConcerns(assessment: ForemanAssessment, round: number): st
   }
   if (findings.some(f => f.severity === 'blocking-concern')) {
     lines.push('', 'A blocking concern cannot be overridden: revise the plan and answer it with action "accepted", or ask the user how to proceed.')
+  } else if (findings.length > 0) {
+    // Advice, not a verdict: the reviewed candidate can be dispatched unchanged once every
+    // warning is answered, and rebuilding the candidate to say so only risks a digest drift.
+    lines.push('', 'Every finding is a warning: you may also answer all of them with fusion_resume_plan(foremanDispositions) '
+      + '(action "overridden" with a reason) to dispatch this exact reviewed plan unchanged. '
+      + `Re-invoke ${tool} only when you accept a finding and change the plan.`)
   }
   return lines.join('\n')
 }
@@ -1339,15 +1348,25 @@ export class FusionCoordinator {
        * answer, so it either guesses an id the Host rejects or re-submits the unchanged plan.
        */
       const findingsBlock = assessment.verdict === 'ready' ? '' : `\n\n${formatForemanFindings(findings).join('\n')}`
+      // The plan was submitted through one of two tools; naming the other one sends the Lead to
+      // a call that cannot carry this plan's disposition (or that rejects a text-only order).
+      const submitted = this.store.readDocument(`foreman-input:${binding.taskId}:${record.workOrderId}`)?.value as FrozenPlanInput | undefined
+      const tool = submitted?.mode === 'text' ? 'fusion_delegate_text' : 'fusion_delegate'
+      // A warning-only round can be closed without rebuilding the candidate: answering the
+      // reviewed plan's own findings is cheaper and cannot drift the digest.
+      const warningHint = findings.length > 0 && blocking === 0
+        ? bi(` 全部为 warning：也可以直接调用 fusion_resume_plan(foremanDispositions) 逐条 overridden 并说明理由，复用这份已审计划派工。`,
+          ' Every finding is a warning: you may also answer all of them with fusion_resume_plan(foremanDispositions) — action "overridden" with a reason — to dispatch this exact reviewed plan unchanged.')
+        : ''
       const text = (assessment.verdict === 'ready'
         ? bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：无异议，可以派工。调用 fusion_resume_plan 复用这份定稿计划派工，不要重新提交新的候选。`,
           `The plan review finished (round ${record.round}, ${reviewer}): ready — the plan may be dispatched. Call fusion_resume_plan to dispatch the exact finalized plan; do not submit a new candidate.`)
         : bi(`工长审查完成（第 ${record.round} 轮，${reviewer}）：${findings.length} 条意见需要处理${blocking ? `，其中 ${blocking} 条阻断` : ''}。`
-          + '用 fusion_delegate 提交修订后的候选并附 foremanDispositions：阻断意见只能 accepted（同时改计划），warning 可以 accepted 也可以 overridden 并说明理由。'
+          + `用 ${tool} 提交修订后的候选并附 foremanDispositions：阻断意见只能 accepted（同时改计划），warning 可以 accepted 也可以 overridden 并说明理由。`
           + '下一次审查由这次调用直接发起，不需要额外命令。',
           `The plan review finished (round ${record.round}, ${reviewer}): ${findings.length} finding(s) need an answer${blocking ? `, ${blocking} blocking` : ''}. `
-          + 'Submit the revised candidate through fusion_delegate with foremanDispositions: a blocking finding can only be accepted (and the plan changed with it); a warning may be accepted or overridden with a reason. '
-          + 'The next review round is requested by that same call — no extra command is needed.')) + findingsBlock
+          + `Submit the revised candidate through ${tool} with foremanDispositions: a blocking finding can only be accepted (and the plan changed with it); a warning may be accepted or overridden with a reason. `
+          + 'The next review round is requested by that same call — no extra command is needed.') + warningHint) + findingsBlock
       const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice',
         summary: bi('工长审查完成', 'The plan review finished') },
         content: [{ type: 'text', text }] })
@@ -2636,8 +2655,13 @@ export class FusionCoordinator {
       if (drift.length > 0) {
         // The plan itself moved, so this is not the candidate that was audited. Name what
         // changed: the Lead can act on "brief" or "checkDefinitions"; it cannot act on a digest.
-        throw new Error(`The saved plan is not the candidate that was reviewed: ${drift.join(', ')} changed since then. `
-          + 'Submit the revised plan through fusion_delegate so the change goes through its own review round.')
+        // A user message is not a plan edit: it means the request moved under the review, so the
+        // plan has to be judged again rather than replayed against the old request.
+        const userDrift = drift.length === 1 && drift[0] === 'userMessages'
+        throw new Error((userDrift
+          ? 'The user sent a new message after this plan was reviewed, so the reviewed plan no longer answers the current request. '
+          : `The saved plan is not the candidate that was reviewed: ${drift.join(', ')} changed since then. `)
+          + 'Submit the plan again through fusion_delegate (fusion_delegate_text for a text-only plan) so it is reviewed against the current request.')
       }
       reboundRound = frozenReview.round
     }
@@ -2734,15 +2758,35 @@ export class FusionCoordinator {
        * every individual plan looks reasonable. When the task has spent its budget the Host
        * stops asking, and the sentence names what is still objected to: that is the decision the
        * user makes, not one the loop can keep making for them.
+       *
+       * The bound stops *asking*, not *dispatching*: a candidate the last review already
+       * approved is released, because refusing it would strand a plan the Foreman just
+       * cleared with no way forward — a ready review is not skippable either.
        */
       const spentReviews = reviews.length
-      if (spentReviews >= FOREMAN_MAX_PLAN_REVIEWS) {
+      // Whether this exact candidate may be dispatched without another model call.
+      //
+      // Approval is bound to the digest that was actually reviewed. A round-1 `accepted`
+      // disposition is NOT an approval of whatever candidate arrives later: it says the
+      // Lead claims to have revised the plan, and the revised plan still owes a round-2
+      // review. Treating any new digest as approved is exactly the bypass that lets a
+      // reworded order skip the second review.
+      const decision = planReviewGateDecision({ candidateDigest: order.candidateDigest!, reviews,
+        resolutions: resolutions.map(item => ({ candidateDigest: item.candidateDigest, round: item.round,
+          dispositions: item.dispositions, ...(item.revisedCandidateDigest === undefined ? {} : { revisedCandidateDigest: item.revisedCandidateDigest }) })) })
+
+      if (spentReviews >= FOREMAN_MAX_PLAN_REVIEWS && !decision.approved) {
         const open = latest?.outcome === 'assessment' && latest.assessment?.verdict === 'concerns'
           ? collectForemanFindings(latest.assessment).map(finding => `- [${finding.id}] (${finding.severity}): ${finding.message}`)
           : []
+        // A `ready` review of an earlier plan is the way out without any command: the task is
+        // exhausted, but that approved candidate is still dispatchable through resume.
+        const approvedEarlier = latest?.outcome === 'assessment' && latest.assessment?.verdict === 'ready'
         return blocked(`This task has already spent ${spentReviews} plan reviews without an approved plan, which is the `
-          + `Host's bound of ${FOREMAN_MAX_PLAN_REVIEWS}. Do not submit another plan: ask the user how to narrow the work so `
-          + 'the audit can pass, or approve dispatch with /fusion foreman-skip <reason>.'
+          + `Host's bound of ${FOREMAN_MAX_PLAN_REVIEWS}. Do not submit another plan: `
+          + (approvedEarlier
+            ? 'its last review already approved a plan — dispatch that one with fusion_resume_plan — or ask the user to narrow the work so a new plan can pass.'
+            : 'ask the user how to narrow the work so the audit can pass, or approve dispatch with /fusion foreman-skip <reason>.')
           + (open.length ? ` The latest audit still objects to:\n${open.join('\n')}` : ''))
       }
       // A rebound retry is the same plan on a moved workspace: the failed review's digest no
@@ -2755,16 +2799,9 @@ export class FusionCoordinator {
         const sourceAtFailure = this.store.readDocument(`foreman-input:${binding.taskId}:${latest.workOrderId}`)?.value as FrozenPlanInput | undefined
         if (sourceAtFailure && source.seq <= sourceAtFailure.sourceSeq) return blocked(latest.unavailableReason)
       }
-      // Whether this exact candidate may be dispatched without another model call.
-      //
-      // Approval is bound to the digest that was actually reviewed. A round-1 `accepted`
-      // disposition is NOT an approval of whatever candidate arrives later: it says the
-      // Lead claims to have revised the plan, and the revised plan still owes a round-2
-      // review. Treating any new digest as approved is exactly the bypass that lets a
-      // reworded order skip the second review.
-      const decision = planReviewGateDecision({ candidateDigest: order.candidateDigest!, reviews,
-        resolutions: resolutions.map(item => ({ candidateDigest: item.candidateDigest, round: item.round,
-          dispositions: item.dispositions, ...(item.revisedCandidateDigest === undefined ? {} : { revisedCandidateDigest: item.revisedCandidateDigest }) })) })
+      // Whether this exact candidate may be dispatched without another model call was decided
+      // above, before the task-level bound: a bound that refused an approved candidate would
+      // strand a plan the Foreman just released (a `ready` review is not skippable either).
 
       if (decision.approved) {
         // Already approved across round 1 or round 2 (ready or overridden).
@@ -2803,7 +2840,7 @@ export class FusionCoordinator {
           } else {
             const outcome = await this.#runPlanReview(agent, binding, candidate, record.round, exec.signal, resume, frozen, args.block !== true)
             if (outcome.kind === 'dispatched') return reviewDispatchedReply(outcome.round, outcome.route)
-            if (outcome.kind === 'concerns') return formatForemanConcerns(outcome.assessment, record.round)
+            if (outcome.kind === 'concerns') return formatForemanConcerns(outcome.assessment, record.round, mode)
             if (outcome.kind === 'unavailable') return blocked(outcome.reason)
           }
         }
@@ -2817,7 +2854,7 @@ export class FusionCoordinator {
 
         if (unresolvedReview) {
           if (!args.foremanDispositions || !Array.isArray(args.foremanDispositions) || args.foremanDispositions.length === 0) {
-            throw new Error(formatForemanConcerns(unresolvedReview.assessment!, unresolvedReview.round))
+            throw new Error(formatForemanConcerns(unresolvedReview.assessment!, unresolvedReview.round, mode))
           }
           const findings = collectForemanFindings(unresolvedReview.assessment!)
           const findingIds = new Set(findings.map(f => f.id))
@@ -2887,7 +2924,7 @@ export class FusionCoordinator {
             const nextOutcome = await this.#runPlanReview(agent, binding, candidate, nextRound, exec.signal, undefined, frozen, args.block !== true)
             if (nextOutcome.kind === 'dispatched') return reviewDispatchedReply(nextOutcome.round, nextOutcome.route)
             if (nextOutcome.kind === 'concerns') {
-              return formatForemanConcerns(nextOutcome.assessment, nextRound)
+              return formatForemanConcerns(nextOutcome.assessment, nextRound, mode)
             }
             if (nextOutcome.kind === 'unavailable') return blocked(nextOutcome.reason)
           }
@@ -2915,7 +2952,7 @@ export class FusionCoordinator {
           const outcome = await this.#runPlanReview(agent, binding, candidate, round, exec.signal, undefined, frozen, args.block !== true)
           if (outcome.kind === 'dispatched') return reviewDispatchedReply(outcome.round, outcome.route)
           if (outcome.kind === 'concerns') {
-            return formatForemanConcerns(outcome.assessment, round)
+            return formatForemanConcerns(outcome.assessment, round, mode)
           }
           if (outcome.kind === 'unavailable') return blocked(outcome.reason)
         }
@@ -2925,7 +2962,7 @@ export class FusionCoordinator {
     }
     exec.signal.throwIfAborted()
     if (binding.profile.foreman && mode === 'implement' && snapshotWorkspace(base.root).id !== base.id) {
-      throw new Error('The workspace changed during plan review. A review or skip of the old candidate cannot authorize dispatch on a different snapshot.')
+      throw new Error('The workspace changed during plan review. A review or skip of the old candidate cannot authorize dispatch on a different snapshot. Submit the plan again through fusion_delegate so the audit judges the workspace it would run on.')
     }
     this.#assertWorkerCapacity(binding.taskId, order.policy.maxWorkerSteps)
     const childId = SessionId(binding.workerId ?? `fusion-worker-${randomUUID()}`)
@@ -4009,10 +4046,19 @@ export class FusionCoordinator {
       parameters: { goal: { type: 'string', required: true }, brief: { type: 'string', required: true }, constraints: optionalStringList,
         block: { type: 'boolean', description: 'Default true. False returns while exploration runs; use fusion_wait to collect findings.' } }, output: textOutput,
       execute: (args, exec) => this.delegate(agent, { ...args, constraints: args.constraints ?? [], allowedPaths: [], checks: [] }, exec, 'explore') })))
+    // Both candidate tools carry the same finding-answer shape: a text plan is audited by the
+    // same gate, so a blocking finding there must be answerable where the plan was submitted.
+    const foremanDispositionItem = { type: 'object', additionalProperties: false, properties: {
+      findingId: { type: 'string', required: true, description: 'ID of the Foreman finding' },
+      action: { type: 'string', required: true, enum: ['accepted', 'overridden'], description: 'Action for this finding: "accepted" or "overridden"' },
+      changeSummary: { type: 'string', description: 'Summary of candidate changes made when action is "accepted"' },
+      reason: { type: 'string', description: 'Rationale when action is "overridden"' },
+    } } as const
     if (this.owner(agent)?.binding.profile.interactionMode === 'model-like') dispose.push(scope.tools.register(defineTool({
-      name: 'fusion_delegate_text', description: 'Delegate writing, synthesis or analysis of supplied material to the persistent Sidekick. No workspace, test runner or external tools required. Include the complete relevant material and success criteria in the brief. Review the report before delivering.',
-      parameters: { goal: { type: 'string', required: true }, brief: { type: 'string', required: true }, constraints: stringList, block: { type: 'boolean' } }, output: textOutput,
-      execute: (args, exec) => this.delegate(agent, { ...args, allowedPaths: [], checks: [] }, exec, 'text'),
+      name: 'fusion_delegate_text', description: 'Delegate writing, synthesis or analysis of supplied material to the persistent Sidekick. No workspace, test runner or external tools required. Include the complete relevant material and success criteria in the brief. Review the report before delivering. A finalized text plan is audited when a Foreman is configured; answer its findings here with foremanDispositions.',
+      parameters: { goal: { type: 'string', required: true }, brief: { type: 'string', required: true }, constraints: stringList, block: { type: 'boolean' },
+        foremanDispositions: { type: 'array', items: foremanDispositionItem, description: 'Dispositions for Foreman review findings on the previous text plan. An accepted finding requires this call to change the plan; every finding must be answered.' } }, output: textOutput,
+      execute: (args, exec) => this.delegate(agent, { ...args, allowedPaths: [], checks: [], foremanDispositions: args.foremanDispositions as ForemanDisposition[] | undefined }, exec, 'text'),
     })))
     // Only the command is essential. A rejected call makes the expensive Lead regenerate its
     // whole brief (seen live: three schema retries in one task), so the rest has defaults.
@@ -4032,12 +4078,6 @@ export class FusionCoordinator {
       implementationNotes: { type: 'array', required: true, items: { type: 'string' }, description: 'Notes on how this requirement will be implemented (at least one non-empty note)' },
       acceptanceIds: { type: 'array', required: true, items: { type: 'string' }, description: 'Check IDs proving this requirement (at least one check ID matching checks)' },
     } } as const
-    const foremanDispositionItem = { type: 'object', additionalProperties: false, properties: {
-      findingId: { type: 'string', required: true, description: 'ID of the Foreman finding' },
-      action: { type: 'string', required: true, enum: ['accepted', 'overridden'], description: 'Action for this finding: "accepted" or "overridden"' },
-      changeSummary: { type: 'string', description: 'Summary of candidate changes made when action is "accepted"' },
-      reason: { type: 'string', description: 'Rationale when action is "overridden"' },
-    } } as const
     /**
      * Resume the reviewed plan, and answer its findings in the same call.
      *
@@ -4047,9 +4087,9 @@ export class FusionCoordinator {
      * changed the candidate digest and lost the review. The plan itself still cannot be
      * supplied here — resume means the candidate the Foreman actually read.
      */
-    dispose.push(scope.tools.register(defineTool({ name: 'fusion_resume_plan', description: 'Resume the exact finalized plan that was reviewed, after the Foreman settled it or the user recorded a recovery decision. No new plan or permissions can be supplied, but the reviewed findings can be answered here with foremanDispositions.',
+    dispose.push(scope.tools.register(defineTool({ name: 'fusion_resume_plan', description: 'Resume the exact finalized plan that was reviewed, after the Foreman settled it or the user recorded a recovery decision. No new plan or permissions can be supplied, but the reviewed findings can be answered here with foremanDispositions. A user message that arrives while the review runs makes the reviewed plan stale; the Host then refuses the resume, and the plan must be submitted again.',
       parameters: { foremanDispositions: { type: 'array', items: foremanDispositionItem,
-        description: 'Optional. Answer the open Foreman findings of the plan being resumed; omit when the verdict was ready or the user already recorded a recovery decision. All open findings must be addressed. A warning may be overridden with a reason; a blocking concern must be accepted, which changes the plan and therefore has to go through fusion_delegate instead.' } },
+        description: 'Optional. Answer the open Foreman findings of the plan being resumed; omit when the verdict was ready or the user already recorded a recovery decision. All open findings must be addressed. A warning may be overridden with a reason; a blocking concern must be accepted, which changes the plan and therefore has to go through fusion_delegate (fusion_delegate_text for a text-only plan) instead.' } },
       output: textOutput, execute: (args, exec) => this.#resumeForemanPlan(agent, exec, args.foremanDispositions as ForemanDisposition[] | undefined) })))
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Delegate a bounded implementation to an independent persistent Worker. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
       parameters: { goal: { type: 'string', description: 'The complete implementation outcome, including all planned stages.', required: true },

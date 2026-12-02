@@ -55,7 +55,7 @@ import { isFusionSourceKind } from '../src/message-source.js'
 import { KEEPALIVE_ATTEMPTS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROMPT } from '../src/host/native-keepalive.js'
 import type { KeepaliveClock, KeepaliveRecord } from '../src/host/native-keepalive.js'
 import { WorkOrderId, type PhysicalRoute, type PlanReviewCandidate, type PlanReviewRecord, type RequirementCoverage } from '../src/contracts.js'
-import { candidateDigest, FOREMAN_AUTO_RETRIES, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, semanticCandidateProjection, type PlanReviewModule, type PlanReviewOutcome } from '../src/plan-review.js'
+import { candidateDigest, FOREMAN_AUTO_RETRIES, FOREMAN_MAX_PLAN_REVIEWS, FOREMAN_MAX_REVIEW_ROUNDS, FOREMAN_SYSTEM_PROMPT, semanticCandidateProjection, type PlanReviewModule, type PlanReviewOutcome } from '../src/plan-review.js'
 import { snapshotWorkspace } from '../src/host/workspace.js'
 import type { SessionBinding } from '../src/host/bindings.js'
 import type { NativeUsageRecord } from '../src/host/native-usage.js'
@@ -6802,7 +6802,7 @@ describe('plan review in coordinator', () => {
     expect(store.events(taskId).filter(event => event.type === 'plan-review/requested')).toHaveLength(1)
     expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
     // The refusal names what moved, so the Lead can act on it instead of guessing.
-    expect(JSON.stringify(toolResults(parent))).toContain('userMessages changed since then')
+    expect(JSON.stringify(toolResults(parent))).toContain('The user sent a new message after this plan was reviewed')
   })
 
   it.each(['foreman-retry', 'foreman-model test-native/replacement-foreman', 'foreman-skip I accept an unaudited plan'])('unblocks the same candidate only after /fusion %s', async command => {
@@ -7263,5 +7263,154 @@ describe('plan review in coordinator', () => {
       expect(preparedEvents).toHaveLength(1)
       expect(restored.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
     }
+  })
+
+  /** Settle a review for a plan this task already moved past, spending its review budget. */
+  const seedSettledReview = (coordinator: Awaited<ReturnType<typeof setup>>['coordinator'],
+    taskId: Awaited<ReturnType<typeof setup>>['taskId'], index: number, verdict: 'ready' | 'concerns' = 'ready') => {
+    const digest = `seeded-review-${index}` as any
+    const workOrderId = WorkOrderId(randomUUID())
+    const requestedAt = new Date(Date.now() - 60_000 - index).toISOString()
+    const assessment = verdict === 'ready' ? testReadyAssessment(digest) : testConcernsAssessment(digest)
+    const route = { provider: 'test-native', model: 'foreman' }
+    coordinator.append(taskId, 'plan-review/requested', { workOrderId, candidateDigest: digest, round: 1, route, requestedAt })
+    coordinator.append(taskId, 'plan-review/completed', {
+      workOrderId, candidateDigest: digest, round: 1, assessment,
+      record: {
+        schemaVersion: 1, taskId, workOrderId, candidateDigest: digest, round: 1, route, requestedAt,
+        completedAt: new Date().toISOString(), outcome: 'assessment', assessment, durationMs: 1,
+      },
+    })
+  }
+
+  /**
+   * A text plan is audited by the same gate as an implementation plan, so its blocking
+   * findings have to be answerable where the plan was submitted. `fusion_delegate` cannot
+   * carry a text-only order (it needs allowedPaths and requirements), and `fusion_resume_plan`
+   * replays the reviewed candidate, which an accepted finding must not do.
+   */
+  it('answers a blocking finding on a text plan through fusion_delegate_text and dispatches the revision', async () => {
+    let reviewCalls = 0
+    const { ctx, parent, coordinator, store, taskId } = await setup([
+      toolCallResponse('text-1', 'fusion_delegate_text', {
+        block: true, goal: 'Summarize', brief: 'Summarize this supplied text: apples are fruit.',
+        constraints: ['Use supplied material'],
+      }),
+      toolCallResponse('text-2', 'fusion_delegate_text', {
+        block: true, goal: 'Summarize', brief: 'Summarize this supplied text and name the food group: apples are fruit.',
+        constraints: ['Use supplied material'],
+        foremanDispositions: [{ findingId: 'finding-1', action: 'accepted', changeSummary: 'Named the food group in the brief.' }],
+      }),
+      review('accept'), textResponse('Apples are fruit.'),
+    ], [toolCallResponse('report', 'fusion_submit_result', { summary: 'Apples are fruit.', status: 'completed', unresolved: [] })], {
+      modelLike: true, noCwd: true, foreman: true,
+      planReview: () => ({
+        review: async candidate => {
+          reviewCalls++
+          return reviewCalls === 1
+            ? { kind: 'concerns', assessment: testConcernsAssessment(candidate.order.candidateDigest!) }
+            : { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+        },
+      }),
+    })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Summarize the supplied text with your Sidekick.' }] }))
+    await parent.whenIdle()
+
+    expect(reviewCalls).toBe(2)
+    // The model can only answer findings that its own tool schema declares: the shape has to be
+    // on `fusion_delegate_text`, not only inside the coordinator.
+    const textTool = ctx.tools.schemas(parent).find(tool => tool.name === 'fusion_delegate_text') as
+      { parameters?: { properties?: Record<string, unknown> } } | undefined
+    expect(textTool?.parameters?.properties?.foremanDispositions).toBeDefined()
+    // The concerns reply names the text tool, not an implementation call that cannot carry this plan.
+    expect(JSON.stringify(toolResults(parent))).toContain('re-invoking fusion_delegate_text')
+    const state = coordinator.state(taskId)
+    expect(state.currentWorkOrder?.mode).toBe('text')
+    expect(state, JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED' })
+    expect(store.events(taskId).filter(event => event.type === 'work-order/prepared')).toHaveLength(1)
+    expect(store.events(taskId).filter(event => event.type === 'lease/acquired')).toHaveLength(0)
+  })
+
+  /**
+   * The task-level bound decides whether the Host asks again; it does not decide whether an
+   * approved plan may run. A `ready` review is not skippable either, so a bound that refused it
+   * would leave an approved candidate with no way forward — the deadlock at the twelfth review.
+   */
+  it('dispatches a plan approved by the review that spent the task budget', async () => {
+    let reviewCalls = 0
+    const { parent, coordinator, store, taskId } = await setup([
+      delegateV3(false), textResponse('Waiting for the review verdict.'),
+      toolCallResponse('resume-plan', 'fusion_resume_plan', {}),
+      toolCallResponse('wait-worker', 'fusion_wait', {}),
+      acceptV3(), textResponse('Verified.'),
+    ], [edit(), report()], {
+      ...options, foreman: true,
+      planReview: () => ({
+        review: async candidate => {
+          reviewCalls++
+          return { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+        },
+      }),
+    })
+    // Spend the task budget first: settled reviews for plans this task already moved past.
+    for (let i = 0; i < FOREMAN_MAX_PLAN_REVIEWS - 1; i++) seedSettledReview(coordinator, taskId, i)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    expect(reviewCalls).toBe(1)
+    // The approved plan was dispatched instead of being held by the task bound.
+    expect(store.events(taskId).filter(event => event.type === 'child/accepted')).toHaveLength(1)
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
+  /**
+   * A warning is advice, not a verdict: the reviewed candidate can be dispatched unchanged once
+   * every warning is answered. The notice is the only thing that starts the Lead's next turn, so
+   * it has to name that exit instead of sending the Lead to rebuild the whole candidate.
+   */
+  it('tells the Lead a warning-only round can be answered with the reviewed plan itself', async () => {
+    const { parent, coordinator, taskId } = await setup(
+      [delegateV3(false), textResponse('Waiting for the review verdict.')],
+      [edit(), report()],
+      {
+        ...options, foreman: true,
+        planReview: () => ({
+          review: async candidate => ({
+            kind: 'concerns',
+            assessment: testConcernsAssessment(candidate.order.candidateDigest!, testWarningFinding),
+          }),
+        }),
+      },
+    )
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    const transcript = parent.session.deriveMessages().map(message => JSON.stringify(message)).join('\n')
+    expect(transcript).toContain('fusion_resume_plan(foremanDispositions)')
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+  })
+  /** The bound still stops the Host from asking again: it releases only an approved candidate. */
+  it('still refuses a new plan once the task review budget is spent', async () => {
+    let reviewCalls = 0
+    const { parent, coordinator, store, taskId } = await setup(
+      [delegateV3(), textResponse('Asking the user how to proceed.')],
+      [edit(), report()],
+      {
+        ...options, foreman: true,
+        planReview: () => ({
+          review: async candidate => {
+            reviewCalls++
+            return { kind: 'ready', assessment: testReadyAssessment(candidate.order.candidateDigest!) }
+          },
+        }),
+      },
+    )
+    for (let i = 0; i < FOREMAN_MAX_PLAN_REVIEWS; i++) seedSettledReview(coordinator, taskId, i)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+
+    expect(reviewCalls).toBe(0)
+    expect(JSON.stringify(toolResults(parent))).toContain(`has already spent ${FOREMAN_MAX_PLAN_REVIEWS} plan reviews`)
+    expect(store.events(taskId).some(event => event.type === 'work-order/prepared')).toBe(false)
   })
 })

@@ -312,3 +312,17 @@ PLANNING ──dispatch──► REVIEWING_PENDING(round R, childId)
 `start`（persona = `FOREMAN_SYSTEM_PROMPT`、ceiling = `READ_TOOLS + shell`），把
 `#startPlanReviewJob` 的 promise 换成"启动子会话 + 等它的 `subagent-settled`"，结算与通知
 保持不变。
+
+### 运行注意：审查期间的外部变化
+
+- 候选的 `baseSnapshot` 与 `userMessages` 都是审查输入。后台审查跑着的时候改动工作区，同一份
+  计划会按 `reboundRound` 重审一轮；用户在审查期间发来新消息（新 `user/message`）则使已审计划
+  失效，`fusion_resume_plan` 会拒绝复用并提示重新提交——这是行为，不是故障。
+- 2026-12 修复（`cc4cfef` 之后的四个死路/摩擦点）：
+  - `fusion_delegate_text` 现在也接受 `foremanDispositions`：纯文本计划遇到阻断意见时可以在
+    提交它的同一个工具里应答并重审，不必改写成实现计划；`concerns` 的引导文案与后台通知按
+    候选类型命名正确的工具。
+  - 任务级 `FOREMAN_MAX_PLAN_REVIEWS` 预算只约束"再问一次"，不再拦截已获批准的计划——
+    第 12 次审查返回 `ready` 时仍可 `fusion_resume_plan` 派工（`ready` 本身不可 skip）。
+  - warning-only 轮次的结论通知会提示可直接 `fusion_resume_plan(foremanDispositions)` 逐条
+    overridden 后复用这份计划派工，避免 Lead 重写候选造成 digest 漂移。
