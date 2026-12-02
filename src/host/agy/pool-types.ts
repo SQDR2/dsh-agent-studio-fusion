@@ -22,6 +22,24 @@ export function modelFamilyOf(modelId?: string): ModelFamily {
   return 'unknown'
 }
 
+/**
+ * Family to SCHEDULE `modelId` under, given whether the pool still has an
+ * account with a dedicated Argon quota pool.
+ *
+ * On Pro, Argon models bill their own `Gemini 4 Argon` bucket, so they must be
+ * scheduled as `argon`. On Ultra the backend folds that pool into the shared
+ * Gemini group (the group's member list still contains "Orchestrator
+ * (Argon)"), so an Argon model draws the GEMINI quota: scheduling it under
+ * `argon` would find no quota row and bypass the shared bucket's low-quota
+ * rotation. Keep `modelFamilyOf` pure (it answers "which models share a
+ * bucket") and let this resolve the pool question at call sites.
+ */
+export function schedulingFamilyOf(modelId: string | undefined, dedicatedArgonPool: boolean): ModelFamily {
+  const family = modelFamilyOf(modelId)
+  if (family === 'argon' && !dedicatedArgonPool) return 'google'
+  return family
+}
+
 export interface ModelQuotaInfo {
   modelId: string
   displayName?: string

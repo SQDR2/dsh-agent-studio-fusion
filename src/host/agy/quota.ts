@@ -28,7 +28,7 @@ import { AGY_ENDPOINTS, refreshTokens } from './oauth.js'
 import { agyFetch } from './net.js'
 import { detectSystemProxy } from './wincred.js'
 import { parseCredentialDoc, credentialFingerprint, readPrimaryCredential, writePrimaryCredential } from './credential-slot.js'
-import { readAgyUsage, usageGroupsToFamilies } from './agy-usage.js'
+import { isDedicatedArgonGroup, readAgyUsage, usageGroupsToFamilies } from './agy-usage.js'
 import { isolatedHomeEnv, proxyEnvFor } from './runner.js'
 
 /**
@@ -61,13 +61,17 @@ export interface QuotaGroupShape {
  * larger Gemini bucket (Ultra). From then on the family is governed by the
  * shared bucket, so a cooldown recorded against the retired pool — e.g. a 429
  * taken minutes before an upgrade — must not keep blocking the family for days.
+ *
+ * Only the group NAME and its bucket ids count: the shared Gemini group's
+ * description lists its member models, which on Ultra includes
+ * "Orchestrator (Argon)". Reading that as "an Argon group exists" kept the
+ * retired-pool cooldown alive and mislabeled the shared bucket (see
+ * isDedicatedArgonGroup).
  */
 export function summaryHasArgonGroup(groups: readonly QuotaGroupShape[]): boolean {
-  return groups.some((group) => {
-    const fields: (string | undefined)[] = [group.displayName, group.description]
-    for (const bucket of group.buckets ?? []) fields.push(bucket.bucketId, bucket.displayName)
-    return fields.some((value) => typeof value === 'string' && value.toLowerCase().includes('argon'))
-  })
+  return groups.some((group) =>
+    isDedicatedArgonGroup({ name: group.displayName, buckets: group.buckets }),
+  )
 }
 
 /**
@@ -1195,8 +1199,10 @@ export class QuotaService {
         // separate weekly bucket, but its display name still contains "gemini"
         // ("Gemini 4 Argon"). Detect argon BEFORE the generic gemini gate or
         // the group folds into — and overwrites — the plain Gemini family.
-        const hasArgonBucket = Array.isArray(group.buckets) && group.buckets.some((b) => (b.bucketId || '').toLowerCase().includes('argon') || (b.displayName || '').toLowerCase().includes('argon'))
-        const isArgon = dName.includes('argon') || desc.includes('argon') || hasArgonBucket
+        // The check keys on name/bucket ids only: a shared group's description
+        // names its member models (Ultra: "Orchestrator (Argon)") and must not
+        // turn the shared Gemini pool into an Argon row.
+        const isArgon = isDedicatedArgonGroup({ name: group.displayName, buckets: group.buckets })
         const isGoogle = !isArgon && (dName.includes('gemini') || desc.includes('gemini'))
         const is3P = dName.includes('claude') || dName.includes('gpt') || desc.includes('claude') || desc.includes('gpt')
 

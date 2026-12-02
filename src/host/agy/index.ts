@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { dshHome, overridesPath, readOverrides, resolveConfig, stateDir } from './config.js'
 import { PLUGIN_ID, PROVIDER_ID, type PluginConfig } from './types.js'
-import { modelFamilyOf, type ManagedAccount } from './pool-types.js'
+import { type ManagedAccount } from './pool-types.js'
 import { AgyAdapter } from './adapter.js'
 import { defineAgyAskTool } from './ask-tool.js'
 import { AuthHelper } from './auth.js'
@@ -333,7 +333,7 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
     bin,
     acquire: (signal) => semaphore.acquire(signal),
     async *foreman(options) {
-      const account = pool.selectAccount(modelFamilyOf(options.model))
+      const account = pool.selectAccount(pool.schedulingFamily(options.model))
       if (!account) throw new Error('No eligible Antigravity account for this Foreman model')
       const accessToken = await quota.getValidAccessToken(account)
       options.signal?.throwIfAborted()

@@ -200,6 +200,22 @@ export declare class AccountPoolManager {
     /** True when this account has reported a dedicated quota group for `family`. */
     hasDedicatedGroup(id: string, family: ModelFamily): boolean;
     /**
+     * True when any account still reports a DEDICATED Argon quota pool.
+     *
+     * On Ultra the backend folds that pool into the shared Gemini group: no
+     * account reports an `argon` row any more, and Argon models draw Gemini
+     * quota (see schedulingFamily).
+     */
+    hasDedicatedArgonPool(): boolean;
+    /**
+     * Family an Argon model must be scheduled under for this pool.
+     *
+     * Resolves model id to family, then maps a dedicated-pool-less Argon model
+     * onto the shared Gemini family so it is gated by the quota the Antigravity
+     * app actually shows.
+     */
+    schedulingFamily(modelId?: string): ModelFamily;
+    /**
      * Remember that `family` has its own quota group on this account.
      * Persists only on an actual change so a steady-state poll stays write-free.
      */

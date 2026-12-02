@@ -9,6 +9,7 @@ import {
   AUTH_CONFIRM_STRIKES,
   defaultPoolData,
   modelFamilyOf,
+  schedulingFamilyOf,
   type AccountPoolData,
   type FamilyCooldownState,
   type FamilyQuotaInfo,
@@ -909,6 +910,30 @@ export class AccountPoolManager {
   /** True when this account has reported a dedicated quota group for `family`. */
   hasDedicatedGroup(id: string, family: ModelFamily): boolean {
     return this.getAccount(id)?.dedicatedGroups?.includes(family) === true
+  }
+
+  /**
+   * True when any account still reports a DEDICATED Argon quota pool.
+   *
+   * On Ultra the backend folds that pool into the shared Gemini group: no
+   * account reports an `argon` row any more, and Argon models draw Gemini
+   * quota (see schedulingFamily).
+   */
+  hasDedicatedArgonPool(): boolean {
+    return this.data.accounts.some(
+      (acc) => acc.quotas?.argon !== undefined || this.hasDedicatedGroup(acc.id, 'argon'),
+    )
+  }
+
+  /**
+   * Family an Argon model must be scheduled under for this pool.
+   *
+   * Resolves model id to family, then maps a dedicated-pool-less Argon model
+   * onto the shared Gemini family so it is gated by the quota the Antigravity
+   * app actually shows.
+   */
+  schedulingFamily(modelId?: string): ModelFamily {
+    return schedulingFamilyOf(modelId, this.hasDedicatedArgonPool())
   }
 
   /**

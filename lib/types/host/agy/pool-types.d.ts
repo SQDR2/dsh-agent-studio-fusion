@@ -8,6 +8,19 @@ export type ModelFamily = 'google' | 'argon' | 'anthropic' | 'openai' | 'unknown
  * argon usage would silently drain/report the Gemini counter.
  */
 export declare function modelFamilyOf(modelId?: string): ModelFamily;
+/**
+ * Family to SCHEDULE `modelId` under, given whether the pool still has an
+ * account with a dedicated Argon quota pool.
+ *
+ * On Pro, Argon models bill their own `Gemini 4 Argon` bucket, so they must be
+ * scheduled as `argon`. On Ultra the backend folds that pool into the shared
+ * Gemini group (the group's member list still contains "Orchestrator
+ * (Argon)"), so an Argon model draws the GEMINI quota: scheduling it under
+ * `argon` would find no quota row and bypass the shared bucket's low-quota
+ * rotation. Keep `modelFamilyOf` pure (it answers "which models share a
+ * bucket") and let this resolve the pool question at call sites.
+ */
+export declare function schedulingFamilyOf(modelId: string | undefined, dedicatedArgonPool: boolean): ModelFamily;
 export interface ModelQuotaInfo {
     modelId: string;
     displayName?: string;
