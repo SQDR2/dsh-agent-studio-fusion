@@ -27,8 +27,36 @@ export class StatusIndex {
     try {
       const tablesExist = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('fusion_status_dirty_v1','fusion_status_facts_v1','fusion_status_totals_v1')").get()?.n === 3
       const triggersExist = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('fusion_status_insert_v1','fusion_status_update_v1','fusion_status_delete_v1')").get()?.n === 3
-      const exists = tablesExist && triggersExist
-      if (!exists) db.exec('DROP TABLE IF EXISTS fusion_status_dirty_v1; DROP TABLE IF EXISTS fusion_status_facts_v1; DROP TABLE IF EXISTS fusion_status_totals_v1;')
+      /**
+       * A projection left by another build may have the tables but not their current
+       * columns — a newer plugin added `foremanCalls`, and a downgrade drops it again.
+       * `CREATE TABLE IF NOT EXISTS` would then leave the old shape in place, and every
+       * later insert would fail on the column count: an INSERT that names one column per
+       * metric cannot write into a table with a column it does not know, and one that
+       * names too few cannot write into a narrower table either. The comparison is
+       * therefore exact, in both directions. The tables are a rebuildable cache (the
+       * `documents` table and the usage ledger stay the truth), so a shape mismatch drops
+       * and recreates them and re-queues every relevant document.
+       */
+      const columnsCurrent = (table: string, expected: readonly string[]): boolean => {
+        try {
+          const present = (db.prepare(`PRAGMA table_info(${table})`).all() as { name?: unknown }[])
+            .map(column => String(column.name))
+          return present.length === expected.length && expected.every(key => present.includes(key))
+        } catch { return false }
+      }
+      const factColumns = ['id', 'task', 'kind', 'role', 'stamp', 'session', 'active', 'error', 'preview', ...metrics]
+      const totalColumns = ['task', 'role', ...metrics]
+      const shapeCurrent = tablesExist
+        && columnsCurrent('fusion_status_facts_v1', factColumns)
+        && columnsCurrent('fusion_status_totals_v1', totalColumns)
+      const exists = tablesExist && triggersExist && shapeCurrent
+      if (!exists) {
+        // A shape mismatch also rebuilds the triggers, so a condition changed by a newer
+        // build does not outlive the cache it woke.
+        db.exec('DROP TRIGGER IF EXISTS fusion_status_insert_v1; DROP TRIGGER IF EXISTS fusion_status_update_v1; DROP TRIGGER IF EXISTS fusion_status_delete_v1;')
+        db.exec('DROP TABLE IF EXISTS fusion_status_dirty_v1; DROP TABLE IF EXISTS fusion_status_facts_v1; DROP TABLE IF EXISTS fusion_status_totals_v1;')
+      }
       db.exec(`
         CREATE TABLE IF NOT EXISTS fusion_status_dirty_v1 (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS fusion_status_facts_v1 (

@@ -109,6 +109,26 @@ describe('incremental status read model', () => {
     expect(read(store)).toEqual(read(reopened))
   })
 
+  it('rebuilds the cache when another build left a column this one does not write', () => {
+    const store = open(), file = store.filename, db = raw(file)
+    store.writeDocument('usage:t:a', 0, row('a', 4))
+    expect(read(store).usage.input.knownTokens).toBe(4)
+    // A newer plugin's projection carries one metric more than this build writes. The row
+    // shape is not something a cache can migrate around: an INSERT naming this build's
+    // columns fails against a wider table, so the cache has to be rebuilt, not reused.
+    db.exec('ALTER TABLE fusion_status_facts_v1 ADD COLUMN foremanCalls INTEGER NOT NULL DEFAULT 0')
+    db.exec('ALTER TABLE fusion_status_totals_v1 ADD COLUMN foremanCalls INTEGER NOT NULL DEFAULT 0')
+    const reopened = open(file)
+    expect(reopened.statusSnapshot(index => index.flushBatch('t'))).toBe(true)
+    expect(read(reopened).usage.input.knownTokens).toBe(4)
+    // Every metric column count is back to this build's own set, in both tables.
+    const cols = (table: string) => db.prepare(`PRAGMA table_info(${table})`).all().map(c => String(c.name))
+    expect(cols('fusion_status_facts_v1')).not.toContain('foremanCalls')
+    expect(cols('fusion_status_totals_v1')).not.toContain('foremanCalls')
+    const again = open(file)
+    expect(read(again).usage.input.knownTokens).toBe(4)
+  })
+
   it('keeps recent previews, latest contexts and effect/check transitions bounded and complete', () => {
     const store = open()
     for (let i = 0; i < 30; i++) store.writeDocument(`usage:t:${String(i).padStart(2, '0')}`, 0, { ...row(String(i)), startedAt: new Date(i * 1000).toISOString() })
