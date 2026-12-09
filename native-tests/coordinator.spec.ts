@@ -4653,6 +4653,27 @@ describe('enforced-v3 delegation in the same step as Lead inspection', () => {
     expect(control.waiting(binding, 'worker')?.code).toBe('UNKNOWN')
   })
 
+  it('lets the Lead clear a transient provider stop within the same recovery bound', async () => {
+    const { parent, coordinator } = await setup([textResponse('Hello.')], undefined, options)
+    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Hello.' }] }))
+    await parent.whenIdle()
+    const control = coordinator.modelControl, binding = coordinator.bindings.read(parent.id)!.binding
+    const stall = (code: string) => {
+      const view = readModelControl(control.store, binding)!
+      control.write({ ...view, waits: { worker: { taskId: binding.taskId, code, at: new Date().toISOString(), quotaResetAt: null } } })
+    }
+    // A transient upstream stop (the incident's nginx 502) is Lead-recoverable,
+    // unlike a quota or credential stop; the shared per-task bound still applies.
+    stall('SERVER')
+    expect(control.leadRecover(binding, 'worker')).toBe(true)
+    expect(control.waiting(binding, 'worker')).toBeUndefined()
+    stall('TIMEOUT')
+    expect(control.leadRecover(binding, 'worker')).toBe(true)
+    stall('TRANSPORT')
+    expect(control.leadRecover(binding, 'worker')).toBe(false)
+    expect(control.waiting(binding, 'worker')?.code).toBe('TRANSPORT')
+  })
+
   it('does not refuse a delegation issued alongside a read-only Lead command', async () => {
     const step = parallelCalls(toolCallResponse('inspect', shellTool, { command: 'sleep 1; ls', description: 'list' }), delegateV3())
     const { parent, coordinator, taskId } = await setup([step, acceptV3(), textResponse('Done.')], [edit(), report()], options)

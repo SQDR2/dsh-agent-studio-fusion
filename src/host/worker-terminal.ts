@@ -18,6 +18,19 @@ export function workerSettlementGuidance(submitted: boolean): string {
 }
 
 /**
+ * Provider-declared transient failure classes (the dsh-llm retryable set): the
+ * Worker's own request retries were already exhausted before this wait latched,
+ * so a bounded Lead re-dispatch is the same recovery a user Continue performs.
+ * Quota/credential and configuration stops are deliberately absent.
+ */
+export const TRANSIENT_WORKER_WAIT_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'] as const
+
+/** Whether a recorded Worker wait is a transient upstream failure the Lead may retry. */
+export function transientWorkerWait(code: string): boolean {
+  return (TRANSIENT_WORKER_WAIT_CODES as readonly string[]).includes(code)
+}
+
+/**
  * How to describe a Worker model-control wait to the Lead.
  * WORKFLOW_INCOMPLETE and NO_PROGRESS are missing work, not an unavailable provider.
  */
@@ -29,6 +42,10 @@ export function workerStopExplanation(code: string): { reasonCode: string; next:
   if (code === 'NO_PROGRESS') return {
     reasonCode: 'workflow-incomplete',
     next: 'Repeated unchanged results made no progress. This is not a provider outage or quota limit. Change the approach; do not describe the Sidekick as unavailable.',
+  }
+  if (transientWorkerWait(code)) return {
+    reasonCode: 'worker-transient-error',
+    next: 'The Worker provider failed with a transient error after its own retries. The Sidekick is not permanently unavailable: you may re-dispatch once with fusion_rework or a new fusion_delegate (a bounded recovery). If it fails again, explain the provider problem and await the user or a route change.',
   }
   return {
     reasonCode: 'worker-unavailable',

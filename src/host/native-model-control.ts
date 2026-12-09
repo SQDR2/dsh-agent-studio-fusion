@@ -10,10 +10,10 @@ import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import { BindingRepository, type SessionBinding } from './bindings.js'
 import { adaptiveWorkflow, enforcedWorkflow } from './native-workflow.js'
 import { isShellTool } from './shell.js'
-import { unsettledContinuationError } from './worker-terminal.js'
+import { unsettledContinuationError, TRANSIENT_WORKER_WAIT_CODES } from './worker-terminal.js'
 import { FUSION_SOURCE_KIND } from '../message-source.js'
 
-const LEAD_RECOVERABLE = ['WORKFLOW_INCOMPLETE', 'NO_PROGRESS', 'UNKNOWN']
+const LEAD_RECOVERABLE = ['WORKFLOW_INCOMPLETE', 'NO_PROGRESS', 'UNKNOWN', ...TRANSIENT_WORKER_WAIT_CODES]
 const LEAD_RECOVERIES = 2
 /**
  * Stops a human retry cannot fix: the account has to change first. A new user
@@ -170,8 +170,9 @@ export class NativeModelControl {
   }
   /**
    * Clear a role wait the Lead can resolve itself by sending a new instruction: a missing report or
-   * transition (WORKFLOW_INCOMPLETE), a repeated unchanged result (NO_PROGRESS) or an unclassified
-   * error (UNKNOWN). At most LEAD_RECOVERIES per task; quota and credential stops are never cleared here.
+   * transition (WORKFLOW_INCOMPLETE), a repeated unchanged result (NO_PROGRESS), an unclassified
+   * error (UNKNOWN) or a transient provider failure (SERVER/TIMEOUT/TRANSPORT/RATE_LIMIT/EMPTY_RESPONSE).
+   * At most LEAD_RECOVERIES per task; quota and credential stops are never cleared here.
    */
   leadRecover(binding: SessionBinding, role: Role): boolean {
     const view = readModelControl(this.store, binding)

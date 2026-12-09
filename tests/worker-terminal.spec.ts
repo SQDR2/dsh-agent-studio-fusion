@@ -29,6 +29,16 @@ describe('settled Worker terminal status', () => {
     expect(workerStopExplanation('QUOTA').next).toContain('unavailable')
   })
 
+  it('offers a bounded retry for transient provider stops instead of declaring the Sidekick unavailable', () => {
+    for (const code of ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']) {
+      const explanation = workerStopExplanation(code)
+      expect(explanation.reasonCode, code).toBe('worker-transient-error')
+      expect(explanation.next, code).toContain('transient')
+      expect(explanation.next, code).toContain('fusion_rework')
+      expect(explanation.next, code).not.toContain('do not retry delegation')
+    }
+  })
+
   it('says a refused role switch was not applied', () => {
     expect(unsettledContinuationError(true).zh).toContain('本次尚未切换模型')
     expect(unsettledContinuationError(true).en).toContain('this switch was not applied')
