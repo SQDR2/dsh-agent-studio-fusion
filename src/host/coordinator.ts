@@ -60,7 +60,7 @@ import { CachePolicy } from './cache-policy.js'
 import type { ChangeBase } from './change-evidence.js'
 import { evidencePage } from './evidence-page.js'
 import { readNativeEvidence } from './native-evidence.js'
-import { isRouteTransportName, registeredRouteTransport, withRouteTransport } from './route-transport.js'
+import { isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
 import type { AcpWorkerFacts } from './acp/bridge.js'
 import { isRead, READ_TOOLS } from './read-tools.js'
 import { backgroundHandoffNeedsInspection, completedToolProblem, dispatchAwaitsInspection, gatedDispatchProblem, gatedTurnStopped, staleRecoveryGate, workerSubmittedProblem } from './task-gates.js'
@@ -322,6 +322,14 @@ export function rewrittenTests(store: SqliteFusionStore, taskId: TaskId, root: s
 
 /** Rework rounds after which a still-failing work order unlocks Lead takeover (enforced-v3). */
 export const ESCALATE_AFTER_REWORKS = 2
+/**
+ * Bridge routes (for example antigravity's agy MCP transport) cap one tool call
+ * at 3 minutes. A blocking Fusion wait must return before that ceiling, or the
+ * bridge reports a false failure while the Host keeps the control mutex and the
+ * Worker running — leaving the Lead no way to poll (session-fd19e98a).
+ */
+export const BRIDGE_WAIT_CAP_MS = 150_000
+const WAIT_SLICE = Symbol('fusion-wait-slice')
 /** Lead takeover submissions allowed per escalated work order. */
 export const MAX_LEAD_SUBMISSIONS = 3
 
@@ -478,7 +486,12 @@ export class FusionCoordinator {
       const owner = exec.agent && this.owner(exec.agent)
       if (owner?.role !== 'lead' || !FUSION_TOOLS.has(exec.name) || isRead(exec)) return next()
       const taskId = owner.binding.taskId
-      if (this.#leadMutations.has(taskId)) throw new Error('Another Fusion control call is active; issue delegation, steering, wait and takeover sequentially')
+      if (this.#leadMutations.has(taskId)) {
+        // fusion_wait is the polling primitive: while another control call is
+        // still in flight it must answer with status, not deadlock the Lead.
+        if (exec.name === 'fusion_wait') return next()
+        throw new Error('Another Fusion control call is active; issue delegation, steering, wait and takeover sequentially')
+      }
       this.#leadMutations.set(taskId, exec.token)
       try { return await next() }
       finally { if (this.#leadMutations.get(taskId) === exec.token) this.#leadMutations.delete(taskId) }
@@ -1877,6 +1890,11 @@ export class FusionCoordinator {
       }).join('\n')
   }
 
+  /** Milliseconds a blocking wait may hold before returning "still running", or undefined on direct routes with no bridge ceiling. */
+  #bridgeWaitCapMs(binding: SessionBinding): number | undefined {
+    return routeTransportName(this.modelControl.route(binding, 'lead').provider) === undefined ? undefined : BRIDGE_WAIT_CAP_MS
+  }
+
   #runningReply(binding: SessionBinding, delivery: string): string {
     const state = this.state(binding.taskId)
     return JSON.stringify({ status: 'worker-running', childId: state.acceptedChild, messageId: state.acceptedMessageId,
@@ -1911,14 +1929,25 @@ export class FusionCoordinator {
     const resident = this.ctx.agents.get(NativeSessionId(childId))
     if (!resident || resident.session.header.parentSession !== agent.id) return this.#collectAbsentWorker(agent, binding, exec)
     try {
-      const settled = await this.transport.settle(agent, childId, exec.signal, true)
-      if (!settled) {
+      // Bridge transports cannot hold a call past their own timeout, so the
+      // settle is sliced: the Worker keeps running and the Lead re-polls with
+      // fusion_wait instead of receiving a false failure (session-fd19e98a).
+      const capMs = this.#bridgeWaitCapMs(binding)
+      const settled = capMs === undefined ? await this.transport.settle(agent, childId, exec.signal, true)
+        : await Promise.race([
+          this.transport.settle(agent, childId, exec.signal, true),
+          new Promise<typeof WAIT_SLICE>(resolve => {
+            const timer = setTimeout(() => resolve(WAIT_SLICE), capMs)
+            timer.unref?.()
+          }),
+        ])
+      if (settled === WAIT_SLICE || !settled) {
         exec.signal.throwIfAborted()
         this.scopes.assertReady(agent)
         // The native inbox remains authoritative. Return this tool so the Lead
         // can consume steering, retaining the exact Worker and its write lease.
         this.#saveRuntime({ ...this.#runtime(binding.taskId), background: true })
-        return this.#runningReply(binding, 'user-steering')
+        return this.#runningReply(binding, settled === WAIT_SLICE ? 'wait-slice' : 'user-steering')
       }
       if (this.effects.pending(binding.taskId).length) throw new Error('Worker stopped with unfinished native effects; inspection is required')
       exec.signal.throwIfAborted()
@@ -1952,6 +1981,12 @@ export class FusionCoordinator {
 
   async wait(agent: Agent, exec: ToolRunContext): Promise<string> {
     const binding = this.#binding(agent, 'lead'), state = this.state(binding.taskId)
+    // A control call ahead of this wait still owns the Worker. Report that
+    // instead of the generic mutex error so the Lead keeps polling, not working.
+    if (this.#leadMutations.get(binding.taskId) !== exec.token) {
+      return JSON.stringify({ status: 'control-busy', childId: state.acceptedChild,
+        next: 'Another Fusion control call is still in flight and the Worker keeps running under it. Do not duplicate its work or issue more control calls; call fusion_wait again after it returns.' })
+    }
     if (!state.currentWorkOrder || !state.acceptedChild) throw new Error('No Worker handoff is pending')
     if (state.phase === 'REVIEWING') throw new Error('The current report is ready; review it before another wait')
     if (this.#runtime(binding.taskId).takeover) throw new Error('Lead takeover must submit its own result')
