@@ -97,6 +97,66 @@ function textOf(m: RequestMessage): string {
   return parts.filter((s) => s !== '').join('\n')
 }
 
+/**
+ * The request's system prompt, in either shape it arrives in: a one-shot caller
+ * sets `options.system`, while the agent loop leaves that undefined and puts the
+ * rendered prompt in a leading system-role message instead.
+ */
+export function systemPromptOf(options: GenerateOptions): string {
+  if (typeof options.system === 'string' && options.system.trim() !== '') return options.system.trim()
+  const sm = options.messages.find((m) => m.role === 'system')
+  return sm ? textOf(sm).trim() : ''
+}
+
+/**
+ * Markers of a Fusion Lead system prompt: `prompts/model-lead.md` (interaction
+ * mode `model-like`) and `prompts/lead.md` (the older template). Both carry the
+ * pairing contract — settle the plan, then let the Sidekick change things — and
+ * neither Worker prompt contains either line, so this identifies a Lead request
+ * without keying on the model name. `tests/agy-lead-forwarding.spec.ts` reads
+ * both prompt files and fails if an edit ever breaks this.
+ */
+const FUSION_LEAD_MARKERS = [
+  'You are the user-facing Lead in Fusion',
+  '你是较贵的判断模型',
+] as const
+
+/** True when `systemPrompt` is the system prompt of a Fusion Lead request. */
+export function isFusionLeadPrompt(systemPrompt: string): boolean {
+  return FUSION_LEAD_MARKERS.some((marker) => systemPrompt.includes(marker))
+}
+
+/**
+ * Prepended to a Fusion Lead's own system instructions on this route.
+ *
+ * This route executes agy's own agent loop, so the Lead's file-editing and shell
+ * tools change the workspace from inside that loop: Fusion never sees the call,
+ * so its write lease, plan review and review gate cannot apply to it — the
+ * `FUSION_LEAD_WRITE_CONFLICT` the Lead prompt promises does not exist here, and
+ * a Lead that reads and edits directly simply replaces the Sidekick. That is
+ * exactly how session-9316a1c3's pair degraded: the Lead read, made six edits,
+ * ran the checks, committed, opened the merge request and cleaned up while the
+ * Sidekick was never dispatched once.
+ */
+export const FUSION_LEAD_ROUTE_NOTE = [
+  'Route note: this route runs an agent loop of its own, so the file-editing and shell tools you have here change the workspace directly.',
+  'Fusion cannot apply its write lease, its plan review or its review gate to those calls, and there is no `FUSION_LEAD_WRITE_CONFLICT` to stop you.',
+  'Workspace work therefore belongs to the Sidekick here: settle the plan, then dispatch it with `fusion_delegate` (`fusion_delegate_text` when no workspace change is needed) and keep your own tools for reading, searching and read-only checks.',
+  'If no `fusion_*` tool is reachable, say so in your answer instead of doing the work yourself.',
+].join(' ')
+
+/**
+ * The block prepended to an agy prompt when this route must carry the caller's
+ * system prompt — a review's output protocol, or a Fusion Lead's pairing
+ * contract. Empty when there is nothing to forward.
+ */
+export function systemInstructionPrefix(systemPrompt: string): string {
+  const instructions = systemPrompt.trim()
+  if (instructions === '') return ''
+  const routeNote = isFusionLeadPrompt(instructions) ? FUSION_LEAD_ROUTE_NOTE + '\n\n' : ''
+  return 'System instructions:\n' + instructions + '\n\n' + routeNote
+}
+
 function isForeignAssistant(m: RequestMessage, currentConvId?: string): boolean {
   if (m.role !== 'assistant') return false
   const src = (m as unknown as ForeignSource).source
@@ -1032,6 +1092,9 @@ export class AgyAdapter extends LlmAdapter {
     if (!bin) throw new LlmError('agy binary not found on PATH — install it via https://antigravity.google/docs/cli/install', Err.AGY_NOT_INSTALLED)
     const isReview = typeof options.system === 'string' && options.system.includes('REVIEW_POLICY')
     const isTitle = options.purpose === 'session-title'
+    // Both probes below need the system prompt, whichever shape it arrived in.
+    const systemPrompt = systemPromptOf(options)
+    const isFusionLead = isFusionLeadPrompt(systemPrompt)
     // Title calls are aux, but must not be forced into plan mode (that drops the
     // length/format constraints): see the mode selection below.
     const isAux = options.purpose === 'compaction' || isTitle || isReview
@@ -1537,22 +1600,23 @@ export class AgyAdapter extends LlmAdapter {
     }
     // forwardSystemPrompt is opt-in for ordinary turns (agy already owns its
     // own agent instructions, and stacking DSH's rendered system prompt on top
-    // invites conflicts). A review call is the exception: hosts that drive a
-    // tool-authorization reviewer put the whole output protocol in
-    // `options.system` (DSH's auto-review sends REVIEW_POLICY, which demands
-    // exactly one JSON object and nothing else). Dropping it leaves the model
-    // with only the data sections, so it answers in prose and the host's
-    // JSON.parse throws — the tool call is denied instead of reviewed. The
-    // isReview probe above already identifies these calls, so forward the
-    // policy whenever it fires rather than requiring the global opt-in.
-    if (cfg.forwardSystemPrompt || isReview || isTitle) {
-      const sysInstruction = options.system || (() => {
-        const sm = messages.find((m) => m.role === 'system')
-        return sm ? textOf(sm).trim() : ''
-      })()
-      if (sysInstruction) {
-        prompt = 'System instructions:\n' + sysInstruction + '\n\n' + prompt
-      }
+    // invites conflicts). Two callers are exceptions.
+    //
+    // A review: hosts that drive a tool-authorization reviewer put the whole
+    // output protocol in `options.system` (DSH's auto-review sends REVIEW_POLICY,
+    // which demands exactly one JSON object and nothing else). Dropping it leaves
+    // the model with only the data sections, so it answers in prose and the
+    // host's JSON.parse throws — the tool call is denied instead of reviewed.
+    //
+    // A Fusion Lead: the pairing contract lives in that text. This route runs
+    // agy's own loop with agy's own instructions, so a Lead that never receives
+    // its own prompt behaves as an ordinary coding agent — it reads, edits,
+    // tests, commits and opens the merge request itself, and the Sidekick the
+    // user paid for is never dispatched (session-9316a1c3). Forward the prompt,
+    // plus the route note that says the Sidekick owns workspace changes here.
+    if (cfg.forwardSystemPrompt || isReview || isTitle || isFusionLead) {
+      const prefix = systemInstructionPrefix(systemPrompt)
+      if (prefix !== '') prompt = prefix + prompt
     }
     // ---- multimodal staging (v0.2): images ride as staged files ----
     const newlySentImageIds: string[] = []
