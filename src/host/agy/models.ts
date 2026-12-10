@@ -53,14 +53,22 @@ export function accountHasArgon(
   // 3. Per-model quotas reported an argon model
   if (acc.quotas?.google?.models?.some((m) => isArgonModel(m.modelId))) return true
 
-  // 4. Authoritative negative quota rule: if the account has polled Google quota
+  // 4. The shared Gemini group lists Argon models among its MEMBERS.
+  //    On Ultra the old Argon pool is folded into the Gemini pool: no separate
+  //    bucket is reported any more, but the group description reads
+  //    "Models within this group: … Orchestrator (Argon)". Those models stay
+  //    usable, so access must be derived from the member list — never from a
+  //    quota row (there is none) and never from catalog fallback (rule 6).
+  if (acc.quotas?.google?.description?.toLowerCase().includes('argon')) return true
+
+  // 5. Authoritative negative quota rule: if the account has polled Google quota
   // and none of the Argon indicators above matched, it is definitively a standard/free
   // account without Argon access. We must NOT fall back to catalog discovery in this case.
   if (acc.quotas?.google !== undefined) {
     return false
   }
 
-  // 5. Account's discovered catalog contains argon (only when quota has not been polled yet)
+  // 6. Account's discovered catalog contains argon (only when quota has not been polled yet)
   if (catalog && catalog.source === 'discovered') {
     return catalog.models.some((m) => isArgonModel(m.id))
   }

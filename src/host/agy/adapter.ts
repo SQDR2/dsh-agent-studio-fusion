@@ -1291,7 +1291,10 @@ export class AgyAdapter extends LlmAdapter {
     }
 
     let activeModel = model === '' ? cfg.defaultModel : model
-    let family = modelFamilyOf(activeModel)
+    // On a pool whose Argon pool was folded into Gemini (Ultra) this resolves
+    // to `google`, so the request is selected and accounted against the shared
+    // bucket instead of a quota row that no longer exists.
+    let family = this.deps.pool ? this.deps.pool.schedulingFamily(activeModel) : modelFamilyOf(activeModel)
     if (model === '' && activeModel !== '' && !isAux && sessionKey !== '') {
       this.deps.syncSessionModel?.(sessionKey, activeModel, options.reasoningEffort ? String(options.reasoningEffort) : undefined)
     }

@@ -25,6 +25,12 @@ export interface QuotaGroupShape {
  * larger Gemini bucket (Ultra). From then on the family is governed by the
  * shared bucket, so a cooldown recorded against the retired pool — e.g. a 429
  * taken minutes before an upgrade — must not keep blocking the family for days.
+ *
+ * Only the group NAME and its bucket ids count: the shared Gemini group's
+ * description lists its member models, which on Ultra includes
+ * "Orchestrator (Argon)". Reading that as "an Argon group exists" kept the
+ * retired-pool cooldown alive and mislabeled the shared bucket (see
+ * isDedicatedArgonGroup).
  */
 export declare function summaryHasArgonGroup(groups: readonly QuotaGroupShape[]): boolean;
 /**

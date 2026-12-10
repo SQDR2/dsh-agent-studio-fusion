@@ -139,11 +139,38 @@ export function parseUsageTextTable(text: string): AgyUsageGroup[] | null {
 type QuotaFamily = Exclude<ModelFamily, 'unknown'>
 
 /**
+ * True only when a quota group is the DEDICATED Argon pool.
+ *
+ * Keyed on the group name and its bucket ids — NEVER on the description.
+ * A description enumerates the models that share a group, and on the Ultra
+ * plan the shared Gemini group's description literally reads
+ * "... Orchestrator (Argon)". Matching that text classified the whole Gemini
+ * group as Argon, so:
+ *   - the `argon` row received the shared-bucket numbers (every run looked
+ *     like it drained "Argon"), and
+ *   - the `google` row was never refreshed again, freezing it at whatever it
+ *     held before the Pro → Ultra upgrade (89% on screen).
+ * The real dedicated group keeps its own name ("Gemini 4 Argon") and/or an
+ * argon bucket id, so those two signals are sufficient.
+ */
+export function isDedicatedArgonGroup(group: {
+  name?: string
+  buckets?: readonly { id?: string; name?: string; bucketId?: string; displayName?: string }[]
+}): boolean {
+  if ((group.name ?? '').toLowerCase().includes('argon')) return true
+  return (group.buckets ?? []).some((bucket) => {
+    const id = bucket.id ?? bucket.bucketId ?? ''
+    const label = bucket.name ?? bucket.displayName ?? ''
+    return `${id} ${label}`.toLowerCase().includes('argon')
+  })
+}
+
+/**
  * Map CLI groups onto pool families.
  *
- * Order matters: the Argon group's description mentions "Gemini quota bucket",
- * so the Argon gate must run before the generic Gemini one or the two groups
- * collapse into `google` and overwrite each other.
+ * Order matters: the Argon group's name also contains "Gemini" ("Gemini 4
+ * Argon"), so the Argon gate must run before the generic Gemini one or the
+ * two groups collapse into `google` and overwrite each other.
  */
 export function usageGroupsToFamilies(
   groups: readonly AgyUsageGroup[] | null,
@@ -155,8 +182,7 @@ export function usageGroupsToFamilies(
   for (const group of groups) {
     const name = group.name.toLowerCase()
     const desc = (group.description ?? '').toLowerCase()
-    const hasArgonBucket = group.buckets.some((b) => b.id.toLowerCase().includes('argon'))
-    const isArgon = name.includes('argon') || desc.includes('argon') || hasArgonBucket
+    const isArgon = isDedicatedArgonGroup({ name: group.name, buckets: group.buckets })
     const isGoogle = !isArgon && (name.includes('gemini') || desc.includes('gemini'))
     const is3P = name.includes('claude') || name.includes('gpt') || desc.includes('claude') || desc.includes('gpt')
 
