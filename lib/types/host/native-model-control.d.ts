@@ -99,8 +99,9 @@ export declare class NativeModelControl {
     } | undefined;
     /**
      * Clear a role wait the Lead can resolve itself by sending a new instruction: a missing report or
-     * transition (WORKFLOW_INCOMPLETE), a repeated unchanged result (NO_PROGRESS) or an unclassified
-     * error (UNKNOWN). At most LEAD_RECOVERIES per task; quota and credential stops are never cleared here.
+     * transition (WORKFLOW_INCOMPLETE), a repeated unchanged result (NO_PROGRESS), an unclassified
+     * error (UNKNOWN) or a transient provider failure (SERVER/TIMEOUT/TRANSPORT/RATE_LIMIT/EMPTY_RESPONSE).
+     * At most LEAD_RECOVERIES per task; quota and credential stops are never cleared here.
      */
     leadRecover(binding: SessionBinding, role: Role): boolean;
     /** The role stalled again after the Lead already redirected it LEAD_RECOVERIES times this task. */

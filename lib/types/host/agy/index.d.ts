@@ -10,4 +10,11 @@ export declare const AGY_LOG_TAG = "[dsh-fusion/agy] ";
  * resolver still gives env and the runtime overrides file precedence. Returns
  * the disposer that unwinds every effect registered here.
  */
-export declare function installAgy(ctx: Context, entryConfig?: Record<string, unknown>): () => void;
+export declare function installAgy(ctx: Context, entryConfig?: Record<string, unknown>, hooks?: {
+    withAuthenticatedBridgeCall?: (input: {
+        agent: unknown;
+        callId: string;
+        name: string;
+        arguments: unknown;
+    }, run: () => Promise<unknown>) => Promise<unknown>;
+}): () => void;

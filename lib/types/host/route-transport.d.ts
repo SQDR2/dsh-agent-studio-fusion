@@ -7,6 +7,8 @@ export declare function routeTransportName(provider: string): string | undefined
  * this Host authorizes, bills or holds a write lease for.
  */
 export declare function isRouteTransportName(name: string): boolean;
+/** Whether one provider's exact transport is replaying its own already-run tool step. */
+export declare function isRouteTransportForProvider(provider: string, name: string): boolean;
 /**
  * The transport this route needs AND this Host can actually accept. An
  * unregistered name is skipped, because a call naming it is rejected as

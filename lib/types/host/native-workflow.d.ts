@@ -21,6 +21,7 @@ export interface ProgressObservation {
     tinyPath?: string;
     role: Role;
 }
+export declare function observationFingerprint(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>): string | undefined;
 /** Results, not model explanations, drive this bounded and persistable detector. */
 export declare function advanceProgress(previous: ProgressWindow | undefined, observation: ProgressObservation): {
     window: ProgressWindow;

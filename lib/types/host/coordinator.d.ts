@@ -53,6 +53,13 @@ export interface CoordinatorOptions {
      * let alone a file tool. The plugin wires this to its own install state.
      */
     grantsNoToolsInText?: boolean;
+    /** Establish review proof only for a Host-authenticated loopback MCP dispatch. */
+    withAuthenticatedBridgeCall?<T>(input: {
+        agent: Agent;
+        callId: string;
+        name: string;
+        arguments: unknown;
+    }, run: () => Promise<T>): Promise<T>;
 }
 /** At least a sentence that is not a stock stub. */
 export declare function substantiveReview(reason: string): boolean;
@@ -141,6 +148,13 @@ export interface RewrittenTest {
 export declare function rewrittenTests(store: SqliteFusionStore, taskId: TaskId, root: string, changeBase: ChangeBase | undefined, changes: readonly string[]): RewrittenTest[];
 /** Rework rounds after which a still-failing work order unlocks Lead takeover (enforced-v3). */
 export declare const ESCALATE_AFTER_REWORKS = 2;
+/**
+ * Bridge routes (for example antigravity's agy MCP transport) cap one tool call
+ * at 3 minutes. A blocking Fusion wait must return before that ceiling, or the
+ * bridge reports a false failure while the Host keeps the control mutex and the
+ * Worker running — leaving the Lead no way to poll (session-fd19e98a).
+ */
+export declare const BRIDGE_WAIT_CAP_MS = 150000;
 /** Lead takeover submissions allowed per escalated work order. */
 export declare const MAX_LEAD_SUBMISSIONS = 3;
 /** Native AgentLoop owns work; optional auxiliary calls use the public LLM service. */
@@ -179,6 +193,12 @@ export declare class FusionCoordinator {
     append<T extends FusionEvent['type']>(id: TaskId, type: T, payload: Extract<FusionEvent, {
         type: T;
     }>['payload']): TaskState;
+    withAuthenticatedBridgeCall<T>(input: {
+        agent: Agent;
+        callId: string;
+        name: string;
+        arguments: unknown;
+    }, run: () => Promise<T>): Promise<T>;
     owner(agent: Agent): {
         binding: SessionBinding;
         role: Role;

@@ -58,6 +58,13 @@ export function toMcpName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]/g, '_')
 }
 
+export interface BridgedToolCall {
+  readonly agent: unknown
+  readonly callId: string
+  readonly name: string
+  readonly arguments: unknown
+}
+
 export interface McpBridge {
   /** Absolute path of the bridge script (dist/bridge.mjs). */
   bridgeScript: string
@@ -120,6 +127,8 @@ export function startMcpBridge(opts: {
   allowlist: () => string
   /** Map the spawning DSH session id to the agent the call runs on behalf of. */
   resolveAgent?: (sessionId: string) => unknown | Promise<unknown>
+  /** Wrap an authenticated call with Host-owned provenance before tool dispatch. */
+  withToolCallContext?: (call: BridgedToolCall, run: () => Promise<unknown>) => Promise<unknown>
   log?: (msg: string) => void
   /** Max buffered request-body bytes (tests use a small value). */
   maxBodyBytes?: number
@@ -256,13 +265,12 @@ export function startMcpBridge(opts: {
           })
           // One call through the release seam: 0.2.1 runs the single input, 0.2.2 derives a
           // one-call raw batch from it, so this bridge never spells either transport.
-          const result = await executeSingleTool(svc, {
-            callId: 'agy-mcp-' + callSeq,
-            name: dshName,
-            arguments: parsed.arguments ?? {},
-            signal: controller.signal,
-            agent,
-          })
+          const callId = 'agy-mcp-' + callSeq
+          const call = { callId, name: dshName, arguments: parsed.arguments ?? {}, signal: controller.signal, agent }
+          const dispatch = () => executeSingleTool(svc, call)
+          const result = await (opts.withToolCallContext && agent !== undefined
+            ? opts.withToolCallContext({ agent, callId, name: dshName, arguments: call.arguments }, dispatch)
+            : dispatch())
           audit('ok caller=' + (agent === undefined ? 'none' : 'agent'))
           sendJson(res, 200, { ok: true, text: resultText(result) })
         } catch (e) {

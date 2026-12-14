@@ -124,7 +124,9 @@ export const AGY_LOG_TAG = '[dsh-fusion/agy] '
  * resolver still gives env and the runtime overrides file precedence. Returns
  * the disposer that unwinds every effect registered here.
  */
-export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = {}): () => void {
+export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = {}, hooks: {
+  withAuthenticatedBridgeCall?: (input: { agent: unknown; callId: string; name: string; arguments: unknown }, run: () => Promise<unknown>) => Promise<unknown>
+} = {}): () => void {
   const disposers: Array<() => void> = []
   const effect = (fn: () => () => void): (() => void) => {
     const dispose = ctx.effect(fn)
@@ -1206,6 +1208,7 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
             // Bridged calls run on behalf of the session that spawned agy
             // (issue #55): resolve its agent so tools that require a caller work.
             resolveAgent: (sessionId) => agents()?.get(sessionId),
+            withToolCallContext: hooks.withAuthenticatedBridgeCall as never,
             log,
           })
           // A scope can be disposed before asynchronous listener startup ends.

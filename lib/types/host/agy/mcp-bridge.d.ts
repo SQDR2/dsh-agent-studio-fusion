@@ -17,6 +17,12 @@ export interface ToolsServiceLike extends ScopedToolService {
 }
 /** MCP tool names are [a-zA-Z0-9_-]; DSH names may contain dots. */
 export declare function toMcpName(name: string): string;
+export interface BridgedToolCall {
+    readonly agent: unknown;
+    readonly callId: string;
+    readonly name: string;
+    readonly arguments: unknown;
+}
 export interface McpBridge {
     /** Absolute path of the bridge script (dist/bridge.mjs). */
     bridgeScript: string;
@@ -37,6 +43,8 @@ export declare function startMcpBridge(opts: {
     allowlist: () => string;
     /** Map the spawning DSH session id to the agent the call runs on behalf of. */
     resolveAgent?: (sessionId: string) => unknown | Promise<unknown>;
+    /** Wrap an authenticated call with Host-owned provenance before tool dispatch. */
+    withToolCallContext?: (call: BridgedToolCall, run: () => Promise<unknown>) => Promise<unknown>;
     log?: (msg: string) => void;
     /** Max buffered request-body bytes (tests use a small value). */
     maxBodyBytes?: number;

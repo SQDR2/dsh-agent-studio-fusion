@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { advanceProgress, type ProgressWindow } from '../src/host/native-workflow.js'
+import { advanceProgress, observationFingerprint, type ProgressWindow } from '../src/host/native-workflow.js'
 import { completeProfile } from '../src/profile/resolve.js'
 import { modelProfileFromChoice } from '../src/host/settings.js'
 
@@ -23,6 +23,25 @@ describe('enforced workflow progress', () => {
       expect(next.window.recent.length).toBeLessThanOrEqual(8)
       window = next.window
     }
+  })
+
+  it('normalizes repeated Antigravity workspace-writer replay denials despite changing replay cursors', () => {
+    let window: ProgressWindow | undefined
+    for (let i = 0; i < 3; i++) {
+      const exec = { name: 'agy_tool', arguments: { run: `run-${i}`, step: i }, agent: { id: 'lead' } }
+      const result = { isError: true, content: [{ type: 'text', text: 'Workspace writer is worker-1; this Agent is read-only' }] }
+      const fingerprint = observationFingerprint(exec as never, result as never)
+      expect(fingerprint).toBeDefined()
+      const next = advanceProgress(window, { milestone: 'review', fingerprint, role: 'lead' })
+      expect(next.stalled).toBe(i === 2)
+      window = next.window
+    }
+  })
+
+  it('does not normalize unrelated Antigravity errors into the lease-denial fuse', () => {
+    const fingerprint = observationFingerprint({ name: 'agy_tool' } as never,
+      { isError: true, content: [{ type: 'text', text: 'unknown tool' }] } as never)
+    expect(fingerprint).toBeUndefined()
   })
 
   it('detects tiny successive reads even when their arguments differ', () => {

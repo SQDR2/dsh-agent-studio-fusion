@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from '../src/host/route-transport.js'
+import { isRouteTransportForProvider, isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from '../src/host/route-transport.js'
 
 /** The only surface the module reads: a global tool lookup. */
 const registry = (...names: string[]) => ({ tools: { get: (name: string) => names.includes(name) ? { name } : undefined } }) as unknown as Context
@@ -14,6 +14,9 @@ describe('route transport', () => {
     // A Code Mode wrapper is a tool the Worker may itself call, not a route transport.
     expect(isRouteTransportName('run_code')).toBe(false)
     expect(isRouteTransportName('read')).toBe(false)
+    expect(isRouteTransportForProvider('antigravity', 'agy_tool')).toBe(true)
+    expect(isRouteTransportForProvider('test-native', 'agy_tool')).toBe(false)
+    expect(isRouteTransportForProvider('antigravity', 'read')).toBe(false)
   })
 
   it('only offers a transport this Host actually registered', () => {

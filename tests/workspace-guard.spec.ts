@@ -20,4 +20,9 @@ describe('workspace write lease guard', () => {
     expect(denial({ cwd: '/other', leaseHolder: undefined })).toBeUndefined()
     expect(denial({ cwd: undefined, leaseHolder: 'fusion-worker' })).toBeUndefined()
   })
+
+  it('allows an already-executed route replay while another role holds the lease', () => {
+    expect(denial({ routeReplay: true })).toBeUndefined()
+    expect(denial({ routeReplay: false })).toBe('Workspace writer is fusion-worker; this Agent is read-only')
+  })
 })

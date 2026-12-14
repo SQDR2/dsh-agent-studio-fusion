@@ -7,11 +7,12 @@
 export function workspaceWriterDenial(input: {
   fusionOwned: boolean
   exempt: boolean
+  routeReplay?: boolean
   cwd?: string
   leaseHolder?: string
   agentId: string
 }): string | undefined {
-  if (!input.fusionOwned || input.exempt) return undefined
+  if (!input.fusionOwned || input.exempt || input.routeReplay) return undefined
   if (!input.cwd || !input.leaseHolder || input.leaseHolder === input.agentId) return undefined
   return `Workspace writer is ${input.leaseHolder}; this Agent is read-only`
 }

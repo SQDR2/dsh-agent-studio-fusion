@@ -25,6 +25,13 @@ export interface ProgressObservation {
   role: Role
 }
 
+export function observationFingerprint(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>): string | undefined {
+  if (exec.name !== 'agy_tool' || !result.isError) return undefined
+  const text = result.content.map(block => block.type === 'text' ? block.text : '').join(' ')
+  return text.includes('Workspace writer is ') && text.includes('this Agent is read-only')
+    ? digestOf({ name: 'agy_tool', failure: 'workspace-writer-lease' }) : undefined
+}
+
 /** Results, not model explanations, drive this bounded and persistable detector. */
 export function advanceProgress(previous: ProgressWindow | undefined, observation: ProgressObservation): { window: ProgressWindow; stalled: boolean } {
   const prior = previous?.milestone === observation.milestone ? previous : undefined
@@ -57,8 +64,10 @@ export class NativeWorkflow {
     const shell = isShellTool(exec.name) && !result.isError ? result.value as { exitCode?: unknown } : undefined
     const failed = result.isError || typeof shell?.exitCode === 'number' && shell.exitCode !== 0
     const args = exec.arguments as { file_path?: string; path?: string; limit?: number }
-    const fingerprint = failed || read || exec.name.startsWith('fusion_')
-      ? digestOf({ name: exec.name, args: exec.arguments, error: result.isError, content: result.content }) : undefined
+    const stable = observationFingerprint(exec, result)
+    const fingerprint = stable
+      ?? (failed || read || exec.name.startsWith('fusion_')
+        ? digestOf({ name: exec.name, args: exec.arguments, error: result.isError, content: result.content }) : undefined)
     // Advancing through a file is real progress, however inefficient. Frozen v1
     // retains its old slicing detector; v2 only interrupts repeated outcomes.
     const tinyPath = !adaptiveWorkflow(binding) && !failed && exec.name === 'read' && typeof args.limit === 'number' && args.limit <= 2

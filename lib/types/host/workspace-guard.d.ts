@@ -7,6 +7,7 @@
 export declare function workspaceWriterDenial(input: {
     fusionOwned: boolean;
     exempt: boolean;
+    routeReplay?: boolean;
     cwd?: string;
     leaseHolder?: string;
     agentId: string;

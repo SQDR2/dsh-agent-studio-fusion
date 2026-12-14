@@ -14,6 +14,15 @@ export declare function absentWorkerOutcome(input: {
 /** Settlement notice text. It must match whether a report was persisted, and must not send the Lead back to a disposed Worker. */
 export declare function workerSettlementGuidance(submitted: boolean): string;
 /**
+ * Provider-declared transient failure classes (the dsh-llm retryable set): the
+ * Worker's own request retries were already exhausted before this wait latched,
+ * so a bounded Lead re-dispatch is the same recovery a user Continue performs.
+ * Quota/credential and configuration stops are deliberately absent.
+ */
+export declare const TRANSIENT_WORKER_WAIT_CODES: readonly ["EMPTY_RESPONSE", "RATE_LIMIT", "SERVER", "TIMEOUT", "TRANSPORT"];
+/** Whether a recorded Worker wait is a transient upstream failure the Lead may retry. */
+export declare function transientWorkerWait(code: string): boolean;
+/**
  * How to describe a Worker model-control wait to the Lead.
  * WORKFLOW_INCOMPLETE and NO_PROGRESS are missing work, not an unavailable provider.
  */

@@ -32,6 +32,11 @@ export function isRouteTransportName(name: string): boolean {
   return ROUTE_TRANSPORT_NAMES.has(name)
 }
 
+/** Whether one provider's exact transport is replaying its own already-run tool step. */
+export function isRouteTransportForProvider(provider: string, name: string): boolean {
+  return routeTransportName(provider) === name && isRouteTransportName(name)
+}
+
 /**
  * The transport this route needs AND this Host can actually accept. An
  * unregistered name is skipped, because a call naming it is rejected as

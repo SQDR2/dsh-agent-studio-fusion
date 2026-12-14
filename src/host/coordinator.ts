@@ -10,7 +10,7 @@ import { NativeWorkerNotices } from './native-worker-notices.js'
 import { SessionId as NativeSessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { AuthorityAction, ExplorationReport, FusionEvent, Role, RuntimeHandle, TaskId, WorkerReport, WorkOrder } from '../contracts.js'
+import type { AuthorityAction, ExplorationReport, FusionEvent, ReviewTicket, Role, RuntimeHandle, TaskId, WorkerReport, WorkOrder } from '../contracts.js'
 import { EpochId, OperationId, SessionId, SnapshotId, TaskId as asTaskId, WorkOrderId } from '../contracts.js'
 import { digestOf } from '../digest.js'
 import { WorkspaceWriteLease } from '../execution/write-lease.js'
@@ -27,7 +27,8 @@ import { BindingRepository } from './bindings.js'
 import type { SessionBinding } from './bindings.js'
 import { BASELINE_PARSERS, MAX_CHECK_SECONDS, TEST_PARSERS, checkCommandUnavailable, checkPrograms, freezeChecks, probeMissingPrograms, runBaselineChecks, runNativeChecks } from './native-checks.js'
 import type { CheckDefinition, FrozenCheck } from './native-checks.js'
-import { captureNativeReviewRequest, nativeReviewProof } from './native-review.js'
+import { captureNativeReviewRequest, nativeReviewProof, withTrustedBridgeToolCall } from './native-review.js'
+import type { TrustedBridgeToolCall } from './native-review.js'
 import { NativeFusionScopes } from './native-scopes.js'
 import { NativeContextGuard } from './native-context.js'
 import { NativeModelControl, readModelControl } from './native-model-control.js'
@@ -60,7 +61,7 @@ import { CachePolicy } from './cache-policy.js'
 import type { ChangeBase } from './change-evidence.js'
 import { evidencePage } from './evidence-page.js'
 import { readNativeEvidence } from './native-evidence.js'
-import { isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
+import { isRouteTransportForProvider, isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
 import type { AcpWorkerFacts } from './acp/bridge.js'
 import { isRead, READ_TOOLS } from './read-tools.js'
 import { backgroundHandoffNeedsInspection, completedToolProblem, dispatchAwaitsInspection, gatedDispatchProblem, gatedTurnStopped, staleRecoveryGate, workerSubmittedProblem } from './task-gates.js'
@@ -101,6 +102,8 @@ export interface CoordinatorOptions {
    * let alone a file tool. The plugin wires this to its own install state.
    */
   grantsNoToolsInText?: boolean
+  /** Establish review proof only for a Host-authenticated loopback MCP dispatch. */
+  withAuthenticatedBridgeCall?<T>(input: { agent: Agent; callId: string; name: string; arguments: unknown }, run: () => Promise<T>): Promise<T>
 }
 interface RuntimeRecord {
   schemaVersion: 1
@@ -350,6 +353,7 @@ export class FusionCoordinator {
   readonly #auxiliary = new NativeAuxiliaryRequests()
   readonly #dispose: (() => void)[] = []
   readonly #nestedChecks = new Map<string, { agent: Agent; parent: symbol }>()
+  readonly #reviewRequests = new Map<string, { turn: number; step: number; ticket: ReviewTicket }>()
   /**
    * Whether one call is a frozen acceptance check Fusion dispatched itself.
    *
@@ -427,7 +431,12 @@ export class FusionCoordinator {
         this.options.authorizeRequest(agent, binding, role, turn, step)
         this.roleSandbox.ensure(agent, binding, role, role === 'lead' && this.#leadWriter(binding, agent))
         const state = this.state(binding.taskId)
-        if (role === 'lead' && state.activeReviewTicket) captureNativeReviewRequest(store, agent, turn, step, state.activeReviewTicket)
+        if (role === 'lead' && state.activeReviewTicket) {
+          captureNativeReviewRequest(store, agent, turn, step, state.activeReviewTicket)
+          this.#reviewRequests.set(agent.id, { turn, step, ticket: state.activeReviewTicket })
+        } else if (role === 'lead') {
+          this.#reviewRequests.delete(agent.id)
+        }
         if (role === 'worker') {
           try { captureWorkerBrief(store, binding.taskId, agent, turn, step, this.#runtime(binding.taskId).briefRevision ?? 0) }
           catch (error) { this.#trackingFailed(agent, `Worker brief tracking failed: ${String(error)}`); throw error }
@@ -521,6 +530,7 @@ export class FusionCoordinator {
       return workspaceWriterDenial({
         fusionOwned: true,
         exempt: isRead(exec) || FUSION_TOOLS.has(exec.name) || exec.name === 'run_code',
+        routeReplay: this.#isTransportReplay(exec, owner.binding, owner.role),
         cwd,
         leaseHolder: cwd ? this.leases.current(cwd)?.holder : undefined,
         agentId: SessionId(exec.agent.id),
@@ -790,6 +800,26 @@ export class FusionCoordinator {
     if (next.control.mode !== 'running' || next.control.budgetBlocked || next.control.recovering
       || next.control.outcomeUnknown || next.control.pendingApprovalIds.length) void this.keepalive?.stopTask(id, 'task-gated')
     return next
+  }
+
+  withAuthenticatedBridgeCall<T>(input: { agent: Agent; callId: string; name: string; arguments: unknown }, run: () => Promise<T>): Promise<T> {
+    const owner = this.owner(input.agent), request = this.#reviewRequests.get(input.agent.id)
+    if (!owner || owner.role !== 'lead' || this.modelControl.route(owner.binding, 'lead').provider !== 'antigravity'
+      || input.name !== 'fusion_review_result' || !request) return run()
+    const state = this.state(owner.binding.taskId)
+    const events = input.agent.session.snapshotEvents()
+    const last = events.findLast(event => event.type === 'step/start')
+    if (input.agent.status === 'idle' || state.phase !== 'REVIEWING' || digestOf(state.activeReviewTicket) !== digestOf(request.ticket)
+      || !last || last.type !== 'step/start' || last.data.turn !== request.turn || last.data.step !== request.step) return run()
+    const row = this.store.readDocument(`review-request:${input.agent.id}:${request.turn}:${request.step}`)?.value as {
+      schemaVersion?: unknown; sessionId?: unknown; turn?: unknown; step?: unknown; ticket?: ReviewTicket
+    } | undefined
+    if (row?.schemaVersion !== 1 || row.sessionId !== input.agent.id || row.turn !== request.turn || row.step !== request.step
+      || digestOf(row.ticket) !== digestOf(request.ticket)) return run()
+    const proof: TrustedBridgeToolCall = { agent: input.agent, callId: input.callId, turn: request.turn, step: request.step,
+      name: input.name, argumentsDigest: digestOf({ name: input.name, arguments: input.arguments }),
+      ticketDigest: digestOf(request.ticket), consumed: false }
+    return withTrustedBridgeToolCall(proof, run)
   }
 
   owner(agent: Agent): { binding: SessionBinding; role: Role } | undefined {
@@ -1378,7 +1408,8 @@ export class FusionCoordinator {
    * Fusion gate may read it as the Worker asking for more work.
    */
   #isTransportReplay(exec: Readonly<{ name: string }>, binding: SessionBinding, role: Role): boolean {
-    return isRouteTransportName(exec.name) && this.#routeTransport(binding, role) === exec.name
+    return isRouteTransportForProvider(this.modelControl.route(binding, role).provider, exec.name)
+      && this.#routeTransport(binding, role) === exec.name
   }
 
   /**
@@ -2572,6 +2603,7 @@ export class FusionCoordinator {
     const classification = classifyReview({ executionPath: 'fusion_auto', finishReason: proof.finishReason, rawText: JSON.stringify(exec.arguments),
       parsed: { schemaVersion: 1, decision, reason } })
     appendCapturedReviewResult(this.store, binding.taskId, proof.ticket, { requestId: proof.ticket.requestId, terminalEvidenceRef: proof.terminalEvidenceRef, classification })
+    this.#reviewRequests.delete(agent.id)
     const reviewRow = this.store.outbox(binding.taskId).find(row => row.requestId === proof.ticket.requestId)!
     this.store.advanceOutbox(binding.taskId, reviewRow.operationId, reviewRow.state, 'acknowledged')
     if (decision === 'accept') {

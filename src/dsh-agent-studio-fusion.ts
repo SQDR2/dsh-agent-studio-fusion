@@ -227,7 +227,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   // `/plugins/agy-worker/*` surface and its timers. It lives under this plugin's
   // single identity — no second entry, no second state directory — and the
   // returned disposer unwinds everything it registered.
-  ctx.effect(() => installAgy(ctx, config.agy ?? {}))
+  ctx.effect(() => installAgy(ctx, config.agy ?? {}, {
+    withAuthenticatedBridgeCall: (input, run) => runtime
+      ? runtime.withAuthenticatedBridgeCall(input as { agent: Agent; callId: string; name: string; arguments: unknown }, run)
+      : run(),
+  }))
   // Each combo's entry admits what its own Lead admits: the Lead is the only
   // role that reads user content, while the Worker receives text work orders.
   // This resolves through the other providers' own model info, never through
