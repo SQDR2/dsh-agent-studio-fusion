@@ -23,6 +23,12 @@ const LEAD_RECOVERIES = 2
  */
 const HARD_WAIT = /QUOTA|CREDENTIAL/i
 
+/** A wait's provider retry hint is still in the future. */
+function beforeRetry(wait: { retryNotBefore?: string } | undefined, now = Date.now()): boolean {
+  const at = wait?.retryNotBefore ? Date.parse(wait.retryNotBefore) : NaN
+  return Number.isFinite(at) && now < at
+}
+
 /** Whether a model wait is a hard stop that only a route or account change clears. */
 export function hardWait(code: string): boolean {
   return HARD_WAIT.test(code)
@@ -178,6 +184,8 @@ export class NativeModelControl {
     const view = readModelControl(this.store, binding)
     const wait = view?.waits[role]
     if (!view || !wait || wait.taskId !== binding.taskId || !LEAD_RECOVERABLE.includes(wait.code)) return false
+    // A provider retry hint is respected: recovering before it would spend the bound and retry too early.
+    if (beforeRetry(wait)) return false
     const used = view.leadRecoveries?.taskId === binding.taskId ? view.leadRecoveries.count : 0
     if (used >= LEAD_RECOVERIES) return false
     const { [role]: _cleared, ...waits } = view.waits
@@ -239,6 +247,10 @@ export class NativeModelControl {
     if (agent.status !== 'idle' || !this.callbacks.settled(binding)) throw new Error(bi('等待当前操作停止并核对结果后再设置定时继续', 'Wait for the current operation to stop and check it before scheduling'))
     if (view.operation && ['prepared', 'dispatching'].includes(view.operation.state)) throw new Error(bi('请先检查上次继续操作的投递结果', 'Check the delivery of the last continuation first'))
     if (!Object.values(view.waits).some(wait => wait?.taskId === taskId)) throw new Error(bi('只有等待模型恢复的任务可以定时继续', 'Only a task waiting for its model can be scheduled'))
+    // A scheduled continuation must respect both roles' retry times.
+    if (Object.values(view.waits).some(wait => wait?.taskId === taskId && beforeRetry(wait, time))) {
+      throw new Error(bi('该时间早于服务商建议的重试时间', 'That time is earlier than the provider retry hint'))
+    }
     this.write({ ...view, schedule: { id: randomUUID(), taskId, epoch: view.epoch, dueAt: new Date(time).toISOString(),
       userSeq: this.userSeq(agent), state: 'scheduled' } })
     this.arm(binding)
@@ -266,7 +278,8 @@ export class NativeModelControl {
         throw new Error(bi('上次继续操作的投递结果未知；请检查会话，不会自动重复发送', 'Delivery of the last continuation is unknown; check the conversation. Nothing is resent automatically'))
       }
       if (scheduledId && (view.schedule?.id !== scheduledId || view.schedule.state !== 'scheduled'
-        || view.schedule.epoch !== view.epoch || view.schedule.userSeq !== userSeq || agent.status !== 'idle')) {
+        || view.schedule.epoch !== view.epoch || view.schedule.userSeq !== userSeq || agent.status !== 'idle'
+        || Object.values(view.waits).some(wait => wait?.taskId === taskId && beforeRetry(wait)))) {
         this.cancel(binding, bi('任务状态已变化，定时继续已取消', 'The task changed; the scheduled continuation was cancelled')); return
       }
       // Native pause drains both agents and native effects before committing a route.
@@ -317,7 +330,10 @@ export class NativeModelControl {
     if (this.#closed || binding.profile.interactionMode !== 'model-like') return
     const view = readModelControl(this.store, binding)!, schedule = view.schedule
     if (schedule?.state !== 'scheduled') return
-    const delay = Math.max(0, Date.parse(schedule.dueAt) - Date.now())
+    // A restored or existing schedule still respects every role's provider hint.
+    const delay = Math.max(0, Date.parse(schedule.dueAt) - Date.now(),
+      ...Object.values(view.waits).map(wait => wait?.taskId === schedule.taskId && beforeRetry(wait)
+        ? Date.parse(wait.retryNotBefore!) - Date.now() : 0))
     const timer = setTimeout(() => {
       this.#timers.delete(binding.sessionId)
       const current = this.#bindings.read(binding.sessionId)?.binding
