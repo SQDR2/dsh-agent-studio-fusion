@@ -565,15 +565,15 @@ export class FusionCoordinator {
         return Boolean(child && child.status === 'running')
       }, failed: (agent, reason) => this.#trackingFailed(agent, reason),
       policy: (owner, provider, model) => {
-        const choice = owner.binding.profile.cacheKeepalive?.[owner.role]
-        // Cache hits alone do not authorize new Lead requests while waiting.
-        // An explicit route setting still takes precedence over the pair default.
-        const quiet = owner.role === 'lead' && roleSeparated(owner.binding)
-        const policy = this.cachePolicy.resolve(provider, model, owner.role, quiet && choice !== true ? false : choice)
+        // Cache hits alone do not authorize new Lead requests while waiting: the role default in
+        // resolve() keeps a role-separated Lead off unless the combo asked for it explicitly.
+        const policy = this.cachePolicy.resolve(provider, model, owner.role,
+          owner.binding.profile.cacheKeepalive?.[owner.role], owner.binding.profile.workflowPolicy)
         return { mode: policy.mode, intervalMs: policy.intervalSeconds * 1000 }
       },
       observe: (owner, provider, model, sample) => this.cachePolicy.observe(provider, model, sample,
-        this.cachePolicy.resolve(provider, model, owner.role, owner.binding.profile.cacheKeepalive?.[owner.role]).intervalSeconds),
+        this.cachePolicy.resolve(provider, model, owner.role, owner.binding.profile.cacheKeepalive?.[owner.role],
+          owner.binding.profile.workflowPolicy).intervalSeconds),
     }, options.keepaliveClock)
     this.#dispose.push(observeNativeUsage(ctx, store, agent => {
       const owner = this.owner(agent)

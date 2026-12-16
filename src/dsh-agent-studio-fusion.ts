@@ -19,7 +19,7 @@ import type { FusionModelEntry } from './host/native-selection.js'
 import type { ResolvedProfile } from './profile/resolve.js'
 import { choiceFromProfile, modelProfileFromChoice, validatePairChoice, type PairChoice } from './host/settings.js'
 import { MAX_PAIRS, choiceFromStoredProfile, modelOfProfileId, profileIdOf, readPairs, validatePairs, writePairs } from './host/pairs.js'
-import { CachePolicy, cacheView } from './host/cache-policy.js'
+import { CachePolicy, cacheView, type CachePairRoutes } from './host/cache-policy.js'
 import { CACHE_DEFAULTS_CHECKED } from './host/cache-defaults.js'
 import { PRICE_OVERRIDES_DOCUMENT, readPriceSettings, writePriceSettings } from './host/price-settings.js'
 import { PRICE_CARDS_CHECKED, cardForModel, pricedModels } from './usage/price-cards.js'
@@ -317,9 +317,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           return json(res, 200, sessionController ? await sessionController.modelCatalog() : { groups: [] })
         }
         if (url.searchParams.get('view') === 'cache') {
-          let pairs: { lead: { provider: string; model: string }; worker: { provider: string; model: string }; cacheKeepalive?: PairChoice['cacheKeepalive'] }[] = []
+          let pairs: CachePairRoutes[] = []
           try { pairs = [...(await knownCombos()).profiles.values()].map(profile => ({ lead: profile.profile.lead,
-            worker: profile.profile.worker, cacheKeepalive: profile.profile.cacheKeepalive })) } catch { pairs = [] }
+            worker: profile.profile.worker, cacheKeepalive: profile.profile.cacheKeepalive,
+            workflowPolicy: profile.profile.workflowPolicy })) } catch { pairs = [] }
           return json(res, 200, { checked: CACHE_DEFAULTS_CHECKED, models: cacheView(cachePolicy, pairs) })
         }
         if (url.searchParams.get('view') === 'prices') {

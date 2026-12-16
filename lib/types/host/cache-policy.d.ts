@@ -1,6 +1,8 @@
-import type { Role } from '../contracts.js';
+import type { PairProfile, Role } from '../contracts.js';
 import type { SqliteFusionStore } from '../task/sqlite-store.js';
 import { type CacheDefaults, type CacheMode } from './cache-defaults.js';
+/** The pair's workflow policy decides whether a role-separated Lead may ping at all. */
+type WorkflowPolicy = PairProfile['workflowPolicy'];
 /** The user's choice for one physical model route; absent fields fall back to learned/default values. */
 export interface ModelCacheSetting {
     mode?: CacheMode;
@@ -46,6 +48,8 @@ export interface EffectiveCachePolicy {
     intervalSeconds: number;
     modeSource: 'user' | 'pair' | 'role' | CacheDefaults['source'];
     intervalSource: 'user' | 'learned' | CacheDefaults['source'];
+    /** The mode a Reset restores, which stays visible while the user's own choice is in effect. */
+    resetMode: CacheMode;
     defaults: CacheDefaults;
 }
 /** A request counts as a wait when this long passed since the previous request of the same agent. */
@@ -61,6 +65,7 @@ export declare const LEARNING_RULE = 2;
 export declare const cacheHit: (cacheRead: number, input: number) => boolean;
 export declare const clampInterval: (seconds: number) => number;
 export declare class CachePolicy {
+    #private;
     readonly store: SqliteFusionStore;
     constructor(store: SqliteFusionStore);
     setting(provider: string, model: string): ModelCacheSetting | undefined;
@@ -74,10 +79,10 @@ export declare class CachePolicy {
      */
     observe(provider: string, model: string, sample: Omit<CacheSample, 'at'>, currentIntervalSeconds: number): void;
     /**
-     * User setting > pair profile (older explicit choice) > learned interval > our own route's billing default >
-     * model family default > generic. The Worker defaults to off: it rarely waits long enough to need pings.
+     * User setting > pair profile (older explicit choice) > role default (Worker off, and the Lead of an
+     * enforced-v3 pair off) > our own route's billing default > model family default > generic.
      */
-    resolve(provider: string, model: string, role: Role, pairChoice?: boolean | 'auto'): EffectiveCachePolicy;
+    resolve(provider: string, model: string, role: Role, pairChoice?: boolean | 'auto', workflowPolicy?: WorkflowPolicy): EffectiveCachePolicy;
     /** Suggest a longer interval only on repeated evidence: real waits that still hit well beyond the interval. */
     suggestion(provider: string, model: string, intervalSeconds: number): number | undefined;
     /** Every route the plugin has evidence or a setting for, plus the given routes (the configured pair). */
@@ -93,7 +98,7 @@ type Route = {
     provider: string;
     model: string;
 };
-/** A saved combo's routes, plus its optional per-role keepalive choice. */
+/** A saved combo's routes, plus its optional per-role keepalive choice and its workflow policy. */
 export interface CachePairRoutes {
     readonly lead: Route;
     readonly worker: Route;
@@ -101,6 +106,7 @@ export interface CachePairRoutes {
         lead?: boolean | 'auto';
         worker?: boolean | 'auto';
     };
+    readonly workflowPolicy?: WorkflowPolicy;
 }
 /**
  * One row of the settings page: what applies, why, what the defaults say, and
@@ -114,10 +120,12 @@ export declare function cacheView(policy: CachePolicy, pair?: CachePairRoutes | 
     provider: string;
     model: string;
     role: Role | undefined;
+    shared: boolean;
     mode: CacheMode;
     intervalSeconds: number;
     modeSource: "user" | "role" | "route" | "pair" | "family" | "generic";
     intervalSource: "user" | "route" | "family" | "generic" | "learned";
+    resetMode: CacheMode;
     setting: ModelCacheSetting;
     defaults: {
         route?: {

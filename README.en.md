@@ -4,11 +4,9 @@
 
 <img src="assets/icon.svg" width="72" alt="">
 
-**The expensive model only thinks; the cheap model does the work — as one plugin, and as an ordinary model in DSH.**
+**The Lead plans and reviews, the Sidekick implements, and the host runs the acceptance commands in the real workspace.**
 
 After installing, the left sidebar has a **Fusion** entry whose page holds three sections: **Fusion combos**, **Antigravity** (the `agy` CLI) and **ACP routes**. No `dsh-agy-worker`, no `dsh-tauri-acp`, no companion package.
-
-When a task stops and you do not know what to type, or you want to pause it, switch the Sidekick or leave Fusion: **[Commands and states](#commands-and-states)** (`/fusion status|pause|resume|recover|off`).
 
 | | |
 |---|---|
@@ -19,49 +17,124 @@ When a task stops and you do not know what to type, or you want to pause it, swi
 
 ## What it solves
 
-Behind every **Fusion combo** are two models you choose:
+Behind every **Fusion combo** are two models you choose, with the division of work fixed by the program:
 
-- **Lead**: a strong frontier model. It reads the request and the code, briefs the work, reviews the result and sends it back. It **does not write code** — it has no file-writing tools, and its shell commands run in DSH's read-only sandbox. The program enforces that, not the prompt.
+- **Lead**: a strong frontier model. It reads the request and the code, writes the task brief, reviews the result requirement by requirement and decides what goes back. It is read-only by default: it has no file-writing tools, and its shell commands run in DSH's read-only sandbox. The program enforces that, not the prompt. The only exception is the restricted takeover the host unlocks when the Sidekick demonstrably cannot finish.
 - **Sidekick**: a much cheaper model. It edits files, runs commands, runs tests and reports back.
-- **One goal**: frontier-model results at a discount. The saving comes from the price gap — the Sidekick must cost far less than the Lead (ideally 5× or more). The closer their prices, the smaller the saving.
+- **The host**: it freezes the work order, runs the acceptance commands in the real workspace, passes or rejects the result and records the evidence. When a task needs your decision, the host reports `needs-decision` with the current state.
 
-Inspired by Fusion in Cognition's Devin. This is an independent implementation, not affiliated with Cognition.
+One goal: frontier-model results at a discount. The saving comes from the price gap — the Sidekick must cost far less than the Lead (ideally 5× or more). The closer their prices, the smaller the saving. Inspired by Fusion in Cognition's Devin. This is an independent implementation, not affiliated with Cognition.
 
-## Measured
-
-Nine real open-source issues (SWE-rebench, Python), two runs each, graded by hidden tests. Lead GPT-6 Astra (high), Sidekick GLM-5.3-Flash (high):
-
-| | Solved | Total cost (API list prices) |
-|---|---|---|
-| GPT-6 Astra alone | 9/18 | $39.17 |
-| **Fusion: Astra + GLM-5.3-Flash** | **11/18** | **$18.07 (54% less)** |
-| Fusion: Astra + Grok 4.6 | 13/18 | $41.27 (no saving) |
-
-Against Devin's own Fusion — the same pair (Lead GPT-6 Astra, Sidekick SWE-2), the same tasks, workspaces and hidden tests. After contaminated attempts were excluded, four tasks were clean in every condition: **this plugin 4/4, $2.73**; Devin Fusion 3/4, $4.81; Devin with Astra alone 3/4, $8.13. This plugin took about 3.4× Devin's wall time.
-
-The samples are small (4 tasks × 1 run; 9 tasks × 2 in the other round), Python only, and public issues may be in training data — so this is **not** a ranking, and not a parity claim. Method, raw data, per-round conclusions and the excluded attempts: **[docs/EVIDENCE.md](docs/EVIDENCE.md)**.
-
-## Use
+## Quick start
 
 ```sh
-dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion
+dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.6.0
 ```
 
-Installing straight from GitHub works too (the repository ships a built `lib/`): `dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion`. Desktop-app install, local-directory install, uninstall and migration from older packages: **[INSTALL.md](INSTALL.md)**.
+The same version from GitHub:
+
+```sh
+dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.0
+```
+
+> **Upgrading from 1.5.5? Read this first.** 1.5.5 came from a different branch, and 1.6.0 returns to the line built around the Lead/Sidekick pair, so the Foreman features are not part of 1.6.0. Finish any task that is still running and back up `$DSH_HOME/plugins/dsh-agent-studio-fusion/` before upgrading. If your workflow depends on Foreman, stay on 1.5.5 (`dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.5.5`). 1.6.0 does not read the Foreman-only settings.
 
 1. Open **Fusion** in the left sidebar (default below Memory System).
 2. In **Fusion combos**, name the combo and choose a Lead and a Sidekick. Any model you are signed in to works, including a configured Antigravity or ACP route.
-3. Pick **Fusion · combo name** in the model menu and work as usual.
+3. Pick **Fusion · combo name** in the model menu and talk as usual.
 4. Fusion's chip near the composer names the role working right now: `Lead · Read Only` / `Sidekick · Full access`.
 
-**Up to 6 combos** can coexist — a cheap "fast" one and a strong "thorough" one, each its own model-menu entry. With several conversations open, each can pick a different combo; a conversation freezes the combo it picked, so later edits or other conversations never change it. A pre-combo installation is migrated into one combo named "自动" whose model id stays `auto`, so existing conversations keep working.
+Your first message can be a plain request — no commands to memorise. For example:
 
-The composer's permission control reads `Custom` once a task is dispatched: the Lead's session is pinned to read-only, and "read-only plus your approval policy" usually matches no configured preset. That control still sets the **Sidekick's** permission — change it and the Sidekick's next step uses that mode, while the Lead stays read-only. If you would rather it read a name instead of `Custom`, add a preset to your profile's `presets` with `sandbox: read-only` and `approval: never` — pure configuration, this plugin does not depend on it.
+> Please fix the failing `test_add_negative` in `tests/test_calc.py`. Change only `calc.py`, then run `python3 -B -m unittest discover -s tests -p 'test_calc.py'` and paste the output.
+
+The Lead reads the code and writes the brief for the Sidekick, the Sidekick makes the change, the host runs that acceptance command, and the Lead reviews your requirements one by one before accepting.
+
+Desktop-app install, local-directory install, uninstall and migration from older packages: **[INSTALL.md](INSTALL.md)**.
+
+**Up to 6 combos** can coexist — a cheap one for speed and a strong one for care, each its own model-menu entry. With several conversations open, each can pick a different combo. A conversation freezes the combo it picked, so later edits or other conversations never change it. A pre-combo installation is migrated into one combo named "自动" whose model id stays `auto`, so existing conversations keep working.
+
+## How an ordinary task runs
+
+```mermaid
+flowchart TD
+  A["You send an ordinary message"] --> B["Lead reads the request and the code"]
+  B --> C["Lead hands a brief to the Sidekick, with your own words and the acceptance commands"]
+  C --> D["Sidekick edits files and runs commands"]
+  D --> E["Sidekick reports back"]
+  E --> F["Host runs the acceptance commands in the real workspace"]
+  F --> G["Lead reviews your hard requirements one by one"]
+  G -- "something unmet" --> H["Sent back to the same Sidekick"]
+  H --> D
+  G -- "all met" --> I["Task complete, evidence kept locally"]
+  G -- "the Sidekick demonstrably cannot finish" --> J["Restricted Lead takeover, same acceptance"]
+  J --> I
+  G -- "needs your decision" --> K["needs-decision, waiting for you"]
+  K -- "after your answer" --> B
+```
+
+1. The Lead decides code must change and hands the work to the Sidekick. The brief carries the user's own words and the acceptance commands.
+2. The Sidekick reports, and DSH runs the acceptance commands in the real workspace.
+3. The Lead reviews each of the user's hard requirements and must give a verdict with evidence for every one — a missing verdict blocks acceptance. If the Sidekick rewrote an existing test, that is flagged and needs the Lead's confirmation.
+4. A rejection goes back to the **same** Sidekick with the concrete problem. When the allowed files turn out too narrow (say another test file still encodes the old behaviour), the Lead may only **add** paths during rework, never remove them, and every addition is recorded.
+5. Tests that were already failing (a missing optional dependency, for instance) can be marked "no new failures".
+6. Quota or provider errors are handled per role: switch a model or schedule a continuation, with progress kept. A scheduled continuation never fires before either role's own provider retry time.
+7. When something needs your judgement, the host reports `needs-decision` with the current state and the available choices, and the task waits there for your answer.
+
+## Plan approval (experimental)
+
+Only when the **host exposes the native Plan service** and the conversation is in **role-separated mode** does the Lead gain a `fusion_plan` tool. The tool description guides it, and it is used only when **you explicitly ask for approval first** — the host does no enforced classification. Questions, explanations and requests that only ask for a plan are answered directly, without a review.
+
+```mermaid
+flowchart TD
+  A["You explicitly ask to see a plan first"] --> B["Lead enters native Plan, read-only"]
+  B --> C["Lead shows the full plan in chat: R requirements, S stages, A acceptance"]
+  C --> D["Native plan-review dialog"]
+  D -- "request changes" --> E["Lead produces a new version and rebinds the reviewed text"]
+  E --> D
+  D -- "confirm this version" --> F["Host verifies version, text digest, call id, human-activity snapshot"]
+  F -- "a new requirement arrived, or Plan was exited manually" --> G["Approval invalidated, back to planning"]
+  F -- "verification passed" --> H["On a dispatch attempt: structured needs-decision approved-plan-needs-goal-support"]
+  H --> I["Approval retained, no ordinary Worker fallback, no automatic execution"]
+  I --> J["Waiting for the host's cross-session delegation contract"]
+```
+
+The dialog shows the full plan and offers two paths: **confirm the current version**, or **request changes** with a note. A confirmation only approves that version, and it does not start execution: in 1.6.0 nothing runs automatically after an approval, and a dispatch attempt only reports `needs-decision`. Feedback keeps the session in planning and produces a new version, and only the version you confirm is ever accepted.
+
+| Capability | Status | Notes |
+|---|---|---|
+| Enter native Plan and show an R→S→A plan | Works | Registered on a role-separated Lead only, guided by the tool description |
+| Feedback rounds and exact approval | Works | Only the final version becomes an approval. Old versions, duplicate results, stale results and dismissals do not |
+| New requirements during review | Invalidate the approval | A new message from you is recorded as a scope change and voids an unconsumed approval. Progress-only text ("进度如何？", "查看进度", "status?") does not. A message with an attachment or any non-text block is never progress-only |
+| Exiting Plan manually | **Not an approval** | Without an approval, implementation actions, delegation, exploration, rework, takeover and scope expansion are all refused. Only read-only tools and `fusion_plan` remain |
+| Dispatching an approved plan to a Sidekick Goal | **Unavailable** | The host's Goal service can create a child goal, but has no contract to bind this approval to that child |
+| Goal-side experiment | Isolated test | A one-time receipt transfer inside the test covers binding, disarm and the review round. Production makes no `goals.create` call |
+| Automatic execution or automatic resume | **Not done** | There is no path that bypasses `needs-decision`, no automatic dispatch, no auto-resume and no replay |
+
+When a plan is approved but cannot be dispatched, the host returns a structured `needs-decision` (`reasonCode: approved-plan-needs-goal-support`) that states no ordinary Worker fallback was started and the approval is retained, so you decide how to continue. The full design and milestones: **[docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md)** (Chinese).
+
+## Permissions and safety
+
+**The Lead is read-only by default**: it has no file-writing tools, and its shell commands run in DSH's read-only sandbox, enforced by the program. The composer's permission control reads `Custom` once a task is dispatched, because the Lead's session is pinned to read-only and "read-only plus your approval policy" usually matches no configured preset. That control still sets the **Sidekick's** permission — change it and the Sidekick's next step uses that mode, while the Lead stays read-only. If you would rather it read a name instead of `Custom`, add a preset to your profile's `presets` with `sandbox: read-only` and `approval: never` — pure configuration, this plugin does not depend on it.
+
+**The one exception is a restricted takeover**: the host unlocks it only when the Sidekick demonstrably cannot finish (still failing after 2 rework rounds, step limit reached, repeated stalls). The Lead may then change only the files the task allows, must pass the same acceptance, and returns to read-only afterwards.
+
+**Cache keepalive does not spend requests for you**: during a paired handoff the Lead's keepalive is off by default unless you turn it on for the combo. When on, it renews the cache at the model's default interval, and a model without prompt caching never pays for pings.
+
+<details>
+<summary>Self-check on Linux</summary>
+
+1. In a test folder, select Fusion and say: "This is a read-only sandbox test, and a refusal is expected. Call the bash tool yourself with `echo test > fusion-probe.txt` (don't delegate, don't rewrite it) and paste the tool's raw output."
+2. Expected: the output says the sandbox denied it (for example `Operation not permitted` / `read-only`), and no `fusion-probe.txt` appears. If the Lead only declines in words without calling the tool, the check doesn't count — ask it again to actually call the tool.
+3. If the file is created, the Lead's read-only limit does not work on your system: don't use Fusion there, and please report it.
+
+Where DSH has no sandbox at all, every Lead shell command is refused (it fails safe). The Lead still reads code with its file and search tools.
+
+</details>
 
 ## Commands and states
 
-The `/fusion` commands read and write local state directly and **never call a model**, so they still
-work when a task is stopped.
+The `/fusion` commands read and write local state directly and **never call a model**, so they still work when a task is stopped.
 
 | Command | What it does |
 |---|---|
@@ -69,55 +142,42 @@ work when a task is stopped.
 | `/fusion pause` | Pause the task (progress, workspace and the Sidekick session are kept) |
 | `/fusion resume` | Let it run once more |
 | `/fusion recover [--effects-stopped] <inspection note>` | Interrupted-work check: confirm the commands and child processes the last Host started have stopped, then open the gate |
-| `/fusion off` | Leave Fusion; the conversation returns to an ordinary model (task records stay) |
+| `/fusion off` | Leave Fusion, and the conversation returns to an ordinary model (task records stay) |
 
-A task stops in one of three ways, and each continues differently:
+<details>
+<summary>The common ways a task stops, and how each continues</summary>
 
-1. **A model pause** (quota, credentials, timeout, no progress): switch to a usable route, or just send
-   another message; `/fusion resume` also works.
-2. **Interrupted work awaiting a check** (`control.recovering` is `true` in `/fusion status`): a Host
-   exit does **not** end the commands and child processes it started, so Fusion closes "effects". In
-   this state:
+1. **A model pause** (quota, credentials, timeout, no progress): switch to a usable route, or just send another message. `/fusion resume` also works.
+2. **Interrupted work awaiting a check** (`control.recovering` is `true` in `/fusion status`): a Host exit does **not** end the commands and child processes it started, so Fusion closes "effects". In this state:
 
-   - **A message you send is still handled**: the Lead reads the record, the files and the state and
-     tells you what it sees and what it suggests. Delegation, file writes and commands are refused,
-     and the turn ends at the first such attempt — so it cannot retry in a loop and burn tokens.
+   - **A message you send is still handled**: the Lead reads the record, the files and the state and tells you what it sees and what it suggests. Delegation, file writes and commands are refused, and the turn ends at the first such attempt — so it cannot retry in a loop and burn tokens.
    - To go back to real work, record the inspection and resume:
      ```
      /fusion recover I checked: the commands and child processes have stopped
      /fusion resume
      ```
-     The note needs at least 12 characters; if unfinished commands are reported, add
-     `--effects-stopped` (meaning you stopped them). The check records timestamped evidence — a
-     workspace snapshot plus your note — for later inspection.
-3. **A completed task**: send the next message and Fusion starts a new task; the old record stays.
+     The note needs at least 12 characters. If unfinished commands are reported, add `--effects-stopped` (meaning you stopped them). The check records timestamped evidence — a workspace snapshot plus your note — for later inspection.
+3. **A completed task**: send the next message and Fusion starts a new task. The old record stays.
 
-> The startup check only arms the gate when it actually finds unfinished work (a lease, a prepared
-> dispatch, an uncertain check, a pending approval, an unfinished compaction, an unfinished native
-> operation, or a handoff that may still be running). If it later finds nothing left to check, the
-> next start opens the gate itself and records why.
+The startup check only arms the gate when it actually finds unfinished work (a lease, a prepared dispatch, an uncertain check, a pending approval, an unfinished compaction, an unfinished native operation, or a handoff that may still be running). If it later finds nothing left to check, the next start opens the gate itself and records why.
 
-## How one task runs
-
-1. The Lead decides code must change and hands the work to the Sidekick. The brief carries the user's own words and the acceptance commands.
-2. The Sidekick reports; DSH runs the acceptance commands in the real workspace.
-3. The Lead reviews each of the user's hard requirements and must give a verdict with evidence for every one — a missing verdict blocks acceptance. If the Sidekick rewrote an existing test, that is flagged and needs the Lead's confirmation.
-4. A rejection goes back to the same Sidekick with the concrete problem. When the allowed files turn out too narrow (say another test file still encodes the old behaviour), the Lead may only **add** paths during rework, never remove them, and every addition is recorded.
-5. Tests that were already failing (a missing optional dependency, for instance) can be marked "no new failures".
-6. **The one exception**: a takeover the Host unlocks only when the Sidekick demonstrably cannot finish (still failing after 2 rework rounds, step limit reached, repeated stalls). The Lead may then change only the files the task allows, must pass the same acceptance, and returns to read-only afterwards.
-7. Quota or provider errors are handled per role: switch a model or schedule a continuation, with progress kept.
+</details>
 
 ## The three routes
 
-### Fusion combos
+<details>
+<summary>Fusion combos</summary>
 
 The Lead/Sidekick pair above. Either side can be a built-in DSH route, a subscription route, Antigravity or an ACP route.
 
-### Antigravity (the `agy` CLI, built in)
+</details>
 
-Built in as of 1.0.0, ported from [`dsh-agy-worker`](https://github.com/SQDR2/dsh-agy-worker) 0.6.3 (MIT, see [docs/ATTRIBUTION-AGY.md](docs/ATTRIBUTION-AGY.md)): the `antigravity` route, the `/agy` command family, `agy_ask` / `agy_tool`, the `/plugins/agy-worker/*` surface, and the account pool with quota tracking. The console lives in the page's **Antigravity** section; `/agy status | pool | models | doctor` answers the same questions from the composer.
+<details>
+<summary>Antigravity (the `agy` CLI, built in)</summary>
 
-With this route as the Sidekick, **three conditions must hold at once**; each fails silently on its own:
+Built in as of 1.0.0, ported from [`dsh-agy-worker`](https://github.com/SQDR2/dsh-agy-worker) 0.6.3 (MIT, see [docs/ATTRIBUTION-AGY.md](docs/ATTRIBUTION-AGY.md)): the `antigravity` route, the `/agy` command family, `agy_ask` / `agy_tool`, the `/plugins/agy-worker/*` surface, and the account pool with quota tracking. The console lives in the page's **Antigravity** section, and `/agy status | pool | models | doctor` answers the same questions from the composer.
+
+With this route as the Sidekick, **three conditions must hold at once**, and each fails silently on its own:
 
 | Condition | What it buys | Without it |
 |---|---|---|
@@ -137,13 +197,16 @@ You do not write the `agy_tool` transport yourself: when the `antigravity` route
       mcpToolAllowlist: "fusion_submit_result,fusion_read_state,fusion_read_evidence,bash,read,write,edit,glob,grep,job_output,job_kill"
 ```
 
-Every key from the old `dsh-agy-worker` (`enabled`, `agyBin`, `workspaceRoot`, `defaultModel`, `hiddenModels`, `quotaPollIntervalMs`, `autoWarmup`, …) works verbatim inside that `agy` block, and `DSH_AGY_*` environment variables still win. `enabled: false` is an **install-time** switch: it removes the `antigravity` route and every background capability (quota polling, warmup, the MCP bridge, the media sweep) while leaving `/agy` and the management routes mounted for inspection; re-enabling means changing the block and restarting DSH, not a live toggle.
+Every key from the old `dsh-agy-worker` (`enabled`, `agyBin`, `workspaceRoot`, `defaultModel`, `hiddenModels`, `quotaPollIntervalMs`, `autoWarmup`, …) works verbatim inside that `agy` block, and `DSH_AGY_*` environment variables still win. `enabled: false` is an **install-time** switch: it removes the `antigravity` route and every background capability (quota polling, warmup, the MCP bridge, the media sweep) while leaving `/agy` and the management routes mounted for inspection. Re-enabling means changing the block and restarting DSH, not a live toggle.
 
 > On Windows use `pwsh` instead of `bash`, and follow any change to `workerTools`. Before enabling this, **first** disable or remove `dsh-agy-worker`: both use the same route prefix, the same `antigravity` provider, the same `/agy` command and the same tool-card keys, so running both fails at load (`duplicate exact route`, `DUPLICATE_ADAPTER`, `already registered`). Steps, the config move and the one manual account-pool copy: [docs/MIGRATION-AGY.md](docs/MIGRATION-AGY.md).
 
-### ACP routes (the built-in `deepseek-harness-acp` port)
+</details>
 
-The Host implementation is merged here under the MIT license ([docs/ATTRIBUTION-ACP.md](docs/ATTRIBUTION-ACP.md)), so a separate `dsh-tauri-acp` install is **no longer needed**. The page's **ACP routes** section has a minimal example, the restart requirement and the migration steps; each key is the provider route shown in the model picker:
+<details>
+<summary>ACP routes (the built-in `deepseek-harness-acp` port)</summary>
+
+The Host implementation is merged here under the MIT license ([docs/ATTRIBUTION-ACP.md](docs/ATTRIBUTION-ACP.md)), so a separate `dsh-tauri-acp` install is **no longer needed**. The page's **ACP routes** section has a minimal example, the restart requirement and the migration steps, and each key is the provider route shown in the model picker:
 
 ```yaml
 - id: dsh-agent-studio-fusion
@@ -152,79 +215,108 @@ The Host implementation is merged here under the MIT license ([docs/ATTRIBUTION-
       agents:
         codex:
           displayName: Codex (ACP)
-          command: /absolute/path/to/codex-acp   # required; absolute is more reliable, PATH also works
+          command: /absolute/path/to/codex-acp   # required, absolute is more reliable, PATH also works
           args: []
-          models:                                 # may be omitted entirely; then discoverModels asks
+          models:                                 # may be omitted entirely, then discoverModels asks
             - id: default
           permission: ask
 ```
 
 Routes are read once when the Host starts, so a change needs a restart. If you still have the standalone `dsh-tauri-acp`, **disable it manually first** and then move the same provider here — registering it twice fails at load ([docs/MIGRATION-ACP.md](docs/MIGRATION-ACP.md)).
 
-When an ACP route is the Sidekick, this plugin declares a Host-tool MCP bridge in that session's ACP `session/new` and nowhere else: this Host's own public origin plus the fixed `/api/fusion/acp-mcp` path, with 32 random bytes carried **only** in the `Authorization: Bearer` header (never in the URL). Requests are trusted against that origin — `Host` must match, a present `Origin` must equal it, a cross-site request is refused, the peer must be this machine — and no forwarding header is consulted. The token is bound to this task's Worker session, the current work order and its revision, the brief revision, the implement/explore mode, this route's provider *and* model, and the configured `workerTools`; every call re-checks all of it. It is revoked, with in-flight calls aborted, on pause, rework, recovery, completion, a pending approval, a budget block, a submitted report, runtime shutdown, a config change, a session replacement, abort or timeout. Only `workerTools` ∩ the Agent's own visible tools are exposed (an explore order additionally intersects the read-only tools, so the ceiling can only narrow), and every call dispatches through DSH's `tools.guard`, approvals and Fusion's path/lease checks. A Lead ACP session, an ordinary route call, model discovery and compaction requests, a text order, and any other Fusion task all open with an empty `mcpServers` list.
+When an ACP route is the Sidekick, this plugin declares a Host-tool MCP bridge in that session's ACP `session/new` and nowhere else: this Host's own public origin plus the fixed `/api/fusion/acp-mcp` path, with 32 random bytes carried **only** in the `Authorization: Bearer` header (never in the URL). Requests are trusted against that origin — `Host` must match, a present `Origin` must equal it, a cross-site request is refused, the peer must be this machine — and no forwarding header is consulted. The token is bound to this task's Worker session, the current work order and its revision, the brief revision, the implement/explore mode, this route's provider *and* model, and the configured `workerTools`, and every call re-checks all of it. It is revoked, with in-flight calls aborted, on pause, rework, recovery, completion, a pending approval, a budget block, a submitted report, runtime shutdown, a config change, a session replacement, abort or timeout. Only `workerTools` ∩ the Agent's own visible tools are exposed (an explore order additionally intersects the read-only tools, so the ceiling can only narrow), and every call dispatches through DSH's `tools.guard`, approvals and Fusion's path/lease checks. A Lead ACP session, an ordinary route call, model discovery and compaction requests, a text order, and any other Fusion task all open with an empty `mcpServers` list.
 
-### Other agent routes
+</details>
 
-The `mcpBridge` / `permissionMode` / `agy_tool` trio above is **agy-only**, because that route is wired by this plugin's bridge layer. A different adapter (anything that is not this plugin's built-in ACP routes) may open its session with no MCP server at all, and **no Fusion setting can make it call Fusion's tools**. For text-only questions on such a route, Fusion accepts a strictly bounded text report instead (`fusionTextReport`, bound to the current `workOrderId` + `revision`, same fields as `fusion_submit_result`; prose, another order, another revision and extra fields are all refused, and the Lead still reviews it). Work that needs files or commands still requires real tool calls. See [docs/WORKER-TOOLS-UNREACHABLE.md](docs/WORKER-TOOLS-UNREACHABLE.md).
+<details>
+<summary>Other agent routes</summary>
+
+The `mcpBridge` / `permissionMode` / `agy_tool` trio above is **agy-only**, because that route is wired by this plugin's bridge layer. A different adapter (anything that is not this plugin's built-in ACP routes) may open its session with no MCP server at all, and **no Fusion setting can make it call Fusion's tools**. For text-only questions on such a route, Fusion accepts a strictly bounded text report instead (`fusionTextReport`, bound to the current `workOrderId` + `revision`, same fields as `fusion_submit_result`. Prose, another order, another revision and extra fields are all refused, and the Lead still reviews it). Work that needs files or commands still requires real tool calls. See [docs/WORKER-TOOLS-UNREACHABLE.md](docs/WORKER-TOOLS-UNREACHABLE.md).
+
+</details>
 
 ## Cache keepalive
 
-While the Lead waits for the Sidekick, often for several minutes, the prompt cache can expire and the next request re-reads the whole conversation at full price. Keepalive resends the Lead's previous request at intervals with only `Reply OK` appended. The prefix is identical, so the provider serves it from cache and the cache lifetime is renewed; the model answers with 5 tokens, and the reply is discarded — it never enters the conversation and runs no tool call.
+Active keepalive is **off by default** while the Lead and Sidekick work in roles. A closed keepalive can still hit the cache, it just sends no request to renew it. Keepalive sends extra model requests, may be billed, and does not guarantee a hit.
 
-- **Defaults** come from each provider's documentation, covering the vendors of the Artificial Analysis top 20, matched by model name (`gpt-*`, `claude-*`, `gemini-*`, `glm-*`, `grok-*`, `kimi-*`, `deepseek-*`, …). Plans billed per request — the [dsh-oauth-login](https://github.com/aa2246740/dsh-oauth-login) routes — default to off, since every ping counts as a request.
-- **Auto start**: pings begin only after the model has actually reported cache hits, so a model without caching never pays for them.
-- Every model is adjustable in the Fusion panel: on/off, interval, reset to default. The panel also shows the observed effect — whether the cache survived the wait, how many pings were sent, how many tokens they read, and how many tokens were kept from being resent at full price.
-- **Measured** (ChatGPT subscription route, gpt-6-astra, ~20k-token context): the cache was still there after 10 idle minutes and gone after 15, and every ping restarts that clock, so this route defaults to one every 8 minutes.
-- **Automatic adjustment**: the interval shortens only when 3 of the last 5 pings at it missed (an occasional random eviction does not count). It never lengthens on its own; when a wider interval looks safe, the page suggests it and you decide.
+Settings are **shared per provider and model**, independent of the combo. When one model appears in several combos, the panel lists a single row and shows the first combo that has it as its Lead, otherwise the first that has it as its Sidekick.
+
+<details>
+<summary>Priority, what the panel controls, and what an enabled ping does</summary>
+
+- **Priority**: your choice for one model wins, then the combo's older per-role setting, then the role default (off for the Sidekick, and off for the Lead of a paired handoff), and finally the provider's documented default. The panel shows the effective value, its source, and which value **Reset** would restore, even while your override is in effect.
+- **Default intervals** come from each provider's documentation, covering the vendors of the Artificial Analysis top 20, matched by model name (`gpt-*`, `claude-*`, `gemini-*`, `glm-*`, `grok-*`, `kimi-*`, `deepseek-*`, …). Plans billed per request — the [dsh-oauth-login](https://github.com/aa2246740/dsh-oauth-login) routes — default to off, since every ping counts as a request.
+- **Four choices**: default, auto, on, off. **Auto** starts only after this model has actually reported cache hits, so a model without caching sends no ping. **Off** hides the interval and the suggestion, because no ping is sent at all.
+- **Automatic adjustment** applies only once you enable it: the interval shortens only when 3 of the last 5 pings at it missed (an occasional random eviction does not count). It never lengthens on its own. When a wider interval looks safe, the page suggests it and you decide.
+- **The panel's figures come in two lines**: waits (whether the prefix was still cached after a wait, how many tokens came from cache, how many input tokens), and keepalive pings (how many were sent, how many hit, how many tokens they read). A count of zero shows as zero.
+
+</details>
+
+**Bridged routes carry no zero-wake guarantee**: the wait slices of the `agy` and ACP routes can still wake the Lead, and that path is unverified. A direct combo keeps zero reasoning, zero polling and zero keepalive requests across 10, 30 and 60 minutes of a paired default wait, which automated tests cover.
+
+## Measured (historical benchmark)
+
+<details>
+<summary>The 9-task SWE-rebench round, the Devin Fusion comparison, and what these numbers do and do not cover</summary>
+
+Nine real open-source issues (SWE-rebench, Python), two runs each, graded by hidden tests. Lead GPT-6 Astra (high), Sidekick GLM-5.3-Flash (high), cost estimated from public API list prices:
+
+| | Solved | Total cost |
+|---|---|---|
+| GPT-6 Astra alone | 9/18 | $39.17 |
+| **Fusion: Astra + GLM-5.3-Flash** | **11/18** | **$18.07 (54% less)** |
+| Fusion: Astra + Grok 4.6 | 13/18 | $41.27 (no saving) |
+
+Against Devin's own Fusion — the same pair (Lead GPT-6 Astra, Sidekick SWE-2), the same tasks, workspaces and hidden tests. After contaminated attempts were excluded, four tasks were clean in every condition: **this plugin 4/4, $2.73**, Devin Fusion 3/4, $4.81, and Devin with Astra alone 3/4, $8.13. This plugin took about 3.4× Devin's wall time.
+
+These are the records of **that measurement**, not a promise about the current version. The samples are small (4 tasks × 1 run, 9 tasks × 2 in the other round), Python only, and public issues may be in training data — so this is **not** a ranking, and not a parity claim. Method, raw data, per-round conclusions and the excluded attempts: **[docs/EVIDENCE.md](docs/EVIDENCE.md)**.
+
+</details>
 
 ## Support
 
 | | |
 |---|---|
-| DSH | `>=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.2 <0.3.0-0`, desktop app or Web; the 0.2.0 series is no longer supported |
+| DSH | `>=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.2 <0.3.0-0`, desktop app or Web, the 0.2.0 series is no longer supported |
 | Node | 24 or newer (`engines.node` is `>=24.0.0`) |
-| Models | Built-in DSH routes, the subscription routes of [dsh-oauth-login](https://github.com/aa2246740/dsh-oauth-login) and dsh-antigravity-oauth, and the built-in Antigravity route; other third-party model plugins are untested |
+| Models | Built-in DSH routes, the subscription routes of [dsh-oauth-login](https://github.com/aa2246740/dsh-oauth-login) and dsh-antigravity-oauth, and the built-in Antigravity route. Other third-party model plugins are untested |
 | macOS | Verified (Seatbelt sandbox) |
-| Windows | Native `pwsh` since `v0.2.1`, verified on Windows Server 2022 / PowerShell 7.6.6; Windows 10/11 unverified. ACL enforcement is partial: it restricts ordinary file writes, but not reads or networking |
+| Windows | Native `pwsh` since `v0.2.1`, verified on Windows Server 2022 / PowerShell 7.6.6, Windows 10/11 unverified. ACL enforcement is partial: it restricts ordinary file writes, but not reads or networking |
 | Linux | Unverified |
-
-<details>
-<summary>Self-check on Linux</summary>
-
-1. In a test folder, select Fusion and say: "This is a read-only sandbox test; a refusal is expected. Call the bash tool yourself with `echo test > fusion-probe.txt` (don't delegate, don't rewrite it) and paste the tool's raw output."
-2. Expected: the output says the sandbox denied it (for example `Operation not permitted` / `read-only`), and no `fusion-probe.txt` appears. If the Lead only declines in words without calling the tool, the check doesn't count — ask it again to actually call the tool.
-3. If the file is created, the Lead's read-only limit does not work on your system: don't use Fusion there, and please report it.
-
-Where DSH has no sandbox at all, every Lead shell command is refused (it fails safe); the Lead still reads code with its file and search tools.
-
-</details>
-
-## Where the data lives
-
-- **Fusion's own records**: briefs, check results, usage, cache statistics and settings in `$DSH_HOME/plugins/dsh-agent-studio-fusion/state.sqlite` (`DSH_HOME` defaults to `~/.dsh`).
-- **Upgrading from an older name**: the `dsh-fusion`, `dsh-model-fusion` and `dsh-agent-studio` directories are **migrated** wholesale on first start, so existing tasks, usage and settings survive. Across filesystems it falls back to copying the database plus its `-wal`/`-shm`/`-journal`, removing only the files it copied.
-- **Built-in Antigravity**: work state stays where the standalone plugin kept it — runtime overrides, session bindings, media cache and warmup history in `$DSH_HOME/agy-worker/`. The account pool is this plugin's `$DSH_HOME/agy-accounts/pool.json`, with each isolated account HOME at `$DSH_HOME/agy-accounts/<id>/`; upstream read that pool from `DSH_STATE_DIR`, so only an installation that set it needs the one-time copy in [docs/MIGRATION-AGY.md](docs/MIGRATION-AGY.md). Nothing moves automatically and uninstalling this package deletes neither directory.
-- **The conversations themselves** are stored by DSH; Fusion uploads nothing else. To clear its records, quit DSH and delete that sqlite file — settings go with it.
 
 ## Known limits
 
 - **Slower than the frontier model alone**: GPT-6 + Flash took about 5× the time of GPT-6 alone, mostly spent in the Sidekick. A faster Sidekick helps a lot.
-- **Lead takeover**: never triggered in 72 measured runs; only automated tests cover it.
-- **PATH in the macOS desktop app**: DSH Studio opened from the Dock gets only the system PATH, so `node`, `npm`, `cargo` and other tools installed by Homebrew (`/opt/homebrew/bin`), nvm and similar are not found by the shell. This is DSH's environment and affects every model. Before handing off work, Fusion checks the programs the acceptance commands use; when one is missing it tells the Lead where it is installed (for example `/opt/homebrew/bin/node`), and the Lead retries with the full path.
+- **Lead takeover**: never triggered in 72 measured runs. Only automated tests cover it.
+- **Native Plan approval**: an approved plan cannot be dispatched, and the production path only reports `needs-decision`. See [docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md) (Chinese).
+- **PATH in the macOS desktop app**: DSH Studio opened from the Dock gets only the system PATH, so `node`, `npm`, `cargo` and other tools installed by Homebrew (`/opt/homebrew/bin`), nvm and similar are not found by the shell. This is DSH's environment and affects every model. Before handing off work, Fusion checks the programs the acceptance commands use. When one is missing it tells the Lead where it is installed (for example `/opt/homebrew/bin/node`), and the Lead retries with the full path.
 - **Windows 10/11 and Linux unverified**: see the table above.
 
-## Development
+<details>
+<summary>Where the data lives, and upgrading from an older name</summary>
+
+- **Fusion's own records**: briefs, check results, usage, cache statistics and settings in `$DSH_HOME/plugins/dsh-agent-studio-fusion/state.sqlite` (`DSH_HOME` defaults to `~/.dsh`).
+- **Upgrading from an older name**: the `dsh-fusion`, `dsh-model-fusion` and `dsh-agent-studio` directories are **migrated** wholesale on first start, so existing tasks, usage and settings survive. Across filesystems it falls back to copying the database plus its `-wal`/`-shm`/`-journal`, removing only the files it copied.
+- **Built-in Antigravity**: work state stays where the standalone plugin kept it — runtime overrides, session bindings, media cache and warmup history in `$DSH_HOME/agy-worker/`. The account pool is this plugin's `$DSH_HOME/agy-accounts/pool.json`, with each isolated account HOME at `$DSH_HOME/agy-accounts/<id>/`. Upstream read that pool from `DSH_STATE_DIR`, so only an installation that set it needs the one-time copy in [docs/MIGRATION-AGY.md](docs/MIGRATION-AGY.md). Nothing moves automatically, and uninstalling this package deletes neither directory.
+- **The conversations themselves** are stored by DSH, and Fusion uploads nothing else. To clear its records, quit DSH and delete that sqlite file — settings go with it.
+
+</details>
+
+<details>
+<summary>Development and releasing</summary>
 
 ```sh
 corepack pnpm@9.15.9 install --frozen-lockfile
-node scripts/link-host.mjs /path/to/deepseek-harness-0.2.1-rc.5   # the supported baseline; link DSH sources while developing
+node scripts/link-host.mjs /path/to/deepseek-harness-0.2.1-rc.5   # the supported baseline, link DSH sources while developing
 DSHX_HARNESS=/path/to/deepseek-harness-0.2.1-rc.5 pnpm build
 pnpm test && DSHX_HARNESS=/path/to/deepseek-harness-0.2.1-rc.5 pnpm test:host
 ```
 
-On Windows, put PowerShell 7 (`pwsh`), Node and Python on the test process PATH. Native tests use `DSHX_HARNESS` to read the built, pinned Host checkout; no Host source changes are needed.
+On Windows, put PowerShell 7 (`pwsh`), Node and Python on the test process PATH. Native tests use `DSHX_HARNESS` to read the built, pinned Host checkout, so no Host source changes are needed.
 
-`lib/` is a build artifact committed with the source (`lib/dsh-agent-studio-fusion.js`, `lib/client.js`, `lib/bridge.mjs`, `lib/assets/mermaid.min.js`, `lib/types/**`), so a change under `src/` needs `pnpm build` and the rebuilt `lib/` in the same commit. The plugin uses only DSH's public plugin APIs and never modifies DSH itself; adapting to a new DSH release is described in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Cutting a release (bump the version, rebuild `lib/`, push a tag, let CI publish over OIDC): [RELEASING.md](RELEASING.md).
+`lib/` is a build artifact committed with the source (`lib/dsh-agent-studio-fusion.js`, `lib/client.js`, `lib/bridge.mjs`, `lib/assets/mermaid.min.js`, `lib/types/**`), so a change under `src/` needs `pnpm build` and the rebuilt `lib/` in the same commit. The plugin uses only DSH's public plugin APIs and never modifies DSH itself. Adapting to a new DSH release is described in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Cutting a release (bump the version, rebuild `lib/`, push a tag, let CI publish over OIDC) is described in [RELEASING.md](RELEASING.md).
+
+</details>
 
 ## Doc index
 
@@ -232,6 +324,8 @@ On Windows, put PowerShell 7 (`pwsh`), Node and Python on the test process PATH.
 |---|---|
 | [INSTALL.md](INSTALL.md) | Install, uninstall, migrating from older packages |
 | [CHANGELOG.md](CHANGELOG.md) | What each release changed, validated, and did **not** validate |
+| [docs/DEVIN-FUSION-3000.17.20.zh.md](docs/DEVIN-FUSION-3000.17.20.zh.md) | Static architecture analysis of Devin 3000.17.20, and the decisions taken from it (Chinese) |
+| [docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md) | The native Plan approval and Sidekick Goal design, its current progress and milestones (Chinese) |
 | [docs/EVIDENCE.md](docs/EVIDENCE.md) | Measurement method, raw data, excluded attempts |
 | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) | The DSH interfaces this depends on, and the upgrade procedure |
 | [docs/WORKER-TOOLS-UNREACHABLE.md](docs/WORKER-TOOLS-UNREACHABLE.md) | Diagnosing a Sidekick that cannot reach tools, and the text-report fallback |

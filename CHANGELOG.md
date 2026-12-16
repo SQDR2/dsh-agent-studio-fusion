@@ -20,6 +20,100 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.6.0 — 2026-12-16
+
+### The Lead/Sidekick line is the release again
+
+- **1.6.0 continues `main`, not the Foreman branch.** 1.5.5 was published from `main-foreman`, which
+  splits the work differently: a separately configured Foreman model audits plans. Those features
+  are **not** in 1.6.0, and no Foreman-only setting is read here. Before upgrading, finish any task
+  that is still running and back up
+  `$DSH_HOME/plugins/dsh-agent-studio-fusion/`. If your workflow depends on Foreman, stay on 1.5.5
+  (`dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.5.5`). 1.6.0 does not read the
+  Foreman-only settings.
+- **A status cache written by a Foreman-era build is rebuilt.** That projection had one metric more
+  (`foremanCalls`) than this build writes, and `CREATE TABLE IF NOT EXISTS` kept the wider shape, so
+  every later status insert failed on the column count. A shape mismatch now drops and recreates the
+  cache from the documents table and the usage ledger.
+
+### Native Plan approval: the review, not the execution
+
+- **A plan review is bound before the user sees it.** `exit_plan_mode` now binds the call id, the
+  exact reviewed Markdown (stored as a SQLite artifact), the revision and a human-activity snapshot
+  *before* the native review opens. Stale results, duplicate results, dismissed reviews and failed
+  results never create an approval, and a native read that is missing or not yet queued is treated as
+  stale rather than approved.
+- **A human change invalidates an unconsumed approval.** A new human message or pending steering
+  moves the bound snapshot and voids the approval. Only exact progress questions (`进度如何？`,
+  `查看进度`, `status?`) are excluded, and a message carrying an attachment or any non-text block is
+  never progress-only.
+- **Exiting Plan manually is not an approval.** Without a receipt, text, exploration, rework,
+  takeover, direct writes and scope expansion are refused, and `fusion_delegate` is refused too. Only
+  read-only tools and `fusion_plan` remain. An approval that has not been dispatched also keeps
+  `turn/end` from auto-completing the task.
+- **Approved plans are not executed in 1.6.0.** Dispatch resolves the approval, then returns a
+  structured `needs-decision` (`reasonCode: approved-plan-needs-goal-support`) before any preflight
+  or write: the Host's Goal service can create a child goal, but it has no delegated plan-approval
+  contract to bind this receipt, scope and budget to that child. No ordinary Worker fallback starts
+  and the approval is retained. There is no automatic dispatch, no auto-resume and no replay path.
+  `fusion_plan` stays registered so a plan can still be presented for review, and both its description
+  and its result state that automatic Sidekick Goal execution is unavailable.
+- **The Goal side is verified only in isolation.** A one-time receipt transfer inside the tests binds
+  the approved text to the correct child in its first `agent/pre-step`, drives one real goal round,
+  disarms on a simulated candidate, and completes the review round from the same child with no extra
+  model request. Production makes no `ctx.goals.create` call.
+
+### Waiting, retries and bridge routes
+
+- **A scheduled continuation respects both roles' retry times.** `leadRecover` refuses to spend a
+  recovery before the provider hint expires, `schedule` rejects a time earlier than either role's
+  hint, the fire path cancels instead of running early, and a restored schedule is delayed to the
+  later hint. An explicit user resume is unchanged.
+- **A transient Worker provider stop no longer wedges the task.** `SERVER`, `TIMEOUT`, `TRANSPORT`,
+  `RATE_LIMIT` and `EMPTY_RESPONSE` joined `LEAD_RECOVERABLE`, still bounded by the shared per-task
+  recovery limit, so one nginx 502 no longer requires the user to find the panel.
+- **A bridge wait is bounded under the bridge ceiling.** A Lead on a bridge transport now races the
+  settle against 150 s instead of waiting unbounded, returns `worker-running` with a wait slice, and
+  `fusion_wait` can poll while another control call is in flight. Direct routes keep the unbounded
+  wait.
+- **Paired handoffs no longer spend Lead cache pings by default.** In role-separated mode the Lead's
+  keepalive stays off unless the combo explicitly turns it on. Direct routes keep zero reasoning, zero
+  polling and zero keepalive requests across 10, 30 and 60 minutes of a paired wait, which the host
+  suite covers. Bridged routes have no zero-wake guarantee and that path is unverified.
+- **The settings page reports the same mode the Host enforces.** `CachePolicy.resolve` takes the
+  pair's `workflowPolicy`, so the Lead of an enforced-v3 pair resolves to off by role instead of the
+  family default, and the Coordinator passes the real profile through instead of substituting
+  `false`. `resolve` also returns the `resetMode` a Reset restores, which stays visible while a user
+  override is in effect. `cacheView` resolves a route against the combo that runs that exact provider
+  and model, and emits one row per provider and model: a route several combos share is labelled as
+  shared and shown with the first combo that runs it as its Lead, otherwise the first that runs it as
+  its Sidekick, because the stored settings are per model. The panel states that keepalive is off by
+  default while the roles work apart, that a closed keepalive can still hit the cache, that pings send
+  extra requests which may be billed and do not guarantee a hit, hides the interval and the interval
+  source while the mode is off, and prints waits and pings on separate lines without price wording.
+
+### Antigravity and the Host API
+
+- **The Lead's own prompt reaches agy.** The adapter used to drop the caller's system prompt unless
+  the call was a review or a title, so a Fusion Lead request arrived with only agy's agent
+  instructions and the Lead could work as an ordinary coding agent. A Lead request is now forwarded
+  like a review call, with a route note stating that workspace work belongs to the Sidekick and that a
+  missing `fusion_*` tool must be reported rather than worked around.
+- **The shared Gemini pool is no longer read as Argon.** Quota classification keys on the group name
+  and bucket ids, access is derived from the shared group's member list, and Argon models schedule as
+  `google` when no account reports a dedicated Argon pool.
+- **The API routes mount reactively.** `/api/fusion` and the ACP bridge went through a one-shot
+  `webServer` read, so on a Host where that service activates after this plugin the panel reported
+  `无法读取 Fusion 设置` with nothing in the terminal. Both now use `installExactRoutes`
+  (`ctx.inject(['webServer'])`), and the settings error appends the Host's body or status.
+- **Headless runtimes are supported.** A `multica`/stdio runtime without `webServer` or
+  `sessionController` now loads and serves the tool surface instead of failing at boot.
+
+Validated: `pnpm build` against a `0.2.2-rc.2` checkout; `pnpm typecheck`; `pnpm test`; `DSHX_HARNESS=…
+pnpm test:host`; `npm pack --dry-run`. Not claimed: any live provider call, any paid benchmark, a
+Foreman-to-Lead/Sidekick configuration migration, and an end-to-end approved plan executed through a
+Sidekick Goal — none of those run in this release.
+
 ## 1.1.2 — 2026-11-16
 
 ### A combo switch no longer dies on the route it is leaving

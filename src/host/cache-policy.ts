@@ -1,6 +1,9 @@
-import type { Role } from '../contracts.js'
+import type { PairProfile, Role } from '../contracts.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import { cacheDefaults, type CacheDefaults, type CacheMode } from './cache-defaults.js'
+
+/** The pair's workflow policy decides whether a role-separated Lead may ping at all. */
+type WorkflowPolicy = PairProfile['workflowPolicy']
 
 /** The user's choice for one physical model route; absent fields fall back to learned/default values. */
 export interface ModelCacheSetting { mode?: CacheMode; intervalSeconds?: number }
@@ -35,6 +38,8 @@ export interface EffectiveCachePolicy {
   intervalSeconds: number
   modeSource: 'user' | 'pair' | 'role' | CacheDefaults['source']
   intervalSource: 'user' | 'learned' | CacheDefaults['source']
+  /** The mode a Reset restores, which stays visible while the user's own choice is in effect. */
+  resetMode: CacheMode
   defaults: CacheDefaults
 }
 
@@ -111,22 +116,34 @@ export class CachePolicy {
   }
 
   /**
-   * User setting > pair profile (older explicit choice) > learned interval > our own route's billing default >
-   * model family default > generic. The Worker defaults to off: it rarely waits long enough to need pings.
+   * The mode ladder without the user's own choice, so the settings page can show what
+   * a Reset returns to even while an override is in effect.
    */
-  resolve(provider: string, model: string, role: Role, pairChoice?: boolean | 'auto'): EffectiveCachePolicy {
+  #ladder(role: Role, pairChoice: boolean | 'auto' | undefined,
+    workflowPolicy: WorkflowPolicy | undefined, defaults: CacheDefaults): { mode: CacheMode; modeSource: EffectiveCachePolicy['modeSource'] } {
+    // `'auto'` is a pair-level request for the default ladder, not a mode of its own.
+    if (typeof pairChoice === 'boolean') return { mode: pairChoice ? 'on' : 'off', modeSource: 'pair' }
+    if (role === 'worker') return { mode: 'off', modeSource: 'role' }
+    // A role-separated pair waits on the Sidekick; pinging the Lead there buys requests nobody asked for.
+    if (workflowPolicy === 'enforced-v3') return { mode: 'off', modeSource: 'role' }
+    return { mode: defaults.keepalive, modeSource: defaults.source }
+  }
+
+  /**
+   * User setting > pair profile (older explicit choice) > role default (Worker off, and the Lead of an
+   * enforced-v3 pair off) > our own route's billing default > model family default > generic.
+   */
+  resolve(provider: string, model: string, role: Role, pairChoice?: boolean | 'auto',
+    workflowPolicy?: WorkflowPolicy): EffectiveCachePolicy {
     const defaults = cacheDefaults(provider, model)
     const user = this.setting(provider, model) ?? {}
     const stats = this.stats(provider, model)
     const learned = stats?.learnedRule === LEARNING_RULE ? stats.learnedIntervalSeconds : undefined
-    let mode: CacheMode, modeSource: EffectiveCachePolicy['modeSource']
-    if (user.mode) { mode = user.mode; modeSource = 'user' }
-    else if (typeof pairChoice === 'boolean') { mode = pairChoice ? 'on' : 'off'; modeSource = 'pair' }
-    else if (role === 'worker') { mode = 'off'; modeSource = 'role' }
-    else { mode = defaults.keepalive; modeSource = defaults.source }
+    const ladder = this.#ladder(role, pairChoice, workflowPolicy, defaults)
+    const { mode, modeSource } = user.mode ? { mode: user.mode, modeSource: 'user' as const } : ladder
     const intervalSeconds = user.intervalSeconds ?? learned ?? defaults.intervalSeconds
     const intervalSource: EffectiveCachePolicy['intervalSource'] = user.intervalSeconds ? 'user' : learned ? 'learned' : defaults.source
-    return { mode, intervalSeconds, modeSource, intervalSource, defaults }
+    return { mode, intervalSeconds, modeSource, intervalSource, resetMode: ladder.mode, defaults }
   }
 
   /** Suggest a longer interval only on repeated evidence: real waits that still hit well beyond the interval. */
@@ -148,11 +165,12 @@ export class CachePolicy {
 }
 
 type Route = { provider: string; model: string }
-/** A saved combo's routes, plus its optional per-role keepalive choice. */
+/** A saved combo's routes, plus its optional per-role keepalive choice and its workflow policy. */
 export interface CachePairRoutes {
   readonly lead: Route
   readonly worker: Route
   readonly cacheKeepalive?: { lead?: boolean | 'auto'; worker?: boolean | 'auto' }
+  readonly workflowPolicy?: WorkflowPolicy
 }
 /**
  * One row of the settings page: what applies, why, what the defaults say, and
@@ -161,14 +179,27 @@ export interface CachePairRoutes {
  */
 export function cacheView(policy: CachePolicy, pair?: CachePairRoutes | readonly CachePairRoutes[], pairChoice?: { lead?: boolean | 'auto'; worker?: boolean | 'auto' }) {
   const pairs: readonly CachePairRoutes[] = Array.isArray(pair) ? pair : pair ? [pair as CachePairRoutes] : []
-  const same = (role: 'lead' | 'worker', provider: string, model: string) => pairs.some(item => item[role].provider === provider && item[role].model === model)
-  const choiceOf = (role: 'lead' | 'worker') => pairs.find(item => item.cacheKeepalive)?.['cacheKeepalive']?.[role] ?? pairChoice?.[role]
+  /**
+   * The combo that actually owns this route, so a second combo's per-role choice and workflow
+   * policy never answer for a model it does not run. Exact provider and model, not just the model id.
+   */
+  const ownerOf = (role: 'lead' | 'worker', provider: string, model: string) =>
+    pairs.find(item => item[role].provider === provider && item[role].model === model)
   return policy.routes(pairs.flatMap(item => [item.lead, item.worker])).map(({ provider, model }) => {
-    const role: Role | undefined = same('lead', provider, model) ? 'lead' : same('worker', provider, model) ? 'worker' : undefined
-    const effective = policy.resolve(provider, model, role ?? 'lead', role ? choiceOf(role) : undefined)
+    const lead = ownerOf('lead', provider, model), worker = ownerOf('worker', provider, model)
+    const role: Role | undefined = lead ? 'lead' : worker ? 'worker' : undefined
+    // An unpaired route has no combo to consult, so only the legacy single-pair choice applies.
+    const owner = lead ?? worker
+    const choice = role ? owner?.cacheKeepalive?.[role] ?? pairChoice?.[role] : undefined
+    const workflowPolicy = role ? owner?.workflowPolicy : undefined
+    const effective = policy.resolve(provider, model, role ?? 'lead', choice, workflowPolicy)
     const stats = policy.stats(provider, model), { family, route } = effective.defaults
-    return { provider, model, role,
+    // One row per provider/model: settings are stored per model, so a route several combos share is labelled by the first.
+    const shared = pairs.filter(item => (item.lead.provider === provider && item.lead.model === model)
+      || (item.worker.provider === provider && item.worker.model === model)).length > 1
+    return { provider, model, role, shared,
       mode: effective.mode, intervalSeconds: effective.intervalSeconds, modeSource: effective.modeSource, intervalSource: effective.intervalSource,
+      resetMode: effective.resetMode,
       setting: policy.setting(provider, model) ?? {},
       defaults: { mode: effective.defaults.keepalive, intervalSeconds: effective.defaults.intervalSeconds, source: effective.defaults.source,
         ...(family ? { family: { label: family.label, lifetime: family.lifetime, discount: family.discount, docs: family.docs } } : {}),

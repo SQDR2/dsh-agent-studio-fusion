@@ -84,4 +84,54 @@ describe('per-model cache policy', () => {
     expect(rows.map(row => [row.model, row.role, row.mode])).toEqual([['gpt-6-astra', 'lead', 'auto'], ['glm-5.3-flash', 'worker', 'off'], ['kimi-k3', undefined, 'off']])
     expect(rows[0]).toMatchObject({ defaults: { family: { label: 'OpenAI' }, route: { label: 'ChatGPT (Codex)' } }, totals: { pings: 1 } })
   })
+
+  it('turns a role-separated Lead off by role, and leaves an unpaired route on its documented default', () => {
+    const cache = policy()
+    const pair = { lead: { provider: 'pi-openai-codex', model: 'gpt-6-astra' }, worker: { provider: 'pi-zai-coding-cn', model: 'glm-5.3-flash' } }
+    expect(cache.resolve('pi-openai-codex', 'gpt-6-astra', 'lead', undefined, 'enforced-v3')).toMatchObject({ mode: 'off', modeSource: 'role' })
+    // The same model outside a pair keeps the documented default.
+    expect(cache.resolve('pi-openai-codex', 'gpt-6-astra', 'lead')).toMatchObject({ mode: 'auto', modeSource: 'route' })
+    expect(cache.resolve('pi-openai-codex', 'gpt-6-astra', 'worker', undefined, 'enforced-v3')).toMatchObject({ mode: 'off', modeSource: 'role' })
+    // An explicit pair choice still wins over the role default.
+    expect(cache.resolve('pi-openai-codex', 'gpt-6-astra', 'lead', true, 'enforced-v3')).toMatchObject({ mode: 'on', modeSource: 'pair' })
+    expect(cache.resolve('pi-openai-codex', 'gpt-6-astra', 'lead', 'auto', 'enforced-v3')).toMatchObject({ mode: 'off', modeSource: 'role' })
+    const rows = cacheView(cache, [{ ...pair, workflowPolicy: 'enforced-v3' }])
+    expect(rows.map(row => [row.model, row.role, row.mode, row.modeSource, row.resetMode]))
+      .toEqual([['gpt-6-astra', 'lead', 'off', 'role', 'off'], ['glm-5.3-flash', 'worker', 'off', 'role', 'off']])
+  })
+
+  it('keeps the user override on top, and reports the fallback Reset would restore', () => {
+    const cache = policy()
+    cache.save('pi-openai-codex', 'gpt-6-astra', { mode: 'on', intervalSeconds: 600 })
+    const row = cacheView(cache, [{ lead: { provider: 'pi-openai-codex', model: 'gpt-6-astra' },
+      worker: { provider: 'pi-zai-coding-cn', model: 'glm-5.3-flash' }, workflowPolicy: 'enforced-v3' }])[0]!
+    expect(row).toMatchObject({ mode: 'on', modeSource: 'user', intervalSeconds: 600, resetMode: 'off', setting: { mode: 'on', intervalSeconds: 600 } })
+    cache.save('pi-openai-codex', 'gpt-6-astra', null)
+    expect(cacheView(cache, [{ lead: { provider: 'pi-openai-codex', model: 'gpt-6-astra' },
+      worker: { provider: 'pi-zai-coding-cn', model: 'glm-5.3-flash' }, workflowPolicy: 'enforced-v3' }])[0]).toMatchObject({ mode: 'off', modeSource: 'role', resetMode: 'off' })
+  })
+
+  it('does not let another combo answer for a model it does not run', () => {
+    const cache = policy()
+    const rows = cacheView(cache, [
+      { lead: { provider: 'pi-openai-codex', model: 'gpt-6-astra' }, worker: { provider: 'pi-zai-coding-cn', model: 'glm-5.3-flash' },
+        cacheKeepalive: { lead: false }, workflowPolicy: 'enforced-v3' },
+      { lead: { provider: 'anthropic', model: 'claude-opus-5-5' }, worker: { provider: 'pi-openai-codex', model: 'gpt-6-astra' },
+        cacheKeepalive: { lead: true, worker: true }, workflowPolicy: 'enforced-v1' }])
+    // Same model id, two roles: the row follows the combo whose route matches exactly.
+    expect(rows.map(row => [row.provider, row.model, row.role, row.mode, row.modeSource, row.resetMode])).toEqual([
+      ['pi-openai-codex', 'gpt-6-astra', 'lead', 'off', 'pair', 'off'],
+      ['pi-zai-coding-cn', 'glm-5.3-flash', 'worker', 'off', 'role', 'off'],
+      ['anthropic', 'claude-opus-5-5', 'lead', 'on', 'pair', 'on'],
+    ])
+  })
+
+  it('keeps the Worker off, and honours an explicit user choice on it', () => {
+    const cache = policy()
+    const pair = { lead: { provider: 'pi-openai-codex', model: 'gpt-6-astra' }, worker: { provider: 'pi-zai-coding-cn', model: 'glm-5.3-flash' } }
+    expect(cache.resolve('pi-zai-coding-cn', 'glm-5.3-flash', 'worker', undefined, 'enforced-v3')).toMatchObject({ mode: 'off', modeSource: 'role' })
+    cache.save('pi-zai-coding-cn', 'glm-5.3-flash', { mode: 'auto' })
+    expect(cache.resolve('pi-zai-coding-cn', 'glm-5.3-flash', 'worker', undefined, 'enforced-v3')).toMatchObject({ mode: 'auto', modeSource: 'user' })
+    expect(cacheView(cache, [{ ...pair, workflowPolicy: 'enforced-v3' }])[1]).toMatchObject({ mode: 'auto', modeSource: 'user', resetMode: 'off' })
+  })
 })
