@@ -64,6 +64,7 @@ import { readNativeEvidence } from './native-evidence.js'
 import { isRouteTransportForProvider, isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
 import type { AcpWorkerFacts } from './acp/bridge.js'
 import { isRead, READ_TOOLS } from './read-tools.js'
+import { beginPlanSubmission, EXIT_PLAN_MODE, FUSION_PLAN_TOOL, humanActivity, humanPlanMessage, invalidatePlanForHumanChange, markPlanEntered, markPlanInactive, nativePlan, planHoldsOpen, planning, readPlanState, resolveApprovedPlanForDelegation, settlePlanSubmission } from './native-plan.js'
 import { backgroundHandoffNeedsInspection, completedToolProblem, dispatchAwaitsInspection, gatedDispatchProblem, gatedTurnStopped, staleRecoveryGate, workerSubmittedProblem } from './task-gates.js'
 import { AUTHORITY_ACTIONS, workerAuthorityProblem } from './authority.js'
 
@@ -73,7 +74,7 @@ const BACKGROUND_HANDOFF_PAUSE = 'Lead turn stopped during a background handoff'
 const textOutput = { schema: { type: 'string' as const }, render: (_args: unknown, text: string) => [{ type: 'text' as const, text }] }
 const stringList = { type: 'array' as const, items: { type: 'string' as const }, required: true as const }
 const optionalStringList = { type: 'array' as const, items: { type: 'string' as const } }
-const FUSION_TOOLS = new Set(['fusion_read_state', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result', 'fusion_submit_result', 'fusion_takeover', 'fusion_finish_direct', 'fusion_read_evidence', 'fusion_declare_runtime'])
+const FUSION_TOOLS = new Set(['fusion_read_state', 'fusion_plan', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result', 'fusion_submit_result', 'fusion_takeover', 'fusion_finish_direct', 'fusion_read_evidence', 'fusion_declare_runtime'])
 const WORKER_FUSION_TOOLS = new Set(['fusion_submit_result', 'fusion_read_state', 'fusion_read_evidence', 'fusion_declare_runtime'])
 export interface CoordinatorOptions {
   profile: ResolvedProfile
@@ -419,6 +420,10 @@ export class FusionCoordinator {
         if (role !== 'lead') return
         notices.projectHistory(agent, binding)
         this.#acknowledgeUserRetry(agent, binding.taskId)
+        if (roleSeparated(binding)) {
+          if (planning(this.ctx, agent, true)) markPlanEntered(this.store, binding.taskId)
+          else markPlanInactive(this.store, binding.taskId)
+        }
       },
       projectMessage: (agent, binding, role, message) => role === 'lead' ? notices.project(agent, binding, message) : message,
       canAccess: (agent, binding, role, readOnly) => this.#accessBlocked(agent, binding, role, { readOnly: readOnly === true }),
@@ -491,6 +496,16 @@ export class FusionCoordinator {
       backgroundMaxMs: (_exec, binding) => binding.profile.interactionMode === 'model-like' ? null : (this.state(binding.taskId).currentWorkOrder?.policy.commandMaxSeconds ?? this.options.commandMaxSeconds ?? DEFAULT_POLICY.commandMaxSeconds) * 1000,
       failed: (agent, error) => this.#trackingFailed(agent, `Fusion native effect tracking failed: ${String(error)}`) })
     this.#dispose.push(this.effects.install())
+    // Bind the exact reviewed Markdown, call id, revision and human-activity snapshot before
+    // the native review prompt opens, so a late or mismatched result cannot authorize a newer plan.
+    this.#dispose.push(ctx.on('tools/execute', async (exec, next) => {
+      const owner = exec.agent && this.owner(exec.agent)
+      if (owner?.role === 'lead' && roleSeparated(owner.binding) && exec.name === EXIT_PLAN_MODE
+        && !this.#isTransportReplay(exec, owner.binding, owner.role)) {
+        beginPlanSubmission(this.store, owner.binding.taskId, exec, exec.agent!)
+      }
+      return next()
+    }))
     this.#dispose.push(ctx.on('tools/execute', async (exec, next) => {
       const owner = exec.agent && this.owner(exec.agent)
       if (owner?.role !== 'lead' || !FUSION_TOOLS.has(exec.name) || isRead(exec)) return next()
@@ -550,7 +565,11 @@ export class FusionCoordinator {
         return Boolean(child && child.status === 'running')
       }, failed: (agent, reason) => this.#trackingFailed(agent, reason),
       policy: (owner, provider, model) => {
-        const policy = this.cachePolicy.resolve(provider, model, owner.role, owner.binding.profile.cacheKeepalive?.[owner.role])
+        const choice = owner.binding.profile.cacheKeepalive?.[owner.role]
+        // Cache hits alone do not authorize new Lead requests while waiting.
+        // An explicit route setting still takes precedence over the pair default.
+        const quiet = owner.role === 'lead' && roleSeparated(owner.binding)
+        const policy = this.cachePolicy.resolve(provider, model, owner.role, quiet && choice !== true ? false : choice)
         return { mode: policy.mode, intervalMs: policy.intervalSeconds * 1000 }
       },
       observe: (owner, provider, model, sample) => this.cachePolicy.observe(provider, model, sample,
@@ -599,6 +618,13 @@ export class FusionCoordinator {
       const owner = exec.agent && this.owner(exec.agent)
       if (!owner || !enforcedWorkflow(owner.binding)) return
       try {
+        if (owner.role === 'lead' && roleSeparated(owner.binding) && exec.name === EXIT_PLAN_MODE
+          && !this.#isTransportReplay(exec, owner.binding, owner.role)) {
+          settlePlanSubmission(this.store, owner.binding.taskId, exec, result, exec.agent!, nativePlan(this.ctx)?.get(exec.agent!))
+          // User feedback during iterative plan review returns isError=true by design;
+          // never classify human plan revisions as a model no-progress stall.
+          return
+        }
         if (this.workflow.observe(exec, result, owner.binding, owner.role, isRead(exec))) {
           if (!this.workflow.repairProgress(exec.agent!, owner.binding, owner.role)) this.modelControl.failure(owner.binding, owner.role, { code: 'NO_PROGRESS', message: 'Repeated unchanged results after a local replanning opportunity' })
         }
@@ -636,9 +662,15 @@ export class FusionCoordinator {
       if (message) agent.session.append('user/message', message, { surfaceOp: 'append' })
     }))
     this.#dispose.push(ctx.on('session/event', (session, event) => {
-      if (event.type !== 'user/message' || event.data.source && event.data.source.kind !== 'user') return
+      const human = event.type === 'user/message' ? [event.data]
+        : event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+      if (!human.length) return
       const binding = this.bindings.read(session.id)?.binding
       if (!binding?.selected) return
+      // A human message or pending steering that may change the plan scope
+      // invalidates an unconsumed approval; a progress-only question does not.
+      if (roleSeparated(binding) && human.some(humanPlanMessage)) invalidatePlanForHumanChange(store, binding.taskId)
+      if (event.type !== 'user/message' || event.data.source && event.data.source.kind !== 'user') return
       const id = `task-index:${binding.taskId}`, row = store.readDocument(id)
       const value = row?.value as { title?: string } | undefined
       const title = event.data.content.filter(block => block.type === 'text').map(block => block.text).join(' ').trim().replace(/\s+/g, ' ').slice(0, 160)
@@ -657,6 +689,10 @@ export class FusionCoordinator {
         return
       }
       if (state.currentWorkOrder || state.control.mode !== 'running' || this.modelControl.blocked(binding, 'lead')) return
+      const lead = ctx.agents.get(NativeSessionId(session.id))
+      if (lead && roleSeparated(binding) && planning(this.ctx, lead)) return
+      // A plan awaiting approval, or approved but not yet dispatched, is not a completed task.
+      if (roleSeparated(binding) && planHoldsOpen(store, binding.taskId)) return
       if (state.lease && binding.profile.interactionMode !== 'model-like') return
       if (this.effects.pending(binding.taskId).length) return
       try {
@@ -1476,6 +1512,23 @@ export class FusionCoordinator {
   }
 
   /**
+   * After native Plan is left without a consumed approval, only read-only tools,
+   * `fusion_plan` and the approved `fusion_delegate` handoff may run. This blocks
+   * manual-exit fallbacks to text/explore/rework/takeover/direct writes.
+   */
+  #planExitProblem(exec: Readonly<ToolExecution>, binding: SessionBinding, readOnly: boolean): string | undefined {
+    const state = readPlanState(this.store, binding.taskId)
+    if (!state?.entered || state.approved?.consumedByOperationId) return undefined
+    if (isRead(exec) || readOnly || exec.name === FUSION_PLAN_TOOL) return undefined
+    if (state.pending) return 'Plan review is pending user approval. Only read-only investigation and exit_plan_mode are available.'
+    if (!state.approved) {
+      return 'Plan mode ended without an approved plan. Re-enter planning with fusion_plan and submit the complete plan through exit_plan_mode for explicit user approval before any implementation, exploration, rework, takeover or direct write.'
+    }
+    if (exec.name === 'fusion_delegate') return undefined
+    return 'An approved plan is retained, but this Host exposes no delegated plan-approval contract to dispatch it; text, exploration, rework, takeover and direct writes remain unavailable.'
+  }
+
+  /**
    * The Worker's full request ceiling: the configured tools plus the transport
    * its route needs. Start-time `toolFilter` (0.2.0) and the scope restriction
    * (0.2.1) both read it, so the transport cannot be lost on either host.
@@ -1484,11 +1537,9 @@ export class FusionCoordinator {
     return withRouteTransport(this.options.workerTools, this.#routeTransport(binding, 'worker'))
   }
 
-  /**
-   * One role's capability ceiling before any route transport is added. `undefined`
-   * means "no narrowing"; an empty array means "this role may call nothing".
-   */
+  /** Role ceiling before any route transport is added; undefined means no narrowing. */
   #roleCeiling(agent: Agent, binding: SessionBinding, role: Role): readonly string[] | undefined {
+    if (role === 'lead' && roleSeparated(binding) && planning(this.ctx, agent, true)) return [...READ_TOOLS, 'exit_plan_mode']
     const state = this.state(binding.taskId)
     // enforced-v3 keeps its fixed catalog (prompt cache); the guard refuses tools on a completed task.
     if (role === 'lead' && adaptiveWorkflow(binding) && state.control.mode === 'completed' && !roleSeparated(binding)) return []
@@ -1561,6 +1612,16 @@ export class FusionCoordinator {
     if (blocked) {
       this.#noteGatedEffect(exec, binding, role, readOnly)
       return blocked
+    }
+    if (role === 'lead' && roleSeparated(binding) && !replayed) {
+      const planActive = planning(this.ctx, exec.agent)
+      if (planActive) {
+        if (exec.name === EXIT_PLAN_MODE) return undefined
+        if (!isRead(exec)) return 'Plan review pending. Only read-only investigation and exit_plan_mode are available.'
+      } else {
+        const exit = this.#planExitProblem(exec, binding, readOnly)
+        if (exit) return exit
+      }
     }
     if (binding.profile.interactionMode === 'model-like' && !enforcedWorkflow(binding)) {
       const stalled = this.#readStreak(exec, role)
@@ -1729,7 +1790,14 @@ export class FusionCoordinator {
     // reset the frontier model's prompt cache at every handoff and review (round 4: 12 changes in one task,
     // Lead cache hit 69% against 94% alone). Phase rules stay enforced where they belong: in each tool and
     // the guard, whose refusals say what to do instead. Takeover appears only once the Host unlocks it.
-    return this.#escalation(binding) ? [...SEPARATED_LEAD_TOOLS, 'fusion_takeover'] : SEPARATED_LEAD_TOOLS
+    return this.#escalation(binding)
+      ? [...this.#leadToolCatalog(), 'fusion_takeover']
+      : this.#leadToolCatalog()
+  }
+
+  /** Role-separated Lead catalog; fusion_plan exists only when the Host exposes native Plan. */
+  #leadToolCatalog(): readonly string[] {
+    return nativePlan(this.ctx) ? SEPARATED_LEAD_TOOLS : SEPARATED_LEAD_TOOLS.filter(name => name !== FUSION_PLAN_TOOL)
   }
 
   /**
@@ -2055,6 +2123,30 @@ export class FusionCoordinator {
 
   async delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode: 'explore' | 'implement' | 'text' = 'implement'): Promise<string> {
     const binding = await this.#readyBinding(agent, 'lead', exec.signal)
+    if (roleSeparated(binding) && planning(this.ctx, agent)) throw new Error('Finish native plan review before delegation')
+    if (roleSeparated(binding) && mode !== 'implement') {
+      const plan = readPlanState(this.store, binding.taskId)
+      if (plan?.entered && !plan.approved?.consumedByOperationId) {
+        throw new Error('An approved plan authorizes only the fusion_delegate implementation handoff for that exact scope; exploration and text delegation are unavailable until it is dispatched.')
+      }
+    }
+    const approvedPlan = roleSeparated(binding) && mode === 'implement'
+      ? resolveApprovedPlanForDelegation(this.store, binding.taskId, humanActivity(agent))
+      : undefined
+    // The Host's goal service can create a child goal, but it has no delegated
+    // plan-approval contract: no way to bind this receipt, scope and budget to
+    // the child before its first effect. Refuse before any preflight or write,
+    // as a structured decision, and retain the unconsumed approval.
+    if (approvedPlan) {
+      return JSON.stringify({ status: 'needs-decision', reasonCode: 'approved-plan-needs-goal-support',
+        revision: approvedPlan.receipt.revision, digest: approvedPlan.receipt.digest, callId: approvedPlan.receipt.callId,
+        workerRunning: false, fallbackStarted: false, approvalRetained: true,
+        reason: 'The plan is approved, but this Host exposes no delegated plan-approval contract, so an approved plan cannot authorize a Sidekick work order. No ordinary Worker fallback was started and the approval is retained.',
+        next: 'Explain that automatic Sidekick Goal execution is unavailable, show the approved plan, and ask the user to decide how to continue (for example run the plan without Fusion automation, or land Host support for a delegated approval contract).' })
+    }
+    // A model-selected background return immediately buys another Lead generation.
+    // In the paired workflow the Host waits instead, still yielding to real steering.
+    const background = args.block === false && !roleSeparated(binding)
     const priorState = this.state(binding.taskId)
     const held = this.#held.get(binding.taskId)
     const directHandoff = (mode === 'implement' || binding.profile.interactionMode === 'model-like') && priorState.intent === 'DIRECT' && !priorState.currentWorkOrder
@@ -2166,7 +2258,7 @@ export class FusionCoordinator {
     // route not to write at all; when it did, the check is a second, independent
     // witness and a violation means the route ignored `--mode plan`.
     const auditWorkspace = mode === 'text' ? this.#workspaceAtOrderStart(agent) : undefined
-    this.#saveRuntime({ schemaVersion: 1, taskId: binding.taskId, root: base.root, base, changeBase, checks, reworkRounds: 0, continuationRounds: 0, briefRevision: 0, background: args.block === false,
+    this.#saveRuntime({ schemaVersion: 1, taskId: binding.taskId, root: base.root, base, changeBase, checks, reworkRounds: 0, continuationRounds: 0, briefRevision: 0, background,
       ...(auditWorkspace === undefined ? {} : { workspace: { mode: this.#capsTextOrder(binding) ? 'read-only' as const : 'unverified' as const, start: auditWorkspace } }) })
     const shownOrder = binding.profile.interactionMode === 'model-like' ? { ...order, policy: { mode: 'native', constraints: 'Native permissions, single writer, explicit check timeouts; no task request or rework cap' } } : order
     // v3: the Sidekick sees the user's own words, not only the Lead's paraphrase (study 2026-09-24:
@@ -2219,7 +2311,7 @@ export class FusionCoordinator {
       this.append(binding.taskId, 'task/paused', { reason: String(error) })
       throw error
     }
-    if (args.block === false) return this.#runningReply(binding, 'started')
+    if (background) return this.#runningReply(binding, 'started')
     return this.#waitWorker(agent, binding, exec)
   }
 
@@ -2333,6 +2425,7 @@ export class FusionCoordinator {
 
   async rework(agent: Agent, feedback: string, exec: ToolRunContext, block = true, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[]): Promise<string> {
     const binding = await this.#readyBinding(agent, 'lead', exec.signal), state = this.state(binding.taskId)
+    if (roleSeparated(binding)) block = true
     if (!state.acceptedChild || !state.currentWorkOrder) throw new Error('No accepted Worker to continue')
     const childId = state.acceptedChild
     if (!feedback.trim()) throw new Error('Specific Lead-authored feedback is required')
@@ -2881,6 +2974,32 @@ export class FusionCoordinator {
         this.append(binding.taskId, 'task/completed', { snapshot, verification: 'unverified' })
         return 'Direct task recorded; describe the checks you actually ran and any remaining uncertainty.'
       } })))
+    if (nativePlan(this.ctx) && roleSeparated(this.owner(agent)!.binding)) {
+      dispose.push(scope.tools.register(defineTool({
+        name: FUSION_PLAN_TOOL,
+        description: 'Review a complex plan in read-only DSH Plan mode only when the user requests approval. Explain before review that automatic Sidekick Goal execution is unavailable. Map requirements to stages and acceptance criteria, revise on feedback. Answer planning-only questions directly.',
+        parameters: { reason: { type: 'string', description: 'Brief note on why this task needs upfront user plan approval.' } },
+        output: textOutput,
+        execute: async () => {
+          const binding = this.#binding(agent, 'lead'), state = this.state(binding.taskId)
+          const plan = nativePlan(this.ctx)
+          if (!plan) throw new Error('DSH native planMode service is not available on this Host')
+          if (state.currentWorkOrder && state.currentWorkOrder.mode !== 'explore'
+            && state.phase !== 'REVIEWING' && state.phase !== 'REWORK') {
+            throw new Error('A Worker already owns this work order. Finish, review, or pause it before entering Plan mode.')
+          }
+          const transition = plan.set(agent, true)
+          const record = markPlanEntered(this.store, binding.taskId, true)
+          return JSON.stringify({
+            status: 'plan-mode-requested',
+            transition,
+            revision: record.revision,
+            execution: 'unavailable: this Host exposes no delegated plan-approval contract, so an approved plan cannot be dispatched; expect a needs-decision report after review.',
+            next: 'Native Plan mode applies from the next step. Gather only necessary read-only facts, then present the full Markdown plan (starting with `# `) via exit_plan_mode for user approval.',
+          })
+        },
+      })))
+    }
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_explore', description: 'Optionally ask the persistent Worker for read-only code exploration before you plan implementation. It returns source-backed findings without changing files or running commands. Later fusion_delegate continues the same Worker.',
       parameters: { goal: { type: 'string', required: true }, brief: { type: 'string', required: true }, constraints: stringList,
         block: { type: 'boolean', description: 'Default true. False returns while exploration runs; use fusion_wait to collect findings.' } }, output: textOutput,

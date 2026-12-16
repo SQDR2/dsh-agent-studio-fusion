@@ -6,7 +6,7 @@ import { tr, useLang } from './i18n.js'
 import { ActivityCard, activityStyles } from './ActivityRows.js'
 import { FUSION_API_PATH } from '../identity.js'
 
-export const fusionControlTools = ['fusion_read_state', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result',
+export const fusionControlTools = ['fusion_read_state', 'fusion_plan', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result',
   'fusion_submit_result', 'fusion_takeover', 'fusion_finish_direct', 'fusion_read_evidence'] as const
 
 /** Keep internal coordination out of the normal conversation. Errors remain visible. */

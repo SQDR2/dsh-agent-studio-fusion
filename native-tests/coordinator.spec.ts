@@ -4059,11 +4059,15 @@ describe('model-like local continuation', () => {
     await parent.whenIdle()
     vi.useFakeTimers()
     try {
-      await coordinator.modelControl.schedule(parent.id, taskId, readFusionStatus(store, parent.id).task!.modelControl!.revision, new Date(Date.now() + 100).toISOString())
+      // The provider's 1000 ms retry hint is the earliest admissible schedule.
+      const status = readFusionStatus(store, parent.id).task!.modelControl!
+      await expect(coordinator.modelControl.schedule(parent.id, taskId, status.revision, new Date(Date.now() + 100).toISOString()))
+        .rejects.toThrow(/provider retry hint/)
+      await coordinator.modelControl.schedule(parent.id, taskId, status.revision, status.waits.lead!.retryNotBefore!)
       await coordinator.close()
       const restored = new FusionCoordinator(ctx, store, coordinator.options)
       cleanups.push(async () => restored.close())
-      await vi.advanceTimersByTimeAsync(100)
+      await vi.advanceTimersByTimeAsync(1000)
       await parent.whenIdle()
       await vi.advanceTimersByTimeAsync(120_000)
       expect(adapter.requests).toHaveLength(2)
@@ -4419,6 +4423,46 @@ describe('enforced-v3 role separation', () => {
     session.snapshotEvents().filter(event => event.type === 'sandbox/mode').map(event => (event.data as { mode: string }).mode)
   const catalog = (request: { tools?: { name: string }[] }) => (request.tools ?? []).map(tool => tool.name)
 
+  it('does not spend Lead cache pings by default during a long paired handoff', async () => {
+    const clock = new ManualKeepaliveClock()
+    const cached = delegateV3().map(chunk => chunk.type === 'usage'
+      ? { ...chunk, usage: { ...chunk.usage, cacheReadTokens: 8 } } : chunk)
+    const { parent, adapter } = await setup([cached], ['hang'], { ...options, clock, auxiliaryScript: [textResponse('OK')] })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await waitForNative(() => expect(adapter.requests.map(request => request.model)).toEqual(['lead', 'worker']))
+    // Cumulative 10/30/60-minute checkpoints through the paired handoff.
+    let elapsed = 0
+    for (const checkpoint of [10, 30, 60]) {
+      clock.advance(checkpoint * 60_000 - elapsed)
+      elapsed = checkpoint * 60_000
+      await new Promise(resolve => setImmediate(resolve))
+      expect(adapter.requests.map(request => request.model), `${checkpoint} min`).toEqual(['lead', 'worker'])
+    }
+    parent.cancel({ kind: 'user' })
+    await parent.whenIdle()
+  })
+
+  it('keeps the Lead asleep during a paired rework even if the model asks for background delivery', async () => {
+    const { parent, coordinator, adapter, taskId } = await setup([
+      delegateV3(), review('rework'), toolCallResponse('feedback', 'fusion_rework', {
+        feedback: 'Correct subtraction in calc.py and verify the fix.', block: false,
+      }), acceptV3(), textResponse('Verified.'),
+    ], [edit('initial-edit'), report('first'), readCalc(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests.map(request => request.model)).toEqual(['lead', 'worker', 'worker', 'lead', 'lead', 'worker', 'worker', 'lead', 'lead'])
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
+  it('keeps the Lead asleep after a background request until the Worker delivers its report', async () => {
+    const { parent, coordinator, adapter, taskId } = await setup(
+      [delegateV3(false), acceptV3(), textResponse('Verified.')], [edit(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests.map(request => request.model)).toEqual(['lead', 'worker', 'worker', 'lead', 'lead'])
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+
   it('confines the Lead to read-only tools and a read-only session while the Sidekick keeps the user mode', async () => {
     const { parent, coordinator, adapter, ctx, taskId, workspace } = await setup([delegateV3(), acceptV3(), textResponse('Verified.')], [edit(), report()], options)
     const seen = new Map<string, string[]>()
@@ -4672,6 +4716,51 @@ describe('enforced-v3 delegation in the same step as Lead inspection', () => {
     stall('TRANSPORT')
     expect(control.leadRecover(binding, 'worker')).toBe(false)
     expect(control.waiting(binding, 'worker')?.code).toBe('TRANSPORT')
+  })
+
+  it.each([600_000, 1_800_000, 3_600_000])('honours a %i ms provider retry hint for Lead recovery and scheduled resumes', async hintMs => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const { parent, coordinator } = await setup([providerQuota(), textResponse('Recovered.')], undefined, { ...options, modelLike: true })
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Work' }] }))
+      await parent.whenIdle()
+      const control = coordinator.modelControl, binding = coordinator.bindings.read(parent.id)!.binding
+      const hint = new Date(Date.now() + hintMs).toISOString()
+      const view = readModelControl(control.store, binding)!
+      control.write({ ...view, waits: { worker: { taskId: binding.taskId, code: 'SERVER', at: new Date().toISOString(), quotaResetAt: null, retryNotBefore: hint } } })
+      // Before the hint: no recovery, no spent bound, and no schedule earlier than the hint.
+      expect(control.leadRecover(binding, 'worker')).toBe(false)
+      expect(control.waiting(binding, 'worker')?.code).toBe('SERVER')
+      expect(readModelControl(control.store, binding)!.leadRecoveries).toBeUndefined()
+      await expect(control.schedule(parent.id, binding.taskId, readModelControl(control.store, binding)!.revision,
+        new Date(Date.parse(hint) - 60_000).toISOString())).rejects.toThrow(/provider retry hint/)
+      expect(readModelControl(control.store, binding)!.schedule).toBeUndefined()
+      // At the hint the same recovery is accepted and spends the bound once.
+      vi.setSystemTime(Date.parse(hint))
+      expect(control.leadRecover(binding, 'worker')).toBe(true)
+      expect(readModelControl(control.store, binding)!.leadRecoveries).toMatchObject({ taskId: binding.taskId, count: 1 })
+    } finally { vi.useRealTimers() }
+  })
+
+  it('rejects a schedule earlier than the later of two role retry hints', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const { parent, coordinator } = await setup([providerQuota(), textResponse('Recovered.')], undefined, { ...options, modelLike: true })
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Work' }] }))
+      await parent.whenIdle()
+      const control = coordinator.modelControl, binding = coordinator.bindings.read(parent.id)!.binding
+      const leadHint = new Date(Date.now() + 600_000).toISOString(), workerHint = new Date(Date.now() + 1_800_000).toISOString()
+      const view = readModelControl(control.store, binding)!
+      control.write({ ...view, waits: {
+        lead: { taskId: binding.taskId, code: 'SERVER', at: new Date().toISOString(), quotaResetAt: null, retryNotBefore: leadHint },
+        worker: { taskId: binding.taskId, code: 'SERVER', at: new Date().toISOString(), quotaResetAt: null, retryNotBefore: workerHint },
+      } })
+      // The FIRST role hint alone would admit this time; the later one must not.
+      const revision = readModelControl(control.store, binding)!.revision
+      await expect(control.schedule(parent.id, binding.taskId, revision, leadHint)).rejects.toThrow(/provider retry hint/)
+      await control.schedule(parent.id, binding.taskId, revision, workerHint)
+      expect(readModelControl(control.store, binding)!.schedule?.dueAt).toBe(workerHint)
+    } finally { vi.useRealTimers() }
   })
 
   it('does not refuse a delegation issued alongside a read-only Lead command', async () => {
