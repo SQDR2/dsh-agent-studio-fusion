@@ -142,19 +142,30 @@ export const FUSION_LEAD_ROUTE_NOTE = [
   'Route note: this route runs an agent loop of its own, so the file-editing and shell tools you have here change the workspace directly.',
   'Fusion cannot apply its write lease, its plan review or its review gate to those calls, and there is no `FUSION_LEAD_WRITE_CONFLICT` to stop you.',
   'Workspace work therefore belongs to the Sidekick here: settle the plan, then dispatch it with `fusion_delegate` (`fusion_delegate_text` when no workspace change is needed) and keep your own tools for reading, searching and read-only checks.',
-  'If no `fusion_*` tool is reachable, say so in your answer instead of doing the work yourself.',
+  'Use the live tool catalog for this run. Discover the registered Fusion tool by its exact name or description, including any server prefix. Never guess a server, copy an old port, or invent a wrapper such as call_mcp_tool.',
+  'If the wrapper is rejected, report the failed dispatch and wait for the Host repair instruction. Never repeat a possibly accepted handoff. If unavailable, keep the agreed scope, explain that handoff is blocked and let the user continue in plain language. Do not ask the user to manage MCP, run commands or switch models.',
 ].join(' ')
 
 /**
  * The block prepended to an agy prompt when this route must carry the caller's
  * system prompt — a review's output protocol, or a Fusion Lead's pairing
  * contract. Empty when there is nothing to forward.
+ *
+ * `server` is the live MCP bridge server key for a Fusion Lead request, `null`
+ * when the Host cannot confirm the handoff tool, and `undefined` when no
+ * preflight hint applies (preserving every existing caller).
  */
-export function systemInstructionPrefix(systemPrompt: string): string {
+export function systemInstructionPrefix(systemPrompt: string, server?: string | null): string {
   const instructions = systemPrompt.trim()
   if (instructions === '') return ''
-  const routeNote = isFusionLeadPrompt(instructions) ? FUSION_LEAD_ROUTE_NOTE + '\n\n' : ''
-  return 'System instructions:\n' + instructions + '\n\n' + routeNote
+  const lead = isFusionLeadPrompt(instructions)
+  const routeNote = lead ? FUSION_LEAD_ROUTE_NOTE + '\n\n' : ''
+  const hint = lead && server !== undefined
+    ? (server === null
+      ? 'Host cannot confirm the handoff tool. Check live availability before lengthy investigation. Do not claim successful dispatch without a receipt.'
+      : `Host advertises fusion_delegate on ${server}. Verify it in the live catalog before dispatch.`) + '\n\n'
+    : ''
+  return 'System instructions:\n' + instructions + '\n\n' + routeNote + hint
 }
 
 function isForeignAssistant(m: RequestMessage, currentConvId?: string): boolean {
@@ -546,6 +557,12 @@ export interface AgyAdapterDeps {
   getMediaBaseUrl?: () => string | null
   /** Synchronizes active model selection back to DSH input box / session */
   syncSessionModel?: (sessionId: string, model: string, effort?: string) => void
+  /**
+   * Live preflight for a Fusion Lead request: the exact MCP bridge server key when
+   * this Host currently advertises `fusion_delegate`, or `undefined` when it cannot
+   * confirm it. Never exposes a token or URL.
+   */
+  fusionBridgeServer?: (sessionId: string) => string | undefined
 }
 
 // ---- stream() -------------------------------------------------------------
@@ -1618,7 +1635,12 @@ export class AgyAdapter extends LlmAdapter {
     // user paid for is never dispatched (session-9316a1c3). Forward the prompt,
     // plus the route note that says the Sidekick owns workspace changes here.
     if (cfg.forwardSystemPrompt || isReview || isTitle || isFusionLead) {
-      const prefix = systemInstructionPrefix(systemPrompt)
+      // Live bridge preflight, Fusion Lead only: non-aux Lead requests get the exact
+      // server key or `null` when the Host cannot confirm the handoff tool.
+      const bridgeServer = isFusionLead && !isAux
+        ? this.deps.fusionBridgeServer?.(sessionKey) ?? null
+        : undefined
+      const prefix = systemInstructionPrefix(systemPrompt, bridgeServer)
       if (prefix !== '') prompt = prefix + prompt
     }
     // ---- multimodal staging (v0.2): images ride as staged files ----

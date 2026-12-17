@@ -36,8 +36,12 @@ export declare const FUSION_LEAD_ROUTE_NOTE: string;
  * The block prepended to an agy prompt when this route must carry the caller's
  * system prompt — a review's output protocol, or a Fusion Lead's pairing
  * contract. Empty when there is nothing to forward.
+ *
+ * `server` is the live MCP bridge server key for a Fusion Lead request, `null`
+ * when the Host cannot confirm the handoff tool, and `undefined` when no
+ * preflight hint applies (preserving every existing caller).
  */
-export declare function systemInstructionPrefix(systemPrompt: string): string;
+export declare function systemInstructionPrefix(systemPrompt: string, server?: string | null): string;
 /**
  * Detect synthetic harness messages injected by DSH.
  *
@@ -164,6 +168,12 @@ export interface AgyAdapterDeps {
     getMediaBaseUrl?: () => string | null;
     /** Synchronizes active model selection back to DSH input box / session */
     syncSessionModel?: (sessionId: string, model: string, effort?: string) => void;
+    /**
+     * Live preflight for a Fusion Lead request: the exact MCP bridge server key when
+     * this Host currently advertises `fusion_delegate`, or `undefined` when it cannot
+     * confirm it. Never exposes a token or URL.
+     */
+    fusionBridgeServer?: (sessionId: string) => string | undefined;
 }
 /**
  * Reserved block index for pre-spawn status notices.

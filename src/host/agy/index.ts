@@ -38,7 +38,7 @@ import { resolvePrimaryCredential, findDuplicateCredentialIdentities } from './c
 import { homedir } from 'node:os'
 import { StreamJsonParser } from './parser.js'
 import { defaultMediaDir, sweepDir, type ImageRefLike } from './media.js'
-import { agyMcpConfigPath, startMcpBridge, writeMcpConfig, type McpBridge, type ToolsServiceLike } from './mcp-bridge.js'
+import { agyMcpConfigPath, mcpServerKey, startMcpBridge, writeMcpConfig, type McpBridge, type ToolsServiceLike } from './mcp-bridge.js'
 import { readJsonBody } from './read-json-body.js'
 import { fileURLToPath } from 'node:url'
 import { handleMediaRequest, handleAssetRequest, type HttpRequestLike, type HttpResponseLike } from './media-route.js'
@@ -326,6 +326,27 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
 
   const webServerPort: { current?: number } = {}
 
+  /**
+   * Live preflight for the Fusion Lead: the exact bridge server key only when this
+   * host currently has a running MCP bridge, its config still enables it, the
+   * allowlist admits `fusion_delegate`, the session's scoped agent exists, and that
+   * agent's tool schemas contain `fusion_delegate`. No config-file reads or HTTP.
+   */
+  const fusionBridgeServer = (sessionId: string): string | undefined => {
+    const bridge = bridgeState.bridge
+    const cfg = getConfig()
+    if (bridge === null || !cfg.mcpBridge) return undefined
+    const allow = cfg.mcpToolAllowlist.split(',').map(item => item.trim()).filter(Boolean)
+    if (allow.length > 0 && !allow.includes('fusion_delegate')) return undefined
+    const agents = (ctx.get('agents') as { get(id: unknown): unknown } | undefined)
+      ?? (ctx as unknown as { agents?: { get(id: unknown): unknown } }).agents
+    const agent = agents?.get(sessionId)
+    if (agent === undefined || agent === null) return undefined
+    const tools = toolsSvcRef.current as ToolsServiceLike | null
+    if (!tools || typeof tools.schemas !== 'function') return undefined
+    return tools.schemas(agent).some(tool => tool.name === 'fusion_delegate') ? mcpServerKey(bridge.port) : undefined
+  }
+
   const adapter = new AgyAdapter({
     getConfig,
     catalog,
@@ -335,6 +356,7 @@ export function installAgy(ctx: Context, entryConfig: Record<string, unknown> = 
     acquire: (signal) => semaphore.acquire(signal),
     log,
     runs,
+    fusionBridgeServer,
     getMediaBaseUrl: () => (webServerPort.current ? `http://127.0.0.1:${webServerPort.current}/plugins/agy-worker/media` : null),
     sessionCwd: (sessionId) => {
       const sessions = ctx.get('sessions') as { get(id: unknown): { header?: { cwd?: string } } | undefined } | undefined

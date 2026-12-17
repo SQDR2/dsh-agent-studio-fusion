@@ -73,8 +73,8 @@ describe('system instructions forwarded to agy', () => {
     // The two facts the Lead could not otherwise know on this route.
     expect(prefix).toContain('fusion_delegate')
     expect(prefix).toMatch(/write lease/)
-    // The note closes the loop: no reachable tool must be reported, not absorbed.
-    expect(prefix).toMatch(/If no `fusion_\*` tool is reachable, say so/)
+    // The note closes the loop: an unavailable tool must be reported, not absorbed.
+    expect(prefix).toMatch(/If unavailable, keep the agreed scope, explain that handoff is blocked/)
   })
 
   it('adds no route note to a non-Lead prompt', () => {
@@ -87,5 +87,42 @@ describe('system instructions forwarded to agy', () => {
   it('forwards nothing when the request carries no system prompt', () => {
     expect(systemInstructionPrefix('')).toBe('')
     expect(systemInstructionPrefix('   \n  ')).toBe('')
+  })
+
+  it('tells the Lead to discover the live tool and wait for a Host repair', () => {
+    const note = FUSION_LEAD_ROUTE_NOTE
+    expect(note).toContain('Discover the registered Fusion tool by its exact name or description')
+    expect(note).toContain('wait for the Host repair instruction')
+    expect(note).not.toContain('try the registered tool once')
+    // The discovery rule follows the dispatch sentence it qualifies.
+    const dispatch = note.indexOf('dispatch it with `fusion_delegate`')
+    expect(dispatch).toBeGreaterThanOrEqual(0)
+    expect(note.indexOf('Use the live tool catalog for this run.')).toBeGreaterThan(dispatch)
+  })
+
+  it('carries no instruction that contradicts the route note', () => {
+    const prefix = systemInstructionPrefix(LEAD.model)
+    expect(FUSION_LEAD_ROUTE_NOTE).toContain('Do not ask the user to manage MCP, run commands or switch models.')
+    expect(prefix).toContain('Do not silently switch models or retry indefinitely.')
+    expect(prefix).not.toContain('If no `fusion_*` tool is reachable')
+  })
+})
+
+describe('live bridge preflight hint', () => {
+  it('names the live server for a Fusion Lead request', () => {
+    const prefix = systemInstructionPrefix(LEAD.model, 'dsh-tools-51234')
+    expect(prefix).toContain('Host advertises fusion_delegate on dsh-tools-51234. Verify it in the live catalog before dispatch.')
+  })
+
+  it('warns when the Host cannot confirm the handoff tool', () => {
+    const prefix = systemInstructionPrefix(LEAD.model, null)
+    expect(prefix).toContain('Host cannot confirm the handoff tool. Check live availability before lengthy investigation. Do not claim successful dispatch without a receipt.')
+  })
+
+  it('omits the hint for non-Lead prompts and when no preflight was supplied', () => {
+    const worker = systemInstructionPrefix(WORKER.model, 'dsh-tools-51234')
+    expect(worker).not.toContain('Host advertises fusion_delegate')
+    expect(systemInstructionPrefix(LEAD.model)).not.toContain('Host advertises fusion_delegate')
+    expect(systemInstructionPrefix(LEAD.model)).not.toContain('Host cannot confirm the handoff tool')
   })
 })

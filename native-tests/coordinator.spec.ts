@@ -113,6 +113,13 @@ async function setup(script: Script, workerScript?: Script, options: {
    * the way the session's next native card does. Used to prove a replay is never refused.
    */
   bridgeReplayProbe?: boolean
+  /**
+   * Put the Lead on a bridge route (`antigravity`) and register `agy_tool` globally, the
+   * way dsh-agy-link does, while the Worker stays on the native test route. Each entry in
+   * `failures` is thrown by the next Lead step, reproducing a rejected bridge wrapper
+   * before dispatch; later steps dispatch normally.
+   */
+  bridgeLead?: { failures: (string | null)[] }
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'fusion-coordinator-'))
   const workspace = join(root, 'project')
@@ -191,11 +198,12 @@ async function setup(script: Script, workerScript?: Script, options: {
     }
   }
   const adapter = new ContextAdapter(script)
-  ctx.llm.registerAdapter(options.bridgeTransport ? ['test-native', 'antigravity'] : ['test-native'], adapter)
+  ctx.llm.registerAdapter(options.bridgeTransport || options.bridgeLead ? ['test-native', 'antigravity'] : ['test-native'], adapter)
   // Faithful to dsh-agy-link: `agy` already ran the call in its own loop, and the
   // bridge dispatches it here under a BRIDGE-LOCAL call id (`agy-mcp-N`), which is
   // not the id of any block this session's assistant message emitted.
   let bridgeSeq = 0
+  const bridgeLeadFailures = [...options.bridgeLead?.failures ?? []]
   const bridgeTool = defineTool({ name: 'agy_tool', description: 'Replays one recorded bridge tool step',
     parameters: { run: { type: 'string', required: true }, step: { type: 'number', required: true },
       tool: { type: 'string' }, input: { type: 'json' } },
@@ -205,6 +213,9 @@ async function setup(script: Script, workerScript?: Script, options: {
       // `input` is what a real bridge forwards; without it the step is a plain
       // replay, so a fixture that only asserts the ceiling stays inert.
       if (step.tool === undefined || step.input === undefined) return 'replayed bridge step'
+      // A bridge wrapper rejected before dispatch: the agy loop reports the failed step.
+      const failure = bridgeLeadFailures.shift()
+      if (failure !== undefined && failure !== null) throw new Error(failure)
       // A bridge dispatches through the release seam, exactly like the real MCP bridge:
       // 0.2.1 takes the single call and 0.2.2 derives a one-call raw batch from it.
       const result = await executeSingleTool(ctx.tools as unknown as ScopedToolService, {
@@ -220,7 +231,7 @@ async function setup(script: Script, workerScript?: Script, options: {
         arguments: { run: 'run-1', step: 1 }, signal: exec.signal, agent: exec.agent })
       return text + '\nreplay: ' + replay.content.map(block => block.type === 'text' ? block.text : '').join('')
     } })
-  const bridgeDispose = options.bridgeTransport ? ctx.tools.register(bridgeTool) : undefined
+  const bridgeDispose = options.bridgeTransport || options.bridgeLead ? ctx.tools.register(bridgeTool) : undefined
   if (bridgeDispose) cleanups.push(async () => { bridgeDispose() })
   // The Host's tool-skill plugin registers one global `skill` loader and publishes
   // the session catalog only while the calling agent resolves it; a user-invoked
@@ -246,7 +257,7 @@ async function setup(script: Script, workerScript?: Script, options: {
         ...(options.outputTokens ? { reserveOutputTokens: options.outputTokens.worker } : {}) },
     },
     ...(options.modelLike ? { interactionMode: 'model-like' } : {}),
-    ...(options.enforcedWorkflow ? { workflowPolicy: options.enforcedWorkflow === true ? 'enforced-v1' : options.enforcedWorkflow } : {}), lead: { provider: 'test-native', model: 'lead' },
+    ...(options.enforcedWorkflow ? { workflowPolicy: options.enforcedWorkflow === true ? 'enforced-v1' : options.enforcedWorkflow } : {}), lead: options.bridgeLead ? { provider: 'antigravity', model: 'lead' } : { provider: 'test-native', model: 'lead' },
     worker: options.bridgeTransport ? { provider: 'antigravity', model: 'worker' } : { provider: 'test-native', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
   const budget = options.keepalive && new NativeRequestBudget(store)
   const authorization = budget && authorizeConfiguredPair(store, [profile.lead, profile.worker], {
@@ -4770,6 +4781,157 @@ describe('enforced-v3 delegation in the same step as Lead inspection', () => {
     await parent.whenIdle()
     const results = toolResults(parent).map(result => JSON.stringify(result.message.content))
     expect(coordinator.state(taskId), results.join('\n')).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  })
+})
+
+describe('bridge Lead unknown-wrapper handoff', () => {
+  const unknownWrapper = 'agy tool call_mcp_tool failed: unknown tool: "call_mcp_tool" — check spelling'
+  const instruction = 'The bridge rejected the wrapper before dispatch. Check current task state and discover the registered Fusion tool in this run. If no handoff exists, use the registered tool once within the agreed scope. Never guess a wrapper, change models or write directly. If unavailable, explain the blocker briefly and allow plain-language continuation.'
+  const options = { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true } as const
+  // The bridged `fusion_delegate` call carries the same frozen arguments a native handoff would.
+  const delegateArgs = JSON.parse((delegateV3().find(chunk => chunk.type === 'block-end') as { block: { arguments: string } }).block.arguments) as Record<string, unknown>
+  const leadBridge = (run = 'run-1', step = 1, tool = 'fusion_delegate', input: unknown = delegateArgs) => toolCallResponse('bridge-delegate', 'agy_tool', {
+    run, step, tool, input,
+  })
+  const leadRequests = (adapter: Awaited<ReturnType<typeof setup>>['adapter']) => adapter.requests.filter(request => request.model === 'lead')
+
+  it('guards DIRECT completion after a rejected handoff and lets one local repair delegate, review and finish', async () => {
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), textResponse('I could not delegate.'),
+      leadBridge('run-2', 1), acceptV3(), textResponse('Done.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [unknownWrapper] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const results = JSON.stringify(toolResults(parent))
+    // The rejected wrapper is recorded without arguments, and the text-only answer did not complete the task.
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)).toMatchObject({ value: expect.objectContaining({ kind: 'unknown-wrapper' }) })
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)!.value).not.toHaveProperty('arguments')
+    expect(JSON.stringify(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)!.value)).not.toContain('Correct addition')
+    // The exact repair instruction is delivered once, then the Lead delegates, reviews and completes.
+    expect(adapter.requests.some(request => request.model === 'lead' && JSON.stringify(request.messages).includes(instruction))).toBe(true)
+    expect(coordinator.state(taskId), results).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    expect(store.listDocumentIds(`workflow-stop:${taskId}:bridge:blocked`)).toHaveLength(1)
+    expect(leadRequests(adapter)).toHaveLength(5)
+  })
+
+  it('keeps the marker and asks the user in plain language after the one repair is spent', async () => {
+    const { parent, coordinator, adapter, store, taskId, workspace } = await setup([
+      leadBridge(), textResponse('I could not delegate.'), textResponse('Still blocked.'),
+      textResponse('Progress: still blocked.'),
+      leadBridge('run-3', 1), acceptV3(), textResponse('Done.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [unknownWrapper] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    expect(leadRequests(adapter)).toHaveLength(3)
+    // Count the Host's injected notices, not the history echo of the same text in later requests.
+    const repairs = () => parent.session.snapshotEvents().filter(event => event.type === 'user/message'
+      && event.data.content.some(block => block.type === 'text' && block.text === instruction)).length
+    expect(repairs()).toBe(1)
+    // A progress-only question gets a plain answer: no repair, no completion.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '进度如何？' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(repairs()).toBe(1)
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'unknown-wrapper', repaired: true })
+    // A plain continuation delegates; the marker clears only once a work order exists.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    expect(repairs()).toBe(1)
+    // One Worker edit turn and its report turn: the continuation did not double the Sidekick work.
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(2)
+    expect(readFileSync(join(workspace, 'calc.py'), 'utf8')).toContain('return a + b')
+  })
+
+  it('pauses an ambiguous bridge failure without an automatic retry', async () => {
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), textResponse('I could not delegate.'), textResponse('Must not be called.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: ['agy tool call_mcp_tool failed: connection reset'] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    // One request to emit the wrapper and one for the text answer: no automatic repair request.
+    expect(leadRequests(adapter)).toHaveLength(2)
+    expect(adapter.requests.some(request => JSON.stringify(request.messages).includes(instruction))).toBe(false)
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'ambiguous' })
+  })
+
+  it('never repairs an unknown wrapper that later became ambiguous', async () => {
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), leadBridge('run-1', 2), textResponse('I could not delegate.'), textResponse('Must not be called.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [unknownWrapper, 'agy tool call_mcp_tool failed: connection reset'] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    expect(adapter.requests.some(request => JSON.stringify(request.messages).includes(instruction))).toBe(false)
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'ambiguous' })
+  })
+
+  it('answers normally when the failed bridge call is an unrelated tool error', async () => {
+    const { parent, coordinator, adapter, taskId } = await setup([
+      leadBridge('run-1', 1, 'unrelated_tool'), textResponse('I could not call that tool.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: ['unrelated bridge failure'] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId).control.mode).toBe('completed')
+    expect(adapter.requests.some(request => JSON.stringify(request.messages).includes(instruction))).toBe(false)
+  })
+
+  it('pauses a Lead whose bridged control call timed out after 3m0s without replaying it', async () => {
+    const timeout = 'agy tool call_mcp_tool failed: MCP tool call to server "dsh-tools-36347" timed out after 3m0s: context deadline exceeded'
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), textResponse('I could not delegate.'), textResponse('Must not be called.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [timeout] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    // One request for the bridge call and one for the text answer: no automatic repair or replay.
+    expect(leadRequests(adapter)).toHaveLength(2)
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'timed-out' })
+    expect(adapter.requests.some(request => JSON.stringify(request.messages).includes(instruction))).toBe(false)
+  })
+
+  it('pauses a bridged rework timeout even though a work order is current', async () => {
+    const timeout = 'agy tool call_mcp_tool failed: MCP tool call to server "dsh-tools-36347" timed out after 3m0s: context deadline exceeded'
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), review('rework'), toolCallResponse('rework', 'agy_tool', { run: 'run-2', step: 1, tool: 'fusion_rework', input: { feedback: 'Correct subtraction to addition.' } }),
+      textResponse('Must not be called.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [null, timeout] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    const state = coordinator.state(taskId)
+    // The first bridged delegate succeeded (`''` failure slot is not consumed for a real call);
+    // only the timed-out rework is recorded and pauses the task with its work order intact.
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'timed-out' })
+    expect(state.phase).not.toBe('COMPLETED')
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    expect(adapter.requests.filter(request => JSON.stringify(request.messages).includes('timed out after 3m0s')).length).toBeGreaterThan(0)
+  })
+
+  it('pauses a Lead whose fusion_wait reports no active Worker handoff and does not retry it', async () => {
+    const noActive = 'No active Worker handoff; send specific feedback before waiting again'
+    const { parent, coordinator, adapter, store, taskId } = await setup([
+      leadBridge(), review('rework'), toolCallResponse('wait', 'agy_tool', { run: 'run-2', step: 1, tool: 'fusion_wait', input: { block: false } }),
+      textResponse('The Worker is inactive; I need a decision.'),
+    ], [edit(), report()], { ...options, bridgeLead: { failures: [null, noActive] } })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(taskId).control.mode).not.toBe('completed')
+    expect(store.readDocument(`workflow-stop:${taskId}:bridge:blocked`)?.value).toMatchObject({ kind: 'worker-inactive' })
+    expect(coordinator.modelControl.waiting(binding, 'lead')?.code).toBe('WORKFLOW_INCOMPLETE')
+    const waits = adapter.requests.filter(request => JSON.stringify(request.messages).includes(noActive))
+    expect(waits).toHaveLength(1)
   })
 })
 

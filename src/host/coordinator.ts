@@ -64,7 +64,7 @@ import { readNativeEvidence } from './native-evidence.js'
 import { isRouteTransportForProvider, isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
 import type { AcpWorkerFacts } from './acp/bridge.js'
 import { isRead, READ_TOOLS } from './read-tools.js'
-import { beginPlanSubmission, EXIT_PLAN_MODE, FUSION_PLAN_TOOL, humanActivity, humanPlanMessage, invalidatePlanForHumanChange, markPlanEntered, markPlanInactive, nativePlan, planHoldsOpen, planning, readPlanState, resolveApprovedPlanForDelegation, settlePlanSubmission } from './native-plan.js'
+import { beginPlanSubmission, EXIT_PLAN_MODE, FUSION_PLAN_TOOL, humanActivity, humanPlanMessage, invalidatePlanForHumanChange, isHumanMessage, markPlanEntered, markPlanInactive, nativePlan, planHoldsOpen, planning, progressOnly, readPlanState, resolveApprovedPlanForDelegation, settlePlanSubmission } from './native-plan.js'
 import { backgroundHandoffNeedsInspection, completedToolProblem, dispatchAwaitsInspection, gatedDispatchProblem, gatedTurnStopped, staleRecoveryGate, workerSubmittedProblem } from './task-gates.js'
 import { AUTHORITY_ACTIONS, workerAuthorityProblem } from './authority.js'
 
@@ -635,6 +635,18 @@ export class FusionCoordinator {
       if (!owner || !enforcedWorkflow(owner.binding) || signal.aborted || this.#accessBlocked(agent, owner.binding, owner.role)) return
       const { binding, role } = owner, state = this.state(binding.taskId)
       let instruction: string | undefined
+      // A bridged control timeout or refused wait is sticky: pause the Lead without a repair
+      // or a repeated handoff, even while a work order or REWORK phase is still current.
+      const bridge = role === 'lead' ? this.workflow.bridgeState(binding) : undefined
+      const stickyBridge = bridge && (bridge.failure === 'timed-out' || bridge.failure === 'worker-inactive') ? bridge : undefined
+      if (role === 'lead' && stickyBridge) {
+        if (!this.modelControl.blocked(binding, role)) this.modelControl.failure(binding, role, {
+          code: 'WORKFLOW_INCOMPLETE', message: stickyBridge.failure === 'worker-inactive'
+            ? 'No active Worker handoff; the Lead must wait for a user decision'
+            : 'A bridged control call timed out; its outcome is unknown and it must not be retried automatically',
+        })
+        return
+      }
       if (role === 'lead' && state.phase === 'REVIEWING') instruction = 'The current report has not been accepted. Inspect its evidence and call fusion_review_result; failed checks cannot be accepted. Use needs-decision for a genuine missing user decision.'
       else if (role === 'lead' && adaptiveWorkflow(binding) && state.phase === 'REWORK') instruction = 'Your review requires a correction. Send the specific feedback to the same Sidekick through fusion_rework; do not end the task before the correction and its checks. If a real user decision is missing, explain it explicitly.'
       else if (role === 'worker' && state.currentWorkOrder && !this.#runtime(binding.taskId).submitted) {
@@ -646,6 +658,18 @@ export class FusionCoordinator {
         instruction = state.currentWorkOrder.mode === 'text'
           ? textReportRepair({ ...state.currentWorkOrder, briefRevision: this.#runtime(binding.taskId).briefRevision ?? 0 })
           : 'Submit the current work through fusion_submit_result with its actual status and unresolved requirements. Prose alone cannot complete this work order.'
+      }
+      else if (role === 'lead' && !state.currentWorkOrder && bridge) {
+        if (bridge.failure === 'unknown-wrapper' && !bridge.repaired && this.#bridgeRepairAllowed(binding, state, agent)) {
+          instruction = 'The bridge rejected the wrapper before dispatch. Check current task state and discover the registered Fusion tool in this run. If no handoff exists, use the registered tool once within the agreed scope. Never guess a wrapper, change models or write directly. If unavailable, explain the blocker briefly and allow plain-language continuation.'
+          this.workflow.markBridgeRepaired(binding)
+        } else {
+          // An unresolved or ambiguous bridge failure pauses without another automatic retry.
+          if (!this.modelControl.blocked(binding, role)) this.modelControl.failure(binding, role, {
+            code: 'WORKFLOW_INCOMPLETE', message: 'The bridge handoff failed without a work order; no automatic retry',
+          })
+          return
+        }
       }
       else if (role === 'lead' && !state.currentWorkOrder && this.workflow.deniedEffect(binding)) instruction = 'A requested effect was blocked and has not executed. Delegate it through fusion_delegate, or explain the blocker. This task cannot be recorded as completed by a text-only response.'
       if (!instruction) return
@@ -693,6 +717,8 @@ export class FusionCoordinator {
       if (lead && roleSeparated(binding) && planning(this.ctx, lead)) return
       // A plan awaiting approval, or approved but not yet dispatched, is not a completed task.
       if (roleSeparated(binding) && planHoldsOpen(store, binding.taskId)) return
+      // A rejected bridge handoff with no work order is not a completed task; the block must be resolved.
+      if (roleSeparated(binding) && this.workflow.bridgeBlocked(binding)) return
       if (state.lease && binding.profile.interactionMode !== 'model-like') return
       if (this.effects.pending(binding.taskId).length) return
       try {
@@ -1131,6 +1157,21 @@ export class FusionCoordinator {
   #latestUserSeq(agent: Agent): number {
     return agent.session.snapshotEvents().findLast(event => event.type === 'user/message'
       && (event.data.source === undefined || event.data.source.kind === 'user'))?.seq ?? 0
+  }
+
+  /**
+   * Whether the one bridge repair may be scheduled now: the task is running, no plan or
+   * pending/uncertain effect or model wait holds it, and the latest human message is not
+   * progress-only.
+   */
+  #bridgeRepairAllowed(binding: SessionBinding, state: TaskState, agent: Agent): boolean {
+    if (state.control.mode !== 'running' || state.control.recovering || state.control.outcomeUnknown) return false
+    if (state.control.pendingApprovalIds.length || state.control.budgetBlocked) return false
+    if (this.effects.pending(binding.taskId).length) return false
+    if (this.modelControl.waiting(binding, 'lead') || this.modelControl.waiting(binding, 'worker')) return false
+    if (planHoldsOpen(this.store, binding.taskId) || planning(this.ctx, agent)) return false
+    const latest = agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && isHumanMessage(event.data))
+    return latest === undefined || latest.type !== 'user/message' || !progressOnly(latest.data)
   }
 
   /**
