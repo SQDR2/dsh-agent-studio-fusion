@@ -99,16 +99,18 @@ export function installNativeFusionSelection(ctx: Context, input: {
     return current?.selected ? modelOfProfileId(current.profile.id) ?? FUSION_MODEL : undefined
   }
   /**
-   * Whether a recorded route is Fusion's *own* physical route for this session's frozen pair.
+   * Whether a recorded route is a stale pin Fusion left behind for this session's frozen pair.
    *
    * The pin map lives in this process, so a Host restart forgets that a recorded
-   * `gz/gpt-6.1-sol` was Fusion's pin and not the user's choice. A route that is exactly the
-   * frozen Lead or Sidekick route cannot be that choice: those are the routes Fusion itself
-   * writes, and a user leaving Fusion would pick a route the pair does not name.
+   * `gz/gpt-6.1-sol` was Fusion's pin and not the user's choice. Only when this Host has
+   * observed no live selection (`!desired.has`) is a route matching the frozen pair read as
+   * that leftover pin. A route the user just picked in the native menu is a live choice
+   * (`desired` holds it) and must drain the task even when it names the pair's own Lead or
+   * Sidekick route — `isNativeRoutePin` already filters Fusion's own appends.
    */
   const isFrozenRoute = (agent: Agent, route: PhysicalRoute | undefined): boolean => {
     const current = binding(agent)
-    if (!current?.selected || route === undefined) return false
+    if (!current?.selected || route === undefined || desired.has(agent.id)) return false
     return (['lead', 'worker'] as const).some(role => route.provider === current.profile[role]?.provider
       && route.model === current.profile[role]?.model)
   }
@@ -157,7 +159,12 @@ export function installNativeFusionSelection(ctx: Context, input: {
       // pins does not survive the process. Reading it as a user choice drained the task and
       // then blocked the next turn with "先停止当前 Fusion 任务，再切换模型。"
       // (session-7f326880, turn 3). Re-state the combo instead; the next turn records it.
-      desired.set(agent.id, { provider: FUSION_PROVIDER, model: runningCombo(agent) ?? FUSION_MODEL })
+      const combo = { provider: FUSION_PROVIDER, model: runningCombo(agent) ?? FUSION_MODEL }
+      desired.set(agent.id, combo)
+      const last = agent.session.snapshotEvents().findLast(event => event.type === 'model/selection')
+      if (!isCurrentFusionSelection(last?.type === 'model/selection' ? last.data : undefined)) {
+        agent.session.append('model/selection', combo)
+      }
       return
     }
     const transition = (async () => {

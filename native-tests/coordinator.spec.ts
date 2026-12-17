@@ -2979,6 +2979,32 @@ describe('complete native Fusion workflow', () => {
     expect(adapter.requests.at(-1)?.tools?.some(tool => tool.name.startsWith('fusion_'))).toBe(false)
   })
 
+  it.each(['lead', 'worker'] as const)('drains Fusion when the ordinary model menu picks the frozen pair %s route', async chosen => {
+    const { ctx, parent, coordinator, selectionRef, adapter } = await setup([
+      delegate(), edit(), report(), review('accept'), textResponse('Verified'), textResponse('Ordinary answer'),
+    ])
+    await coordinator.clear(parent)
+    const remove = installNativeFusionSelection(ctx, { coordinator: () => coordinator,
+      profile: model => model === FUSION_MODEL ? coordinator.options.profile : undefined, selection: () => selectionRef.current })
+    cleanups.push(async () => remove())
+    const fusion = { provider: FUSION_PROVIDER, model: FUSION_MODEL }
+    parent.session.append('model/selection', fusion)
+    selectionRef.current = fusion
+    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Fix addition and verify.' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(coordinator.bindings.read(parent.id)!.binding.taskId), JSON.stringify(toolResults(parent))).toMatchObject({ phase: 'COMPLETED' })
+    // The ordinary native menu picks one of the pair's own physical routes: a live user
+    // choice, not a stale pin, so the Fusion binding must drain before the next turn.
+    const chosenRoute = { provider: 'test-native', model: chosen }
+    parent.session.append('model/selection', chosenRoute)
+    selectionRef.current = chosenRoute
+    await waitForNative(() => expect(coordinator.bindings.read(parent.id)?.binding.selected).toBe(false))
+    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Hello' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests.at(-1)?.model, JSON.stringify(parent.session.snapshotEvents().slice(-12))).toBe(chosen)
+    expect(adapter.requests.at(-1)?.tools?.some(tool => tool.name.startsWith('fusion_'))).toBe(false)
+  })
+
   it('installs a saved default Fusion selection before the first prompt and tool assembly', async () => {
     const { ctx, parent, coordinator, selectionRef, adapter } = await setup([
       delegate(), edit(), report(), review('accept'), textResponse('Verified'),

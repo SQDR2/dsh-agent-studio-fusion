@@ -28,13 +28,13 @@ One goal: frontier-model results at a discount. The saving comes from the price 
 ## Quick start
 
 ```sh
-dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.6.0
+dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.6.1
 ```
 
 The same version from GitHub:
 
 ```sh
-dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.0
+dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.1
 ```
 
 > **Upgrading from 1.5.5? Read this first.** 1.5.5 came from a different branch, and 1.6.0 returns to the line built around the Lead/Sidekick pair, so the Foreman features are not part of 1.6.0. Finish any task that is still running and back up `$DSH_HOME/plugins/dsh-agent-studio-fusion/` before upgrading. If your workflow depends on Foreman, stay on 1.5.5 (`dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.5.5`). 1.6.0 does not read the Foreman-only settings.

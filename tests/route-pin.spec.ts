@@ -64,7 +64,8 @@ function harness() {
     agents: { get: (id: string) => id === session.id ? agent : undefined },
   }
   const dispose = installNativeFusionSelection(ctx as never, {
-    coordinator: () => coordinator as never, profile: () => undefined, selection: () => undefined,
+    coordinator: () => coordinator as never, profile: () => undefined,
+    selection: () => lastSelection() as { provider: string; model: string } | undefined,
   })
   /** One Host turn: the log records `turn/end`, then the Agent's status settles to idle. */
   const settle = (turn: number) => {
@@ -76,6 +77,11 @@ function harness() {
     ;(agent as unknown as { status: string }).status = 'running'
     emit('agent/status', { agent, status: 'running' })
   }
+  /**
+   * A selection recorded by an earlier Host process: it is in the log the new process reads
+   * as `snapshotEvents`, but no live `session/event` listener observed it being appended.
+   */
+  const seedSelection = (selection: Record<string, unknown>) => { events.push({ type: 'model/selection', data: selection }) }
   /** Drive the registered `agent/request` guard the way the Host's waterfall does. */
   const request = async () => {
     const guard = handlers.get('agent/request')?.[0]
@@ -83,7 +89,7 @@ function harness() {
     const config = { provider: 'gz', model: 'gpt-6.1-sol' }
     return guard({ agent, turn: 1, step: 1, signal: new AbortController().signal }, async () => config)
   }
-  return { agent, events, session, lastSelection, settle, startTurn, request, drained: () => drained, dispose }
+  return { agent, events, session, lastSelection, settle, startTurn, request, drained: () => drained, dispose, seedSelection }
 }
 
 const menuCombo = { provider: FUSION_PROVIDER, model: FUSION_MODEL }
@@ -140,8 +146,8 @@ describe('a pin a restarted Host no longer remembers', () => {
   const frozenLead = { provider: 'gz', model: 'gpt-6.1-sol', reasoningEffort: 'high' }
 
   it('reads the frozen pair route as Fusion, so the turn is allowed and nothing drains', async () => {
-    const { session, request, drained, lastSelection, startTurn } = harness()
-    session.append('model/selection', frozenLead)
+    const { session, request, drained, lastSelection, startTurn, seedSelection } = harness()
+    seedSelection(frozenLead)
 
     startTurn()
     await expect(request()).resolves.toBeDefined()
@@ -149,6 +155,15 @@ describe('a pin a restarted Host no longer remembers', () => {
     expect(drained()).toBe(0)
     // The combo is re-stated at the running reservation, so the menu names it again.
     expect(lastSelection()).toEqual(menuCombo)
+  })
+
+  it('drains when the live menu picks the frozen Lead or Sidekick route itself', async () => {
+    const { session, drained } = harness()
+    // A live append is the user's own choice, even when it names one of the pair's routes.
+    session.append('model/selection', frozenLead)
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    expect(drained()).toBe(1)
   })
 
   it('still drains for a model the pair does not name', async () => {

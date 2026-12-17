@@ -20,6 +20,63 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.6.1 — 2026-12-17
+
+### Picking the pair's own route in the native menu drains Fusion again
+
+- **A live model-menu choice equal to the frozen Lead or Sidekick route was read as a
+  leftover pin.** After a user selected the pair's own physical route (for example
+  `antigravity/…` as Sidekick) in the native menu, `isFrozenRoute` in
+  `native-selection.ts` treated it as Fusion's own stale pin: the Fusion binding was not
+  cleared, and the next turn was refused because the previous task was still unfinished
+  (session sequence 1104 Fusion → 1105 explicit pair route → 1107 Fusion → 1108 new Lead,
+  then turn 9 blocked by the previous order). The stale-pin fallback now applies only when
+  no live selection was observed (`!desired.has(agent.id)`); Fusion's own appends are
+  already filtered by `isNativeRoutePin`. A live user choice drains the task through the
+  existing `coordinator.clear` path, and the next request goes to the chosen route without
+  Fusion tools.
+- **The restarted-Host pin path still re-states the combo.** When no live choice exists
+  and the newest recorded selection is the frozen pair route, the combo is written back as
+  `model/selection` if it is not already the newest, so the model menu names the combo
+  again.
+
+### A failed bridged handoff pauses the Lead instead of being retried
+
+- **An ambiguous bridged control call is sticky.** A bridged `fusion_delegate`,
+  `fusion_delegate_text`, `fusion_rework` or `fusion_wait` call that fails with the MCP
+  bridge timeout (`MCP tool call to server "…" timed out after 3m0s: context deadline
+  exceeded`) is recorded as `timed-out` and pauses the Lead with `WORKFLOW_INCOMPLETE` —
+  no repair instruction and no replay, even while a work order or `REWORK` phase is
+  current.
+- **`fusion_wait` with no active Worker handoff pauses the Lead.** The refusal
+  `No active Worker handoff; send specific feedback before waiting again` is recorded as
+  `worker-inactive` (matched on the result text, because the Host records it without the
+  error flag) and pauses the Lead without repeated waits.
+- **Only the exact unknown-wrapper rejection gets one Host repair.** The original
+  `unknown tool: "call_mcp_tool"` rejection still allows a single Host repair instruction
+  with its existing guards (no pending effect, approval, model wait, plan hold, or
+  progress-only message); any other failed delegation is `ambiguous` and pauses. A later
+  uncertain error upgrades an unresolved unknown-wrapper to ambiguous and never
+  downgrades; a rejected handoff with no work order is never auto-completed.
+- **A settled Worker report no longer sends the Lead back to `fusion_wait`.** The
+  settlement notice now says the report is already persisted, points at
+  `fusion_review_result` / `fusion_read_state`, and tells the Lead not to call
+  `fusion_wait` for an ended Worker.
+- **The Antigravity Lead prompt and preflight hint match.** The route note tells the Lead
+  to discover the live Fusion tool, report a rejected wrapper and wait for the Host repair
+  instruction, and never repeat a possibly accepted handoff; a live preflight hint names
+  the bridge server only when the Host currently advertises `fusion_delegate` for that
+  session, and stays silent otherwise.
+
+Validated: `pnpm typecheck`; focused host suite for the bridge Lead guards (8 cases,
+including the 3m0s timeout, rework timeout and `No active Worker handoff`); the new
+parameterized native-menu regression for the pair Lead and Worker routes (red on the
+previous source, green after the fix); `tests/route-pin.spec.ts` and
+`tests/catalog-modalities.spec.ts` (13 passed); `tests/worker-terminal.spec.ts` and
+`tests/agy-lead-forwarding.spec.ts` (28 passed); `pnpm build` after the selection fix.
+Not claimed: any live provider call, a live agy bridge run, or an end-to-end replay of the
+reported session.
+
 ## 1.6.0 — 2026-12-16
 
 ### The Lead/Sidekick line is the release again

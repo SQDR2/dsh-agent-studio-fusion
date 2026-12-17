@@ -29,13 +29,13 @@
 ## 快速开始
 
 ```sh
-dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.6.0
+dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.6.1
 ```
 
 从 GitHub 装同一个版本：
 
 ```sh
-dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.0
+dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.1
 ```
 
 > **从 1.5.5 升级上来的先看这一段。** 1.5.5 来自另一条分支，1.6.0 回到以 Lead/Sidekick 为主体的这条线：Foreman 相关的功能不在 1.6.0 里。升级前先把在跑的任务做完，并备份 `$DSH_HOME/plugins/dsh-agent-studio-fusion/`。如果你的流程依赖 Foreman，请继续用 1.5.5（`dsh plugin --profile web add @sqdr2/dsh-agent-studio-fusion@1.5.5`）。1.6.0 不读取 Foreman 专用的设置项。
