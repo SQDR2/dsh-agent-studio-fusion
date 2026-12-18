@@ -45,6 +45,7 @@ interface ProbeEnv { ctx: Context; store: SqliteFusionStore; taskId: string | un
 /** Phase 0 characterization. No real model, shell, user profile, files or UI channel. */
 async function run(fusion: boolean, script: ConstructorParameters<typeof MockAdapter>[0], answers: readonly ReviewAnswer[] = ['feedback', 'approve'], startInPlan = true,
   options: {
+    implementation?: (text: string) => string
     duringReview?: (agent: Agent, env: ProbeEnv) => void
     betweenTurns?: (ctx: Context, agent: Agent) => void
     probe?: (env: ProbeEnv) => void
@@ -101,6 +102,11 @@ async function run(fusion: boolean, script: ConstructorParameters<typeof MockAda
         lead: current, worker: { provider: 'fixture', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
       coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'), workerTools: ['write'],
         authorizeRequest: () => {}, reserveRequest: () => {} })
+      if (options.implementation) ctx.on('session/event', (_, event) => {
+        if (String(event.type) !== 'plugin:dsh-agent-studio-fusion/plan') return
+        const data = event.data as unknown as { text: string }
+        queueMicrotask(() => coordinator!.implementationReviews.decide({ ...data, decision: options.implementation!(data.text) }))
+      })
       await coordinator.select(agent)
       taskId = coordinator.bindings.read(agent.id)?.binding.taskId
     }
@@ -165,7 +171,7 @@ it('Fusion v3: the Lead enters native Plan from a normal conversation without a 
   expect(p.active).toBe(false)
 })
 
-it('Fusion v3: three feedback rounds then approval; production delegate refuses with explicit needs-decision and retains approval', async () => {
+it('Fusion v3: native approval alone cannot dispatch when the implementation card is cancelled', async () => {
   let artifactText = ''
   const p = await run(true, [
     review(1), review(2), review(3), review(4),
@@ -176,6 +182,7 @@ it('Fusion v3: three feedback rounds then approval; production delegate refuses 
     textResponse('done'),
   ], ['feedback', 'feedback', 'feedback', 'approve'], true, {
     prompt: 'Implement the synthetic project.',
+    implementation: text => { expect(text).toContain('# Plan v4'); return 'cancel' },
     probe: ({ store, taskId }) => {
       const state = taskId ? readPlanState(store, taskId) : undefined
       artifactText = state?.approved ? Buffer.from(store.readArtifact(taskId!, state.approved.planArtifactId)).toString('utf8') : ''
@@ -193,7 +200,7 @@ it('Fusion v3: three feedback rounds then approval; production delegate refuses 
   expect(p.writes).toBe(0)
   // A structured decision, not a provider-like tool failure.
   const decision = JSON.parse(p.results.at(-1)!.content.filter(block => block.type === 'text').map(block => block.text).join('')) as { status: string; reasonCode: string }
-  expect(decision).toMatchObject({ status: 'needs-decision', reasonCode: 'approved-plan-needs-goal-support' })
+  expect(decision).toMatchObject({ status: 'cancelled', workerStarted: false })
 })
 
 it('Fusion v3: approval survives turn/end without auto-completing the task', async () => {
@@ -428,4 +435,21 @@ it('Fusion v3: a persisted approval transfers once into a host-created child goa
   expect(p.models.filter(model => model === 'worker')).toHaveLength(2)
   expect(p.writes).toBe(0)
   expect(p.plan?.approved?.consumedByOperationId).toBe('plan-op')
+})
+
+it('binds the reviewed native document and actual handoff only after independent execution approval', async () => {
+  let displayed = ''
+  const p = await run(true, [review(1), toolCallResponse('delegate', 'fusion_delegate', {
+    goal: 'Update synthetic project', brief: 'Update the synthetic project and submit the candidate.',
+    constraints: [], requirements: ['synthetic project'], allowedPaths: ['example.txt'], checks: [],
+  }), toolCallResponse('submit', 'fusion_submit_result', { status: 'blocked', summary: 'No changes attempted.', unresolved: ['Dry run'] }),
+  textResponse('Waiting for input.')], ['approve'], true, {
+    prompt: 'Implement the synthetic project.', goals: true,
+    implementation: text => { displayed = text; return 'approve' },
+  })
+  expect(displayed).toContain('# Plan v1')
+  expect(displayed).toContain('example.txt')
+  expect(p.plan?.approved?.consumedByOperationId).toBeTruthy()
+  expect(p.models, JSON.stringify(p.results)).toContain('worker')
+  expect(p.plan?.approved?.consumedByOrderId).toBe(p.state?.currentWorkOrder?.id)
 })

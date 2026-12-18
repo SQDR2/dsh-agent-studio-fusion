@@ -1,33 +1,25 @@
 import * as sessionApi from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { randomUUID } from 'node:crypto'
 import type { WorkOrder } from '../contracts.js'
 import { digestOf } from '../digest.js'
-import { FUSION_SOURCE_KIND } from '../message-source.js'
+import { BindingRepository } from './bindings.js'
+import { isHumanMessage } from './native-plan.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 
 const implementationPlanKey = (order: WorkOrder) => `implementation-plan:${order.taskId}:${order.id}`
 
-/** A visible plan is task data. It never grants permission or consumes a Plan-mode approval. */
-export function publishImplementationPlan(store: SqliteFusionStore, agent: Agent, order: WorkOrder, brief: string, goals: boolean) {
+function implementationText(order: WorkOrder, brief: string) {
   if (!order.goal.trim() || !brief.trim()) throw new Error('Provide a nonempty implementation goal and plan before delegation')
   const zh = /[\u3400-\u9fff]/u.test(order.goal + brief)
-  const text = [order.goal.trim(), brief.trim(),
+  return [order.goal.trim(), brief.trim(),
     ...(order.constraints.length ? [zh ? '要求与约束' : 'Requirements and constraints', ...order.constraints.map(item => `• ${item.text}`)] : []),
     `${zh ? '修改范围' : 'Scope'}: ${order.allowedPaths.join(', ')}`,
+    `${zh ? '授权操作' : 'Granted actions'}: ${order.authority?.join(', ') || (zh ? '无' : 'none')}`,
+    `${zh ? '保留后台进程' : 'Keep background runtime'}: ${order.preserveRuntime ? (zh ? '是' : 'yes') : (zh ? '否' : 'no')}`,
     zh ? '验收' : 'Acceptance', ...order.acceptance.map(check => `• ${check.description}`),
     zh ? '• Sidekick 提交报告，Lead 审查结果。' : '• Sidekick submits a report for Lead review.',
   ].join('\n').trim()
-  const summary = zh ? 'Lead 实施计划' : 'Lead implementation plan'
-  const fallback = zh ? '宿主未提供 Goal 服务，使用普通工单。' : 'Host Goal service unavailable. Using a regular work order.'
-  const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary },
-    content: [{ type: 'text', text: goals ? text : `${text}\n\n${fallback}` }] })
-  store.writeDocument(implementationPlanKey(order), 0, { operationId: order.operationId, digest: digestOf(text), text })
-  // V4 log-only records avoid inserting a synthetic user message between
-  // the assistant tool call and its result. Older hosts use a plugin notice.
-  const append = (sessionApi as unknown as { appendPluginRecord?: (session: Agent['session'], type: string, data: unknown) => void }).appendPluginRecord
-  if (append) append(agent.session, 'plugin:dsh-agent-studio-fusion/plan', { id: order.id, text, goals })
-  else agent.session.append('user/message', message, { surfaceOp: 'append' })
 }
 
 export function readImplementationPlan(store: SqliteFusionStore, order: WorkOrder): string | undefined {
@@ -38,4 +30,125 @@ export function readImplementationPlan(store: SqliteFusionStore, order: WorkOrde
     throw new Error('Implementation plan does not match the active work order')
   }
   return plan.text
+}
+
+type Decision = { status: 'approved' | 'feedback' | 'cancelled' | 'expired'; feedback?: string }
+type ReviewStatus = { status: 'pending' | Decision['status'] }
+interface Identity { id: string; sessionId: string; taskId: string; revision: number; digest: string }
+interface Pending extends Identity {
+  valid(): boolean
+  finish(result: Decision): ReviewStatus
+}
+const expired = { status: 'expired' } as const
+const reviewKey = (taskId: string, id: string) => `implementation-review:${taskId}:${id}`
+const revisionKey = (taskId: string) => `implementation-revision:${taskId}`
+const appendPlan = (sessionApi as unknown as {
+  appendPluginRecord?: (session: Agent['session'], type: string, data: unknown) => void
+}).appendPluginRecord
+
+function humanSeq(agent: Agent): number | undefined {
+  if (agent.inbox.nextStep.some(isHumanMessage) || agent.inbox.nextTurn.some(isHumanMessage)) return undefined
+  return agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && isHumanMessage(event.data)
+    || event.type === 'agent/inbox/spliced' && event.data.inserted.some(isHumanMessage))?.seq
+}
+
+/** Only a live review owns a continuation. Historical receipts are display-only. */
+export class ImplementationReviews {
+  readonly #pending = new Map<string, Pending>()
+  #closed = false
+  constructor(private readonly store: SqliteFusionStore) {}
+
+  async review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment = false): Promise<Decision> {
+    if (this.#closed || signal.aborted || !appendPlan || agent.session.header.parentSession) return expired
+    const { taskId } = order, sessionId = String(agent.id), id = randomUUID()
+    const binding = new BindingRepository(this.store), selection = binding.read(sessionId)
+    const userSeq = humanSeq(agent), initial = this.store.load(taskId)
+    if (!selection?.binding.selected || selection.binding.taskId !== taskId || userSeq === undefined || !initial
+      || initial.parent !== sessionId || initial.profileDigest !== selection.binding.profile.digest) return expired
+    if ([...this.#pending.values()].some(item => item.sessionId === sessionId)) return expired
+    const text = implementationText(order, brief)
+    const previous = this.store.readDocument(revisionKey(taskId))?.revision ?? 0
+    const revision = previous + 1
+    const fingerprint = () => digestOf({ sessionId, taskId, id, revision, order, goals, text, amendment, userSeq })
+    const identity = { sessionId, taskId, id, revision, digest: fingerprint() }
+    const valid = () => {
+      try {
+        if (this.#closed || signal.aborted || agent.status !== 'running' || agent.ctx.agents.get(agent.id) !== agent
+          || agent.session.id !== sessionId || humanSeq(agent) !== userSeq || fingerprint() !== identity.digest) return false
+        const state = this.store.load(taskId)
+        return state?.seq === initial.seq && state.control.mode === 'running' && !state.control.recovering
+          && !state.control.budgetBlocked && !state.control.outcomeUnknown && !state.control.pendingApprovalIds.length
+          && binding.read(sessionId)?.revision === selection.revision
+          && this.store.readDocument(revisionKey(taskId))?.revision === revision
+      } catch { return false }
+    }
+    // The head revision also revokes an older waiter in another Host instance.
+    this.store.writeDocument(revisionKey(taskId), previous, identity)
+    if (!valid()) return expired
+    return new Promise<Decision>(resolve => {
+      const dispose: (() => void)[] = []
+      const finish = (result: Decision): ReviewStatus => {
+        if (!this.#pending.delete(id)) return expired
+        for (const remove of dispose) {
+          try { remove() } catch { result = expired }
+        }
+        try {
+          const writes: { id: string; expectedRevision: number; value: unknown }[] = [
+            { id: reviewKey(taskId, id), expectedRevision: 0, value: { ...identity, status: result.status } },
+          ]
+          if (result.status === 'approved' && !amendment) {
+            writes.push({ id: implementationPlanKey(order), expectedRevision: 0,
+              value: { operationId: order.operationId, digest: digestOf(text), text } })
+          }
+          this.store.writeDocuments(writes, result.status === 'expired' ? () => !!this.store.load(taskId) : valid)
+        } catch { result = expired }
+        resolve(result)
+        return { status: result.status }
+      }
+      const invalidate = () => finish(expired)
+      this.#pending.set(id, { ...identity, valid, finish })
+      try {
+        signal.addEventListener('abort', invalidate, { once: true })
+        dispose.push(() => signal.removeEventListener('abort', invalidate))
+        dispose.push(agent.ctx.on('agent/disposed', event => { if (event.agent === agent) invalidate() }))
+        dispose.push(agent.ctx.on('agent/status', event => { if (event.agent === agent && event.status === 'idle') invalidate() }))
+        dispose.push(agent.ctx.on('agent/inbox/inserted', event => {
+          if (event.agent === agent && isHumanMessage(event.message)) invalidate()
+        }))
+        dispose.push(agent.ctx.on('session/event', (session, event) => {
+          if (session === agent.session && (event.type === 'turn/end' || event.type === 'user/message' && isHumanMessage(event.data))) invalidate()
+        }))
+        appendPlan(agent.session, 'plugin:dsh-agent-studio-fusion/plan', { ...identity, text, goals, amendment })
+      } catch { invalidate() }
+    })
+  }
+
+  status(sessionId: string, taskId: string, id: string): ReviewStatus {
+    if (!sessionId || !taskId || !id) return expired
+    const pending = this.#pending.get(id)
+    if (pending) {
+      if (pending.sessionId !== sessionId || pending.taskId !== taskId) return expired
+      return pending.valid() ? { status: 'pending' } : pending.finish(expired)
+    }
+    const record = this.store.readDocument(reviewKey(taskId, id))?.value as (Identity & Decision) | undefined
+    return record?.sessionId === sessionId && record.taskId === taskId && record.id === id ? { status: record.status } : expired
+  }
+
+  decide(body: Record<string, unknown>): ReviewStatus {
+    const pending = typeof body.id === 'string' && this.#pending.get(body.id)
+    if (!pending || pending.sessionId !== body.sessionId || pending.taskId !== body.taskId
+      || pending.revision !== body.revision || pending.digest !== body.digest) return expired
+    if (!pending.valid()) return pending.finish(expired)
+    if (body.decision === 'cancel') return pending.finish({ status: 'cancelled' })
+    if (body.decision === 'approve') return pending.finish({ status: 'approved' })
+    if (body.decision === 'feedback' && typeof body.feedback === 'string' && body.feedback.trim()) {
+      return pending.finish({ status: 'feedback', feedback: body.feedback.trim() })
+    }
+    throw new Error('Invalid implementation review decision or missing feedback')
+  }
+
+  close(): void {
+    this.#closed = true
+    for (const pending of this.#pending.values()) pending.finish(expired)
+  }
 }

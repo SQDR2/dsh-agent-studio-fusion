@@ -7,7 +7,7 @@ import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { bi } from '../bilingual.js'
 import { FUSION_SOURCE_KIND } from '../message-source.js'
 import { NativeWorkerGoal, nativeWorkerGoals } from './native-worker-goal.js'
-import { publishImplementationPlan } from './implementation-plan.js'
+import { ImplementationReviews } from './implementation-plan.js'
 import { NativeWorkerNotices } from './native-worker-notices.js'
 import { SessionId as NativeSessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -66,7 +66,7 @@ import { readNativeEvidence } from './native-evidence.js'
 import { isRouteTransportForProvider, isRouteTransportName, registeredRouteTransport, routeTransportName, withRouteTransport } from './route-transport.js'
 import type { AcpWorkerFacts } from './acp/bridge.js'
 import { isRead, READ_TOOLS } from './read-tools.js'
-import { beginPlanSubmission, EXIT_PLAN_MODE, FUSION_PLAN_TOOL, humanActivity, humanPlanMessage, invalidatePlanForHumanChange, isHumanMessage, markPlanEntered, markPlanInactive, nativePlan, planHoldsOpen, planning, progressOnly, readPlanState, resolveApprovedPlanForDelegation, settlePlanSubmission } from './native-plan.js'
+import { consumeApprovedPlan, beginPlanSubmission, EXIT_PLAN_MODE, FUSION_PLAN_TOOL, humanActivity, humanPlanMessage, invalidatePlanForHumanChange, isHumanMessage, markPlanEntered, markPlanInactive, nativePlan, planHoldsOpen, planning, progressOnly, readPlanState, resolveApprovedPlanForDelegation, settlePlanSubmission } from './native-plan.js'
 import { backgroundHandoffNeedsInspection, completedToolProblem, dispatchAwaitsInspection, gatedDispatchProblem, gatedTurnStopped, staleRecoveryGate, workerSubmittedProblem } from './task-gates.js'
 import { AUTHORITY_ACTIONS, workerAuthorityProblem } from './authority.js'
 
@@ -109,6 +109,7 @@ export interface CoordinatorOptions {
   withAuthenticatedBridgeCall?<T>(input: { agent: Agent; callId: string; name: string; arguments: unknown }, run: () => Promise<T>): Promise<T>
 }
 interface RuntimeRecord {
+  reviewedUserSeq?: number
   schemaVersion: 1
   taskId: TaskId
   root: string
@@ -382,6 +383,8 @@ export class FusionCoordinator {
   readonly #auxiliary = new NativeAuxiliaryRequests()
   readonly #dispose: (() => void)[] = []
   readonly #nestedChecks = new Map<string, { agent: Agent; parent: symbol }>()
+  readonly implementationReviews: ImplementationReviews
+  readonly #planStop = new Map<TaskId, { seq: number; status: string }>()
   readonly #workerGoal: NativeWorkerGoal
   readonly #reviewRequests = new Map<string, { turn: number; step: number; ticket: ReviewTicket }>()
   /**
@@ -426,6 +429,7 @@ export class FusionCoordinator {
     this.leases = new WorkspaceWriteLease(options.leaseRoot)
     this.taskContext = new NativeTaskContext(store, id => ctx.agents.get(NativeSessionId(id)))
     this.onDemand = new NativeOnDemandContext(store, this.taskContext)
+    this.implementationReviews = new ImplementationReviews(store)
     this.#workerGoal = new NativeWorkerGoal(ctx, store)
     const notices = new NativeWorkerNotices(store)
     this.scopes = new NativeFusionScopes({
@@ -451,6 +455,8 @@ export class FusionCoordinator {
           if (roleSeparated(binding)) this.#workerGoal.beforeStep(agent, binding, this.state(binding.taskId), this.#runtime(binding.taskId).briefRevision ?? 0)
           return
         }
+        const stop = this.#planStop.get(binding.taskId)
+        if (stop && humanActivity(agent).seq > stop.seq) this.#planStop.delete(binding.taskId)
         notices.projectHistory(agent, binding)
         this.#acknowledgeUserRetry(agent, binding.taskId)
         if (roleSeparated(binding)) {
@@ -667,6 +673,7 @@ export class FusionCoordinator {
       const owner = this.owner(agent)
       if (!owner || !enforcedWorkflow(owner.binding) || signal.aborted || this.#accessBlocked(agent, owner.binding, owner.role)) return
       const { binding, role } = owner, state = this.state(binding.taskId)
+      if (role === 'lead' && this.#planStop.has(binding.taskId)) return
       let instruction: string | undefined
       // A bridged control timeout or refused wait is sticky: pause the Lead without a repair
       // or a repeated handoff, even while a work order or REWORK phase is still current.
@@ -763,6 +770,7 @@ export class FusionCoordinator {
         }
         return
       }
+      if (this.#planStop.has(binding.taskId)) return
       if (state.currentWorkOrder || state.control.mode !== 'running' || this.modelControl.blocked(binding, 'lead')) return
       const lead = ctx.agents.get(NativeSessionId(session.id))
       if (lead && roleSeparated(binding) && planning(this.ctx, lead)) return
@@ -1617,7 +1625,7 @@ export class FusionCoordinator {
       return 'Plan mode ended without an approved plan. Re-enter planning with fusion_plan and submit the complete plan through exit_plan_mode for explicit user approval before any implementation, exploration, rework, takeover or direct write.'
     }
     if (exec.name === 'fusion_delegate') return undefined
-    return 'An approved plan is retained, but this Host exposes no delegated plan-approval contract to dispatch it; text, exploration, rework, takeover and direct writes remain unavailable.'
+    return 'Use fusion_delegate to request separate execution confirmation for this plan. Other effects remain unavailable.'
   }
 
   /**
@@ -1706,6 +1714,10 @@ export class FusionCoordinator {
       return blocked
     }
     if (role === 'lead' && roleSeparated(binding) && !replayed) {
+      const stop = this.#planStop.get(binding.taskId)
+      if (stop && !isRead(exec) && !readOnly && !(stop.status === 'feedback' && ['fusion_delegate', 'fusion_rework'].includes(exec.name))) {
+        return 'Implementation plan was not approved. Stop until the user provides new instructions.'
+      }
       const planActive = planning(this.ctx, exec.agent)
       if (planActive) {
         if (exec.name === EXIT_PLAN_MODE) return undefined
@@ -2210,6 +2222,29 @@ export class FusionCoordinator {
     throw new Error(`Acceptance commands use programs this host's check shell cannot find: ${hints.join('; ')}. Checks and the Worker run in the same non-interactive shell with the Host's PATH (a desktop app started from the Dock gets only the system PATH). Retry fusion_delegate with commands that exist here, using the absolute path shown when one is installed off PATH, and tell the Worker to use the same path.`)
   }
 
+  /** Only this suspended invocation can use the decision. Never replay a tool from a UI request. */
+  async #reviewImplementation(agent: Agent, binding: SessionBinding, order: WorkOrder, brief: string,
+    checks: readonly CheckDefinition[], exec: ToolRunContext, amendment = false): Promise<string | undefined> {
+    const task = binding.taskId, seq = humanActivity(agent).seq
+    const stop = this.#planStop.get(task)
+    if (stop && stop.status !== 'feedback' && seq <= stop.seq) throw new Error('Wait for new user instructions after a cancelled or expired plan.')
+    const visible = { ...order, acceptance: checks.map(check => ({ id: check.id, mandatory: true,
+      verificationKind: check.kind, description: [check.description === check.command ? '' : check.description,
+        check.command, check.baseline, check.parser].filter(Boolean).join(' · ') })) }
+    const result = await this.implementationReviews.review(agent, visible, brief, !!nativeWorkerGoals(this.ctx), exec.signal, amendment)
+    exec.signal.throwIfAborted()
+    if (result.status !== 'approved') {
+      this.#planStop.set(task, { seq, status: result.status })
+      return JSON.stringify({ status: result.status, workerStarted: false, feedback: result.feedback,
+        next: result.status === 'feedback' ? `Revise the plan using the user's feedback and submit a new version via ${amendment ? 'fusion_rework' : 'fusion_delegate'}. Do not repeat the full plan in chat.`
+          : 'Do not start or retry implementation. Acknowledge this decision and wait for fresh user instructions.' })
+    }
+    this.#planStop.delete(task)
+    if (this.#binding(agent, 'lead').taskId !== task || planning(this.ctx, agent) || humanActivity(agent).seq !== seq) {
+      throw new Error('The task changed during plan review. Submit a fresh plan.')
+    }
+  }
+
   async delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode: 'explore' | 'implement' | 'text' = 'implement'): Promise<string> {
     const binding = await this.#readyBinding(agent, 'lead', exec.signal)
     if (roleSeparated(binding) && planning(this.ctx, agent)) throw new Error('Finish native plan review before delegation')
@@ -2222,17 +2257,9 @@ export class FusionCoordinator {
     const approvedPlan = roleSeparated(binding) && mode === 'implement'
       ? resolveApprovedPlanForDelegation(this.store, binding.taskId, humanActivity(agent))
       : undefined
-    // The Host's goal service can create a child goal, but it has no delegated
-    // plan-approval contract: no way to bind this receipt, scope and budget to
-    // the child before its first effect. Refuse before any preflight or write,
-    // as a structured decision, and retain the unconsumed approval.
-    if (approvedPlan) {
-      return JSON.stringify({ status: 'needs-decision', reasonCode: 'approved-plan-needs-goal-support',
-        revision: approvedPlan.receipt.revision, digest: approvedPlan.receipt.digest, callId: approvedPlan.receipt.callId,
-        workerRunning: false, fallbackStarted: false, approvalRetained: true,
-        reason: 'The plan is approved, but this Host exposes no delegated plan-approval contract, so an approved plan cannot authorize a Sidekick work order. No ordinary Worker fallback was started and the approval is retained.',
-        next: 'Explain that automatic Sidekick Goal execution is unavailable, show the approved plan, and ask the user to decide how to continue (for example run the plan without Fusion automation, or land Host support for a delegated approval contract).' })
-    }
+    // Native plan review approves a document only. The independent execution
+    // card below must cover both that document and the actual handoff.
+    if (approvedPlan) args = { ...args, brief: `${approvedPlan.planText}\n\n${args.brief}` }
     // A model-selected background return immediately buys another Lead generation.
     // In the paired workflow the Host waits instead, still yielding to real steering.
     const background = args.block === false && !roleSeparated(binding)
@@ -2302,6 +2329,12 @@ export class FusionCoordinator {
     }
     let checks = mode === 'explore' || mode === 'text' ? [] : freezeChecks(order, base.root, args.checks)
     if (checks.length) await this.#preflightPrograms(base.root, args.checks)
+    const activity = humanActivity(agent)
+    if (mode === 'implement' && roleSeparated(binding)) {
+      const stopped = await this.#reviewImplementation(agent, binding, order, args.brief, args.checks, exec)
+      if (stopped) return stopped
+      if (snapshotWorkspace(base.root).id !== base.id) throw new Error('Workspace changed during review. Inspect it and submit a fresh plan.')
+    }
     // Pre-existing failures are measured on the untouched workspace and frozen into the plans.
     if (checks.some(check => check.definition.baseline)) checks = await this.#baseline(agent, binding, base.root, order, checks, exec, directHandoff)
     order.acceptance = checks.map(check => ({ id: check.definition.id, description: check.definition.description,
@@ -2330,7 +2363,8 @@ export class FusionCoordinator {
     } else if (priorChild || resident) throw new Error('New Worker identity is already in use')
     if (mode === 'implement' && roleSeparated(binding)) {
       exec.signal.throwIfAborted()
-      publishImplementationPlan(this.store, agent, order, args.brief, !!nativeWorkerGoals(this.ctx))
+      if (this.#binding(agent, 'lead').taskId !== binding.taskId || digestOf(activity) !== digestOf(humanActivity(agent))
+        || planning(this.ctx, agent) || (!approvedPlan && planHoldsOpen(this.store, binding.taskId))) throw new Error('Plan scope changed before dispatch. Review again.')
     }
     const changeBase = mode === 'implement' ? captureChangeBase(this.store, binding.taskId, base, allowedPaths) : undefined
     // A direct preparation step may become delegated work without completing
@@ -2344,6 +2378,10 @@ export class FusionCoordinator {
       }
       this.#release(binding.taskId)
     }
+    if (approvedPlan) {
+      const { callId, revision, digest } = approvedPlan.receipt
+      consumeApprovedPlan(this.store, binding.taskId, callId, order.operationId, order.id, humanActivity(agent), revision, digest)
+    }
     this.append(binding.taskId, 'intent/chosen', { intent: 'DELEGATE' })
     // C: a text order claims "no workspace", but a bridge route still edits one
     // from inside its own loop, so record the workspace as the order began and
@@ -2351,7 +2389,7 @@ export class FusionCoordinator {
     // route not to write at all; when it did, the check is a second, independent
     // witness and a violation means the route ignored `--mode plan`.
     const auditWorkspace = mode === 'text' ? this.#workspaceAtOrderStart(agent) : undefined
-    this.#saveRuntime({ schemaVersion: 1, taskId: binding.taskId, root: base.root, base, changeBase, checks, reworkRounds: 0, continuationRounds: 0, briefRevision: 0, background,
+    this.#saveRuntime({ schemaVersion: 1, taskId: binding.taskId, root: base.root, base, changeBase, checks, reviewedUserSeq: activity.seq, reworkRounds: 0, continuationRounds: 0, briefRevision: 0, background,
       ...(auditWorkspace === undefined ? {} : { workspace: { mode: this.#capsTextOrder(binding) ? 'read-only' as const : 'unverified' as const, start: auditWorkspace } }) })
     const shownOrder = binding.profile.interactionMode === 'model-like' ? { ...order, policy: { mode: 'native', constraints: 'Native permissions, single writer, explicit check timeouts; no task request or rework cap' } } : order
     // v3: the Sidekick sees the user's own words, not only the Lead's paraphrase (study 2026-09-24:
@@ -2543,6 +2581,19 @@ export class FusionCoordinator {
     const continuationRounds = runtime.continuationRounds ?? 0
     if (binding.profile.interactionMode !== 'model-like' && feedbackKind === 'rework' && runtime.reworkRounds >= state.currentWorkOrder.policy.maxReworkRounds) throw new Error('Rework limit reached; request a user decision')
     if (binding.profile.interactionMode !== 'model-like' && feedbackKind === 'continuation' && continuationRounds >= state.currentWorkOrder.policy.maxWorkerSteps) throw new Error('Continuation limit reached; request a user decision')
+    if (roleSeparated(binding) && state.currentWorkOrder.mode === 'implement') {
+      const order = state.currentWorkOrder
+      const added = (addAllowedPaths ?? []).map(path => grantOf(path)).filter(path => !order.allowedPaths.includes(path))
+      const changedRequest = humanActivity(agent).seq > (runtime.reviewedUserSeq ?? order.constraints.find(c => c.provenance === 'user')?.source.eventSeq ?? Infinity)
+      if (added.length || checks || changedRequest || this.#planStop.get(binding.taskId)?.status === 'feedback') {
+        const stopped = await this.#reviewImplementation(agent, binding, { ...order, allowedPaths: [...order.allowedPaths, ...added] },
+          feedback, checks ?? runtime.checks.map(c => c.definition), exec, true)
+        if (stopped) return stopped
+        if (this.state(binding.taskId).seq !== state.seq) throw new Error('Worker state changed during review. Inspect the report before rework.')
+        this.#saveRuntime({ ...this.#runtime(binding.taskId), reviewedUserSeq: humanActivity(agent).seq })
+        runtime = this.#runtime(binding.taskId)
+      }
+    }
     if (addAllowedPaths?.length) {
       feedback = this.#expandScope(binding, runtime, feedback, addAllowedPaths, exec)
       runtime = this.#runtime(binding.taskId)
@@ -3072,7 +3123,7 @@ export class FusionCoordinator {
     if (nativePlan(this.ctx) && roleSeparated(this.owner(agent)!.binding)) {
       dispose.push(scope.tools.register(defineTool({
         name: FUSION_PLAN_TOOL,
-        description: 'Review a complex plan in read-only DSH Plan mode only when the user requests approval. Explain before review that automatic Sidekick Goal execution is unavailable. Map requirements to stages and acceptance criteria, revise on feedback. Answer planning-only questions directly.',
+        description: 'Use only for explicit native DSH Plan mode. Ordinary implementation approval is built into fusion_delegate. Map requirements to stages and acceptance criteria, revise on feedback. Answer planning-only questions directly.',
         parameters: { reason: { type: 'string', description: 'Brief note on why this task needs upfront user plan approval.' } },
         output: textOutput,
         execute: async () => {
@@ -3089,7 +3140,7 @@ export class FusionCoordinator {
             status: 'plan-mode-requested',
             transition,
             revision: record.revision,
-            execution: 'unavailable: this Host exposes no delegated plan-approval contract, so an approved plan cannot be dispatched; expect a needs-decision report after review.',
+            execution: 'After native review, submit the actual implementation via fusion_delegate for separate execution approval.',
             next: 'Native Plan mode applies from the next step. Gather only necessary read-only facts, then present the full Markdown plan (starting with `# `) via exit_plan_mode for user approval.',
           })
         },
@@ -3117,7 +3168,7 @@ export class FusionCoordinator {
       baseline: { type: 'string', enum: ['no-new-failures'], description: `For a broad regression suite (${BASELINE_PARSERS.join(', ')}) that may already have unrelated failing tests: the Host runs it once on the untouched workspace and then requires no new failures. Omit for the tests this task must make pass.` },
       independent: { type: 'boolean', description: 'True only when this command shares no state with the other checks, so the Host may run it beside one of them (faster). A linter or type check over an ignored build cache is usually safe; two runs of the same test framework are usually not, because they share a cache directory and can corrupt each other. Default false: run alone.' },
     } } as const
-    dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Delegate a bounded implementation to an independent persistent Worker. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
+    dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Submit your implementation plan for user review. Only confirmation starts the Sidekick. On feedback revise and resubmit, on cancellation stop. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
       parameters: { goal: { type: 'string', description: 'The complete implementation outcome, including all planned stages.', required: true },
         brief: { type: 'string', description: 'Write the user-visible implementation plan in the user’s language. Include concrete steps, sequencing, and acceptance criteria. Never include secrets.', required: true },
         constraints: { ...optionalStringList, description: 'Default none. Only durable requirements that remain true across every planned implementation stage. Do not freeze a temporary deferral such as not implementing stage two yet.' },
@@ -3148,6 +3199,7 @@ export class FusionCoordinator {
   }
 
   async close(): Promise<void> {
+    this.implementationReviews.close()
     this.#statusAbort.abort()
     await this.modelControl.close()
     this.#closing = true

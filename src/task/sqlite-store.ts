@@ -33,7 +33,7 @@ function processAlive(pid: number): boolean {
  */
 const TASK_DOCUMENT_FAMILIES = [
   'acceptance-amendment', 'activity', 'activity-link', 'brief', 'check', 'check-invocation',
-  'context-recovery', 'context-request', 'effects', 'effects-receipt', 'implementation-plan', 'worker-goal', 'keepalive',
+  'context-recovery', 'context-request', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'worker-goal', 'keepalive',
   'lead-direct', 'lead-takeover', 'native-approval', 'native-effect', 'native-usage', 'progress',
   'restore-index', 'runtime', 'scope-expansion', 'task-activity', 'task-checkpoint', 'task-compaction',
   'task-context', 'task-index', 'task-origin', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
@@ -325,8 +325,12 @@ export class SqliteFusionStore implements FusionStore {
     return this.#transaction(() => this.#writeDocument(id, expectedRevision, value))
   }
 
-  writeDocuments(rows: readonly { id: string; expectedRevision: number; value: unknown }[]): number[] {
-    return this.#transaction(() => rows.map(row => this.#writeDocument(row.id, row.expectedRevision, row.value)))
+  /** Validate dependent state under the same writer lock as the document CAS. */
+  writeDocuments(rows: readonly { id: string; expectedRevision: number; value: unknown }[], guard?: () => boolean): number[] {
+    return this.#transaction(() => {
+      if (guard && !guard()) throw new FusionError(REVISION_CONFLICT, 'Dependent state changed')
+      return rows.map(row => this.#writeDocument(row.id, row.expectedRevision, row.value))
+    })
   }
 
   #writeDocument(id: string, expectedRevision: number, value: unknown): number {

@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import { ImplementationReviews } from './implementation-plan.js';
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { FusionEvent, Role, TaskId } from '../contracts.js';
 import { WorkspaceWriteLease } from '../execution/write-lease.js';
@@ -175,6 +176,7 @@ export declare class FusionCoordinator {
     readonly keepalive: NativeCacheKeepalive;
     /** Per-model cache keepalive settings, evidence and defaults (shared with the settings API). */
     readonly cachePolicy: CachePolicy;
+    readonly implementationReviews: ImplementationReviews;
     readonly modelControl: NativeModelControl;
     readonly workflow: NativeWorkflow;
     readonly roleSandbox: NativeRoleSandbox;

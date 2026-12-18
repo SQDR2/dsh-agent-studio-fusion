@@ -121,7 +121,7 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
   const stage = { ...taskStage(state, checking, workerStepLimitReached, workerQuotaExhausted), ...modelStage, ...pendingDelivery }
   if (stage.stage === '执行' && state.phase === 'WORKER_RUNNING' && roleSeparated(binding) && !runtime?.takeover) {
     stage.detail = 'Lead 正在等待 Sidekick 执行完毕。'
-    stage.attention = true
+    stage.attention = false
   }
   // The composer's own permission control follows the conversation (Lead) session,
   // where Fusion's read-only confinement matches no configured preset. Report the

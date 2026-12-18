@@ -81,41 +81,17 @@ flowchart TD
 6. Quota or provider errors are handled per role: switch a model or schedule a continuation, with progress kept. A scheduled continuation never fires before either role's own provider retry time.
 7. When something needs your judgement, the host reports `needs-decision` with the current state and the available choices, and the task waits there for your answer.
 
-## Implementation plans and Sidekick Goals (1.7.0)
+## Implementation plans and Sidekick Goals (1.8.0)
 
-Ordinary role-separated implementation orders display a Lead plan before dispatch. Its text becomes the native Sidekick Goal when supported; older hosts show a regular-order notice. Reports disarm the Goal, rework resumes it and Lead acceptance completes it. Live bridge waits can park the Lead without repeated polling. Display is not approval and grants no permissions.
+In role-separated mode the Lead summarizes findings in chat. The plan card shows steps, scope, granted actions and acceptance commands. Questions and read-only exploration need no execution approval.
 
-## Plan approval (experimental)
+- **Approve and run** allows the implementation writer lease and Sidekick dispatch. On Goal-capable hosts the displayed plan becomes the native Goal. Reports disarm it, rework resumes it and Lead acceptance completes it.
+- **Send feedback** returns comments to the Lead. Every revision needs its own confirmation. Old cards and repeated clicks cannot dispatch again.
+- **Cancel** stops the proposed handoff. An interrupted host, changed session or bridge timeout invalidates a pending review.
 
-Only when the **host exposes the native Plan service** and the conversation is in **role-separated mode** does the Lead gain a `fusion_plan` tool. The tool description guides it, and it is used only when **you explicitly ask for approval first** — the host does no enforced classification. Questions, explanations and requests that only ask for a plan are answered directly, without a review.
+In-scope rework can proceed. Expanded scope, revised checks and new requirements need confirmation. The composer hides ordinary waiting details while retaining recovery notices and `/fusion status`.
 
-```mermaid
-flowchart TD
-  A["You explicitly ask to see a plan first"] --> B["Lead enters native Plan, read-only"]
-  B --> C["Lead shows the full plan in chat: R requirements, S stages, A acceptance"]
-  C --> D["Native plan-review dialog"]
-  D -- "request changes" --> E["Lead produces a new version and rebinds the reviewed text"]
-  E --> D
-  D -- "confirm this version" --> F["Host verifies version, text digest, call id, human-activity snapshot"]
-  F -- "a new requirement arrived, or Plan was exited manually" --> G["Approval invalidated, back to planning"]
-  F -- "verification passed" --> H["On a dispatch attempt: structured needs-decision approved-plan-needs-goal-support"]
-  H --> I["Approval retained, no ordinary Worker fallback, no automatic execution"]
-  I --> J["Waiting for the host's cross-session delegation contract"]
-```
-
-The dialog shows the full plan and offers two paths: **confirm the current version**, or **request changes** with a note. A confirmation only approves that version, and it does not start execution: in 1.6.0 nothing runs automatically after an approval, and a dispatch attempt only reports `needs-decision`. Feedback keeps the session in planning and produces a new version, and only the version you confirm is ever accepted.
-
-| Capability | Status | Notes |
-|---|---|---|
-| Enter native Plan and show an R→S→A plan | Works | Registered on a role-separated Lead only, guided by the tool description |
-| Feedback rounds and exact approval | Works | Only the final version becomes an approval. Old versions, duplicate results, stale results and dismissals do not |
-| New requirements during review | Invalidate the approval | A new message from you is recorded as a scope change and voids an unconsumed approval. Progress-only text ("进度如何？", "查看进度", "status?") does not. A message with an attachment or any non-text block is never progress-only |
-| Exiting Plan manually | **Not an approval** | Without an approval, implementation actions, delegation, exploration, rework, takeover and scope expansion are all refused. Only read-only tools and `fusion_plan` remain |
-| Dispatching an approved plan to a Sidekick Goal | **Unavailable** | The host's Goal service can create a child goal, but has no contract to bind this approval to that child |
-| Goal-side experiment | Isolated test | A one-time receipt transfer inside the test covers binding, disarm and the review round. This restriction applies to approval transfer, not ordinary implementation orders |
-| Automatic execution or automatic resume | **Not done** | There is no path that bypasses `needs-decision`, no automatic dispatch, no auto-resume and no replay |
-
-When a plan is approved but cannot be dispatched, the host returns a structured `needs-decision` (`reasonCode: approved-plan-needs-goal-support`) that states no ordinary Worker fallback was started and the approval is retained, so you decide how to continue. The full design and milestones: **[docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md)** (Chinese).
+Use a DSH Web host with plugin records and a matching Fusion client. Hosts without record support cannot dispatch. Explicit native `/plan` reviews the document separately. Confirm the actual handoff on the Fusion card as well. Manual exit never approves it. Execution confirmation grants no extra DSH permissions.
 
 ## Permissions and safety
 

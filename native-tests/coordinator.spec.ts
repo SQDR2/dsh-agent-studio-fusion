@@ -105,6 +105,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   /** Register a sandbox-policy service that folds `sandbox/mode` events like the Host's. */
   sandbox?: boolean
   goals?: boolean
+  manualReview?: boolean
   noCwd?: boolean
   /**
    * Put the Worker on a bridge route (`antigravity`) and register that route's
@@ -277,6 +278,11 @@ async function setup(script: Script, workerScript?: Script, options: {
     reserveRequest: request => { budget && budget.reserve(request, request.maxTokens!) } })
   cleanups.push(async () => { await coordinator.close(); await ctx.fiber.dispose(); store.close(); rmSync(root, { recursive: true, force: true }) })
   await coordinator.select(parent)
+  ctx.on('session/event', (session, event) => {
+    if (!options.manualReview && session === parent.session && String(event.type) === 'plugin:dsh-agent-studio-fusion/plan') {
+      queueMicrotask(() => coordinator.implementationReviews.decide({ ...event.data, decision: 'approve' }))
+    }
+  })
   const taskId = coordinator.bindings.read(parent.id)!.binding.taskId
   return { ctx, parent, coordinator, store, adapter, taskId, workspace, selectionRef, authorization, modelContext }
 }
@@ -5440,5 +5446,59 @@ describe('ordinary enforced-v3 Sidekick Goal', () => {
     expect(changes[0]).toMatchObject({ phase: 'active', roundsStarted: 0 })
     expect(changes[0].objective).toContain('Fix calc.py')
     expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(2)
+  })
+})
+
+describe('manual implementation approval', () => {
+  const options = { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true, goals: true, manualReview: true } as const
+  type Fixture = Awaited<ReturnType<typeof setup>>
+  async function card({ parent, coordinator }: Fixture, revision: number) {
+    const events = () => parent.session.snapshotEvents().filter(e => String(e.type) === 'plugin:dsh-agent-studio-fusion/plan')
+    await vi.waitFor(() => expect(events()).toHaveLength(revision), { timeout: 4000 })
+    const data = events()[revision - 1].data as unknown as { id: string; taskId: string; sessionId: string; revision: number; text: string }
+    expect(data.revision).toBe(revision)
+    expect(coordinator.implementationReviews.status(data.sessionId, data.taskId, data.id).status).toBe('pending')
+    return data
+  }
+  const start = (f: Fixture) => f.parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+  it('requires the revised plan and rejects an older click before any writer or Goal', async () => {
+    const args = JSON.parse((delegateV3().find(c => c.type === 'block-end') as { block: { arguments: string } }).block.arguments)
+    const f = await setup([delegateV3(), toolCallResponse('revised', 'fusion_delegate', { ...args, brief: 'Fix addition, preserve subtraction.' }), acceptV3(), textResponse('Done')], [edit(), report()], options)
+    start(f)
+    const first = await card(f, 1), reviews = f.coordinator.implementationReviews
+    expect(first.text).toContain('unittest')
+    expect(reviews.decide({ ...first, decision: 'feedback', feedback: 'preserve subtraction' }).status).toBe('feedback')
+    const second = await card(f, 2)
+    expect(second.text).toContain('preserve subtraction')
+    expect(reviews.decide({ ...first, decision: 'approve' }).status).not.toBe('approved')
+    expect(f.store.events(f.taskId).some(e => ['lease/acquired', 'work-order/prepared', 'child/accepted'].includes(e.type))).toBe(false)
+    expect(f.store.listDocumentIds('worker-goal:')).toHaveLength(0)
+    expect(reviews.decide({ ...second, decision: 'approve' }).status).toBe('approved')
+    await f.parent.whenIdle()
+    expect(f.coordinator.state(f.taskId).phase).toBe('COMPLETED')
+    expect(readImplementationPlan(f.store, f.coordinator.state(f.taskId).currentWorkOrder!)).toBe(second.text)
+  })
+  it('cancels a bridged request before dispatch and blocks another attempt', async () => {
+    const input = JSON.parse((delegateV3().find(c => c.type === 'block-end') as { block: { arguments: string } }).block.arguments)
+    const f = await setup([toolCallResponse('bridge', 'agy_tool', { run: 'run-1', step: 1, tool: 'fusion_delegate', input }), delegateV3(), textResponse('Cancelled')], [edit(), report()], { ...options, bridgeLead: { failures: [] } })
+    start(f)
+    const plan = await card(f, 1)
+    expect(f.coordinator.implementationReviews.decide({ ...plan, decision: 'cancel' }).status).toBe('cancelled')
+    await f.parent.whenIdle()
+    expect(f.store.outbox(f.taskId)).toHaveLength(0)
+    expect(f.adapter.requests.some(r => r.model === 'worker')).toBe(false)
+    expect(f.coordinator.state(f.taskId).phase).not.toBe('COMPLETED')
+  })
+  it('does not widen the scope before a fresh approval', async () => {
+    const f = await setup([delegateV3(), review('rework'), toolCallResponse('widen', 'fusion_rework', { feedback: 'Document addition', addAllowedPaths: ['README.md'] }), textResponse('Cancelled')], [edit(), report()], options)
+    start(f)
+    const reviews = f.coordinator.implementationReviews
+    reviews.decide({ ...await card(f, 1), decision: 'approve' })
+    const expanded = await card(f, 2)
+    expect(expanded.text).toContain('README.md')
+    reviews.decide({ ...expanded, decision: 'cancel' })
+    await f.parent.whenIdle()
+    expect(f.coordinator.state(f.taskId).currentWorkOrder?.allowedPaths).toEqual(['calc.py'])
+    expect(f.store.events(f.taskId).filter(e => e.type === 'child/accepted')).toHaveLength(1)
   })
 })

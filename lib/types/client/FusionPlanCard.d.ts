@@ -1,6 +1,12 @@
 import type { ChatNode } from '@deepseek-ai/dsh-client-ui-chat/client';
 import type { ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client';
-interface ImplementationPlan {
+interface ReviewIdentity {
+    sessionId: string;
+    taskId: string;
+    revision: number;
+    digest: string;
+}
+interface ImplementationPlan extends Partial<ReviewIdentity> {
     id: string;
     text: string;
     goals: boolean;

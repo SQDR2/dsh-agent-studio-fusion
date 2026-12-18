@@ -299,6 +299,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (req.method === 'GET') {
+        if (url.searchParams.get('view') === 'implementation-plan') {
+          const query = url.searchParams
+          return json(res, 200, runtime?.implementationReviews.status(query.get('sessionId') ?? '',
+            query.get('taskId') ?? '', query.get('id') ?? '') ?? { status: 'expired' })
+        }
         if (url.searchParams.get('view') === 'history') return json(res, 200, readHistory(store, url.searchParams.get('cursor') ?? ''))
         if (url.searchParams.get('view') === 'activity') return json(res, 200, await readHistoricalFusionActivity(ctx, store,
           url.searchParams.get('sessionId') ?? '', url.searchParams.get('callId') ?? '', Number(url.searchParams.get('after') ?? -1)))
@@ -391,6 +396,14 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
       const body = await readJson(req)
+      if (body.action === 'implementation-plan') {
+        // Require same-origin browser metadata in addition to trustedRequest.
+        // Reject agent-initiated calls independently of the permission preset.
+        if (!req.headers.origin || req.headers['sec-fetch-site'] !== 'same-origin' || ctx.agents.currentInitiator()) {
+          return json(res, 403, { error: 'forbidden' })
+        }
+        return json(res, 200, runtime?.implementationReviews.decide(body) ?? { status: 'expired' })
+      }
       if (['continue', 'switch-role', 'schedule', 'cancel-schedule'].includes(String(body.action))) {
         if (typeof body.sessionId !== 'string' || typeof body.taskId !== 'string' || !Number.isSafeInteger(body.revision)) throw new Error(bi('恢复参数无效', 'Invalid recovery parameters'))
         const saved = bindings.read(body.sessionId)

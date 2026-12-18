@@ -92,6 +92,11 @@ async function setup(slices: number, steer = false, implement = false) {
   const coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
     workerTools: [shellTool], authorizeRequest: () => {}, reserveRequest: () => {} })
   await coordinator.select(parent)
+  ctx.on('session/event', (session, event) => {
+    if (session === parent.session && String(event.type) === 'plugin:dsh-agent-studio-fusion/plan') {
+      queueMicrotask(() => coordinator.implementationReviews.decide({ ...event.data, decision: 'approve' }))
+    }
+  })
   const taskId = coordinator.bindings.read(parent.id)!.binding.taskId
   const timeout = globalThis.setTimeout
   vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
@@ -142,7 +147,7 @@ it('retains the implementation lease while parked and runs checks once before re
   const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true)
   try {
     await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 5000 })
-    expect(readFusionStatus(store, parent.id).task).toMatchObject({ attention: true, detail: 'Lead 正在等待 Sidekick 执行完毕。' })
+    expect(readFusionStatus(store, parent.id).task).toMatchObject({ attention: false, detail: 'Lead 正在等待 Sidekick 执行完毕。' })
     expect(store.listDocumentIds(`worker-goal:${taskId}:`)).toHaveLength(1)
     expect(coordinator.state(taskId).lease?.holder).toBe(coordinator.state(taskId).acceptedChild)
     expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(0)

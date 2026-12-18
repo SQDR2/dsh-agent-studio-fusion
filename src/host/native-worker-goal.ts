@@ -66,7 +66,10 @@ export class NativeWorkerGoal {
     }
     const objective = readImplementationPlan(this.store, order)
     if (objective === undefined) return // historical order
-    if (readPlanState(this.store, order.taskId)?.entered) throw new Error('Native Plan approvals cannot authorize a Sidekick Goal')
+    const native = readPlanState(this.store, order.taskId)
+    if (native?.entered && (native.approved?.consumedByOperationId !== order.operationId || native.approved?.consumedByOrderId !== order.id)) {
+      throw new Error('Native Plan receipt does not match this confirmed implementation')
+    }
     const view = goals.create(agent, { objective })
     try {
       this.store.writeDocument(workerGoalKey(order), 0, { id: view.id, revision: view.revision, child: agent.id, digest: digestOf(objective), briefRevision } satisfies Receipt)

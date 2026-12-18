@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.8.0 — 2026-12-18
+
+- Require explicit user approval for every ordinary role-separated implementation plan before acquiring the writer lease, creating a Sidekick Goal or dispatching a bridge. Feedback creates a new revision; cancellation and stale clicks do not dispatch. Scope expansion and acceptance amendments require a fresh approval.
+- Added an interactive plan card with approval, feedback and cancellation, preserving durable status across reloads. Normal execution no longer adds the redundant Fusion details bar; only attention states remain visible.
+- Coverage: native host, bridge, cancellation, stale decision and client-card regression tests. No paid provider run claimed.
+
 ## 1.7.0 — 2026-12-18
 
 - Publish a persistent Lead plan before ordinary enforced-v3 implementation dispatch. On Goal-capable hosts the Sidekick receives that same plan as its native Goal. Reports disarm it; feedback resumes it and acceptance completes it. Explicit Plan-mode approval remains separate and cannot authorize a child.

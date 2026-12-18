@@ -63,9 +63,10 @@ export declare class SqliteFusionStore implements FusionStore {
     } | undefined;
     /** Compare-and-swap prevents an old Host instance overwriting a newer selection or bill. */
     writeDocument(id: string, expectedRevision: number, value: unknown): number;
+    /** Validate dependent state under the same writer lock as the document CAS. */
     writeDocuments(rows: readonly {
         id: string;
         expectedRevision: number;
         value: unknown;
-    }[]): number[];
+    }[], guard?: () => boolean): number[];
 }
