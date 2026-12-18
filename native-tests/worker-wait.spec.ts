@@ -1,0 +1,172 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import GoalService from '@deepseek-ai/dsh-goal'
+import * as GoalDriver from '@deepseek-ai/dsh-goal-round-driver'
+import { readFusionStatus } from '../src/host/status.js'
+import { Context } from '@deepseek-ai/cordis'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { installModelSelection } from '@deepseek-ai/dsh-agent'
+import { createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
+import { MockAdapter, textResponse, toolCallResponse } from '@fusion-host-test/mock-adapter'
+import { TestSessionQuery } from '@fusion-host-test/session-query'
+import { hostPlugin, mountWorkingDirectory } from './host-plugin.js'
+import { mountNativeShell, shellTool, shellCommand, py } from './shell-fixture.js'
+import { BRIDGE_WAIT_CAP_MS, FusionCoordinator } from '../src/host/coordinator.js'
+import { SqliteFusionStore } from '../src/task/sqlite-store.js'
+import { completeProfile } from '../src/profile/resolve.js'
+import { loadPromptBundle } from '../src/prompts.js'
+
+const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+afterEach(() => { vi.restoreAllMocks() })
+
+async function setup(slices: number, steer = false, implement = false) {
+  const root = mkdtempSync(join(tmpdir(), 'fusion-wait-'))
+  const workspace = join(root, 'project')
+  mkdirSync(workspace)
+  writeFileSync(join(workspace, 'calc.py'), 'def add(a, b):\n    return a - b\n')
+  if (implement) writeFileSync(join(workspace, 'test_calc.py'), 'import unittest\nfrom calc import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n')
+  const ctx = new Context()
+  const store = new SqliteFusionStore(join(root, 'fusion.sqlite'))
+  await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'native' } })
+  await mountWorkingDirectory(ctx, workspace)
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(hostPlugin(JsonlSessionPersistence), { root: join(root, 'sessions') })
+  if (implement) { await ctx.plugin(GoalService); await ctx.plugin(GoalDriver) }
+  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(TestSessionQuery)
+  await ctx.plugin(SubagentRuntime)
+  await ctx.plugin(Spawn, { providerName: 'spawn' })
+  await mountNativeShell(ctx, { dshHome: join(root, 'home'), timeoutMs: 5000 })
+  const collect = toolCallResponse('collect', 'fusion_wait', {})
+  const lead = new MockAdapter([
+    implement ? toolCallResponse('delegate', 'fusion_delegate', {
+      goal: 'Fix addition', brief: 'Correct calc.py and preserve the tests.', constraints: [], requirements: ['addition'],
+      allowedPaths: ['calc.py'], checks: [{ id: 'addition', description: 'Addition passes', kind: 'test', parser: 'unittest',
+        command: py('python3 -B -m unittest -v test_calc'), definitionPaths: ['test_calc.py'] }],
+    }) : toolCallResponse('explore', 'fusion_explore', { goal: 'Locate addition', brief: 'Find the arithmetic bug.', constraints: [] }),
+    ...Array.from({ length: slices }, (_, i) => toolCallResponse(`slice-${i}`, 'fusion_wait', {})),
+    textResponse('Waiting for findings.'), ...(steer ? [textResponse('Still waiting.')] : []), collect,
+    ...(implement ? [toolCallResponse('review', 'fusion_review_result', { decision: 'accept', reason: 'Addition test passed.',
+      requirements: [{ index: 1, met: true, evidence: 'calc.py uses a + b and the native test passed.' }] })] : []),
+    textResponse('Reviewed findings.'),
+  ], undefined, 8000)
+  const release = Promise.withResolvers<void>()
+  class Worker extends MockAdapter {
+    override async *stream(request: GenerateOptions) {
+      this.requests.push(request)
+      const abort = () => release.resolve()
+      request.signal?.addEventListener('abort', abort, { once: true })
+      try {
+        request.signal?.throwIfAborted()
+        await release.promise
+        request.signal?.throwIfAborted()
+        if (implement) {
+          if (this.requests.length === 1) yield* toolCallResponse('edit', shellTool, { description: 'Correct addition',
+            command: shellCommand("printf 'def add(a, b):\\n    return a + b\\n' > calc.py", "[IO.File]::WriteAllText((Join-Path $PWD 'calc.py'), \"def add(a, b):`n    return a + b`n\")") })
+          else yield* toolCallResponse('done', 'fusion_submit_result', { status: 'completed', summary: 'Fixed addition.', unresolved: [] })
+          return
+        }
+        yield* toolCallResponse('findings', 'fusion_submit_result', { status: 'completed',
+          summary: 'calc.py subtracts instead of adding.', unresolved: [], sources: [{ path: 'calc.py', startLine: 1, endLine: 2 }] })
+      } finally { request.signal?.removeEventListener('abort', abort) }
+    }
+  }
+  const worker = new Worker([], undefined, 8000)
+  ctx.llm.registerAdapter(['antigravity'], lead)
+  ctx.llm.registerAdapter(['worker-test'], worker)
+  const parent = (await ctx.agents.create({ sessionId: SessionId('lead'), meta: { cwd: workspace },
+    agentOptions: { provider: 'antigravity', model: 'lead' } })).agent
+  installModelSelection(parent.ctx, { current: { provider: 'antigravity', model: 'lead' }, assembled: undefined })
+  const prompts = loadPromptBundle()
+  const profile = completeProfile({ id: 'fusion-auto', version: 'wait-test', enabled: true, interactionMode: 'model-like',
+    workflowPolicy: 'enforced-v3', lead: { provider: 'antigravity', model: 'lead' },
+    worker: { provider: 'worker-test', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
+  const coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
+    workerTools: [shellTool], authorizeRequest: () => {}, reserveRequest: () => {} })
+  await coordinator.select(parent)
+  const taskId = coordinator.bindings.read(parent.id)!.binding.taskId
+  const timeout = globalThis.setTimeout
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
+    timeout(fn, ms === BRIDGE_WAIT_CAP_MS ? 10 : ms, ...args)) as typeof setTimeout)
+  parent.followup(user(implement ? 'Fix addition.' : 'Locate addition.'))
+  return { release, lead, worker, parent, coordinator, store, taskId, async close() {
+    await coordinator.close(); await ctx.fiber.dispose(); store.close(); rmSync(root, { recursive: true, force: true })
+  } }
+}
+
+it('parks a Lead after repeated bridge waits without replanning or ending its turn, and allows cancellation', async () => {
+  const { lead, worker, parent, coordinator, store, taskId, close } = await setup(3)
+  try {
+    await vi.waitFor(() => expect(lead.requests.length).toBeGreaterThanOrEqual(5), { timeout: 2500 })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(worker.requests).toHaveLength(1)
+    expect(store.listDocumentIds(`workflow-replan:${taskId}:`)).toHaveLength(0)
+    expect(parent.status).toBe('running')
+    expect(lead.requests).toHaveLength(5)
+    expect(parent.session.snapshotEvents().some(e => e.type === 'turn/end')).toBe(false)
+    await coordinator.pause(parent)
+    expect(worker.requests[0]!.signal!.aborted).toBe(true)
+    expect(coordinator.state(taskId).control.mode).toBe('paused')
+  } finally { await close() }
+})
+
+it.each([false, true])('wakes for collection once after Worker settlement (steering %s)', async steer => {
+  const { lead, worker, release, parent, coordinator, store, taskId, close } = await setup(0, steer)
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 4000 })
+    if (steer) {
+      parent.steer(user('Report progress and keep waiting.'))
+      await vi.waitFor(() => expect(lead.requests).toHaveLength(3))
+      expect(worker.requests[0]!.signal!.aborted).toBe(false)
+    }
+    expect(parent.status).toBe('running')
+    release.resolve()
+    await parent.whenIdle()
+    expect(lead.requests.some(r => JSON.stringify(r.messages).includes('background handoff is still uncollected'))).toBe(true)
+    expect(parent.session.snapshotEvents().filter(e => e.type === 'tool/call' && e.data.name === 'fusion_wait')).toHaveLength(1)
+    expect(store.events(taskId).some(e => e.type === 'exploration/recorded')).toBe(true)
+    expect(coordinator.state(taskId).phase).not.toBe('WORKER_RUNNING')
+    expect(worker.requests).toHaveLength(1)
+  } finally { release.resolve(); await close() }
+})
+
+it('retains the implementation lease while parked and runs checks once before review', async () => {
+  const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true)
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 5000 })
+    expect(readFusionStatus(store, parent.id).task).toMatchObject({ attention: true, detail: 'Lead 正在等待 Sidekick 执行完毕。' })
+    expect(store.listDocumentIds(`worker-goal:${taskId}:`)).toHaveLength(1)
+    expect(coordinator.state(taskId).lease?.holder).toBe(coordinator.state(taskId).acceptedChild)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(0)
+    release.resolve()
+    await parent.whenIdle()
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  } finally { release.resolve(); await close() }
+})
+
+it('preserves the progress window across live wait slices but counts stale and failed waits', async () => {
+  const { lead, parent, coordinator, taskId, close } = await setup(0)
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 4000 })
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    const state = coordinator.state(taskId)
+    const observe = (messageId = state.acceptedMessageId, isError = false, name = 'fusion_wait') => {
+      const text = JSON.stringify({ status: 'worker-running', delivery: 'wait-slice', childId: state.acceptedChild, messageId })
+      return coordinator.workflow.observe({ name, arguments: { tool: 'fusion_wait' }, agent: parent } as never,
+        { content: [{ type: 'text', text }], isError } as never, binding, 'lead', true)
+    }
+    expect([observe('stale'), observe('stale')]).toEqual([false, false])
+    for (let i = 0; i < 10; i++) expect(observe(undefined, false, i % 2 ? 'agy_tool' : 'fusion_wait')).toBe(false)
+    expect(observe('stale')).toBe(true)
+    expect([observe(undefined, true), observe(undefined, true), observe(undefined, true)]).toEqual([false, false, true])
+  } finally { await close() }
+})

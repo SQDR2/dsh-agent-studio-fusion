@@ -55,7 +55,7 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
   return <details className="fusion-status" key={task.id} onToggle={event => setExpandedTask(event.currentTarget.open ? task.id : undefined)}>
     <style>{styles}</style>
     <summary aria-label={tr(lang, `Fusion · ${stage}，任务详情`, `Fusion · ${stage}, task details`)} data-ud-check="fusion-status-summary">
-      <span className="fusion-status-label" role="status">Fusion · {stage}</span>
+      <span className="fusion-status-label" role="status">Fusion · {task.stage === '执行' && task.attention ? detail : stage}</span>
       <span className="fusion-status-count">{tr(lang, `${usage.calls} 次请求`, `${usage.calls} requests`)}</span><span>{tr(lang, '详情', 'Details')}</span>
     </summary>
     <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 任务详情', 'Fusion task details')} data-ud-check="fusion-status-detail">

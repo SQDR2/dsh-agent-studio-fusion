@@ -17,6 +17,7 @@ describe('settled Worker terminal status', () => {
     expect(workerSettlementGuidance(false)).toContain('WORKFLOW_INCOMPLETE')
     expect(workerSettlementGuidance(false)).not.toContain('use fusion_wait if they have not been collected')
     expect(workerSettlementGuidance(true)).toContain('already persisted')
+    expect(workerSettlementGuidance(true)).toContain('WORKER_RUNNING, call fusion_wait once')
     expect(workerSettlementGuidance(true)).not.toContain('without a structured report')
   })
 

@@ -1,3 +1,6 @@
+import GoalService, { type GoalView } from '@deepseek-ai/dsh-goal'
+import * as GoalDriver from '@deepseek-ai/dsh-goal-round-driver'
+import { readImplementationPlan } from '../src/host/implementation-plan.js'
 import LocalSandbox from '@deepseek-ai/dsh-sandbox-local'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import { parse as parseYaml } from 'yaml'
@@ -101,6 +104,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   enforcedWorkflow?: boolean | 'enforced-v2' | 'enforced-v3'
   /** Register a sandbox-policy service that folds `sandbox/mode` events like the Host's. */
   sandbox?: boolean
+  goals?: boolean
   noCwd?: boolean
   /**
    * Put the Worker on a bridge route (`antigravity`) and register that route's
@@ -147,6 +151,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   await mountWorkingDirectory(ctx, workspace)
   await ctx.plugin(TokenMeter)
   await ctx.plugin(hostPlugin(JsonlSessionPersistence), { root: join(root, 'sessions') })
+  if (options.goals) { await ctx.plugin(GoalService); await ctx.plugin(GoalDriver) }
   await ctx.plugin(AgentLoop, { agents: [] })
   await ctx.plugin(TestSessionQuery)
   await ctx.plugin(SubagentRuntime)
@@ -5386,5 +5391,54 @@ describe('ACP Sidekick bridge authority over the live coordinator', () => {
     const stranger = (await ctx.agents.create({ sessionId: SessionId('session-stranger'),
       meta: { cwd: workspace }, agentOptions: { provider: 'test-native', model: 'ordinary' } })).agent
     expect(coordinator.acpWorkerFacts(stranger)).toBeUndefined()
+  })
+})
+
+describe('ordinary enforced-v3 Sidekick Goal', () => {
+  const options = { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true, goals: true } as const
+  it('binds the displayed plan before generation, disarms at each report, resumes on feedback and completes only after acceptance', async () => {
+    const { parent, coordinator, adapter, taskId, ctx, store } = await setup([
+      delegateV3(), review('rework'), toolCallResponse('feedback', 'fusion_rework', {
+        feedback: 'Verify the corrected addition implementation in calc.py.',
+      }), acceptV3(), textResponse('Verified.'),
+    ], [edit('initial-edit'), report('first'), readCalc(), report()], options)
+    const changes: GoalView[] = [], requests: GoalView[] = []
+    ctx.on('goal/changed', ({ agent }) => { changes.push(ctx.goals.get(agent)!) })
+    ctx.on('agent/request', async ({ agent }, next) => {
+      if (agent !== parent) requests.push(ctx.goals.get(agent)!)
+      return next()
+    })
+    const disarm = vi.spyOn(ctx.goals, 'disarm')
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const state = coordinator.state(taskId)
+    expect(state.phase).toBe('COMPLETED')
+    const objective = readImplementationPlan(store, state.currentWorkOrder!)
+    expect(objective).toContain('Fix calc.py')
+    const events = parent.session.snapshotEvents()
+    const plans = events.filter(event => String(event.type) === 'plugin:dsh-agent-studio-fusion/plan')
+    expect(plans).toHaveLength(1)
+    expect(plans[0].data).toMatchObject({ text: objective, goals: true })
+    expect(plans[0].seq).toBeLessThan(events.find(event => event.type === 'subagent/catalog')!.seq)
+    expect(requests).toHaveLength(4)
+    for (const view of requests) expect(view).toMatchObject({ objective, phase: 'active', activation: 'armed', id: changes[0].id })
+    expect(changes.map(view => [view.id, view.phase, view.revision, view.roundsStarted])).toEqual([
+      [changes[0].id, 'active', 1, 0], [changes[0].id, 'active', 2, 0], [changes[0].id, 'complete', 3, 0],
+    ])
+    expect(disarm.mock.results.filter(result => result.value?.id === changes[0].id && result.value.activation === 'disarmed')).toHaveLength(2)
+    expect(ctx.goals.get(parent)).toBeUndefined()
+    expect(adapter.requests.map(request => request.model)).toEqual(['lead', 'worker', 'worker', 'lead', 'lead', 'worker', 'worker', 'lead', 'lead'])
+  })
+  it('leaves a blocked report disarmed and unaccepted, and creates no exploration Goal', async () => {
+    const { parent, ctx, adapter } = await setup([explore(), delegateV3(), textResponse('Awaiting a decision.')], [findings(),
+      toolCallResponse('blocked', 'fusion_submit_result', { status: 'blocked', summary: 'Need input.', unresolved: ['Need input.'] })], options)
+    const changes: GoalView[] = []
+    ctx.on('goal/changed', ({ agent }) => { changes.push(ctx.goals.get(agent)!) })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(changes).toHaveLength(1)
+    expect(changes[0]).toMatchObject({ phase: 'active', roundsStarted: 0 })
+    expect(changes[0].objective).toContain('Fix calc.py')
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(2)
   })
 })

@@ -33,7 +33,7 @@ function processAlive(pid: number): boolean {
  */
 const TASK_DOCUMENT_FAMILIES = [
   'acceptance-amendment', 'activity', 'activity-link', 'brief', 'check', 'check-invocation',
-  'context-recovery', 'context-request', 'effects', 'effects-receipt', 'keepalive',
+  'context-recovery', 'context-request', 'effects', 'effects-receipt', 'implementation-plan', 'worker-goal', 'keepalive',
   'lead-direct', 'lead-takeover', 'native-approval', 'native-effect', 'native-usage', 'progress',
   'restore-index', 'runtime', 'scope-expansion', 'task-activity', 'task-checkpoint', 'task-compaction',
   'task-context', 'task-index', 'task-origin', 'text', 'worker-delivery', 'worker-notice', 'worker-request',

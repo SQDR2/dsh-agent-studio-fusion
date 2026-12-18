@@ -104,6 +104,21 @@ export class NativeWorkflow {
     // Required recovery pagination and a live job wait must neither spend nor erase the window.
     if (exec.name === 'fusion_read_state' || exec.name === 'job_output') return false
     this.#observeBridgeHandoff(exec, result, binding, role)
+    // A successful bridge wait slice is expected to repeat. Match the active
+    // handoff so errors, stale receipts and unrelated reads remain observable.
+    const tool = exec.name === 'agy_tool' ? (exec.arguments as { tool?: unknown } | undefined)?.tool : exec.name
+    if (role === 'lead' && !result.isError && tool === 'fusion_wait') {
+      const text = result.content.find(block => block.type === 'text')?.text
+      if (text) {
+        let reply: { status?: unknown; delivery?: unknown; childId?: unknown; messageId?: unknown } | undefined
+        try { reply = JSON.parse(text) } catch { /* ordinary tool output */ }
+        if (reply?.status === 'worker-running' && reply.delivery === 'wait-slice') {
+          const state = this.store.load(binding.taskId)
+          if (state?.phase === 'WORKER_RUNNING' && state.currentWorkOrder && state.control.mode === 'running'
+            && state.acceptedChild && state.acceptedChild === reply.childId && state.acceptedMessageId === reply.messageId) return false
+        }
+      }
+    }
     const id = `workflow-progress:${binding.taskId}:${exec.agent!.id}`, row = this.store.readDocument(id)
     const shell = isShellTool(exec.name) && !result.isError ? result.value as { exitCode?: unknown } : undefined
     const failed = result.isError || typeof shell?.exitCode === 'number' && shell.exitCode !== 0

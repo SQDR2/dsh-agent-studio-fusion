@@ -19,6 +19,7 @@ const EN: Record<string, string> = {
   '已取消': 'Cancelled', '等待确认': 'Waiting for approval', '请在 DSH 的权限提示中处理待确认操作。': 'Handle the pending approval in DSH\'s permission prompt.',
   '等待额度': 'Waiting for quota', '请在左侧边栏的 Fusion 面板查看额度，处理后使用 /fusion resume。': 'See the Fusion panel in the left sidebar for the quota, then use /fusion resume.',
   '已暂停': 'Paused', '使用 /fusion status 查看状态，确认后可用 /fusion resume 继续。': 'Check /fusion status, then continue with /fusion resume.',
+  'Lead 正在等待 Sidekick 执行完毕。': 'Lead is waiting for Sidekick to finish.',
   '完成': 'Done', '验证': 'Verifying',
   'Worker 模型服务提示额度已耗尽，当前任务和文件已保留。恢复额度后发送消息继续。': 'The Sidekick provider reported exhausted quota; the task and files are kept. Send a message to continue once quota is back.',
   '等待反馈': 'Needs your input', 'Worker 已达到本任务的执行次数上限，现有结果已保留。请查看会话中的未完成说明。': 'The Sidekick reached this task\'s step limit; its results are kept. See the unfinished notes in the conversation.',
@@ -118,6 +119,10 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
   const pendingDelivery = modelControl?.operation && ['prepared', 'dispatching'].includes(modelControl.operation.state)
     ? { stage: '等待检查', detail: '继续消息的投递结果尚未确认。检查会话后使用 /fusion recover 提交检查记录。', attention: true } : {}
   const stage = { ...taskStage(state, checking, workerStepLimitReached, workerQuotaExhausted), ...modelStage, ...pendingDelivery }
+  if (stage.stage === '执行' && state.phase === 'WORKER_RUNNING' && roleSeparated(binding) && !runtime?.takeover) {
+    stage.detail = 'Lead 正在等待 Sidekick 执行完毕。'
+    stage.attention = true
+  }
   // The composer's own permission control follows the conversation (Lead) session,
   // where Fusion's read-only confinement matches no configured preset. Report the
   // per-role modes so the UI can name the permission of the role that is working.

@@ -12,7 +12,7 @@ export function absentWorkerOutcome(input: { pendingEffects: number; outcomeUnkn
 /** Settlement notice text. It must match whether a report was persisted, and must not send the Lead back to a disposed Worker. */
 export function workerSettlementGuidance(submitted: boolean): string {
   if (submitted) {
-    return 'The Worker has ended and a structured report is already persisted; this notice is not task acceptance. Read the persisted state and review the report with fusion_review_result or fusion_read_state. Do not call fusion_wait: the Worker has ended, waiting cannot return the report again, and it does not restart the Worker. Explain what is unfinished and await a user decision when the report is incomplete or blocked.'
+    return 'The Worker has ended and a structured report is already persisted; this notice is not task acceptance. Read the persisted state and review the report with fusion_review_result or fusion_read_state. If the current phase is WORKER_RUNNING, call fusion_wait once to collect the persisted report and run checks. Otherwise do not call fusion_wait again. Explain what is unfinished and await a user decision when the report is incomplete or blocked.'
   }
   return 'The Worker has ended without a structured report. This notice is not task acceptance, and it is not a provider or quota outage. Call fusion_wait once: it returns the terminal status "worker ended without submitting a report" (WORKFLOW_INCOMPLETE) from persisted state and does not restart the Worker. Do not keep waiting.'
 }

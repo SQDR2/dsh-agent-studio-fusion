@@ -6,4 +6,4 @@ export interface FusionHintProps {
     load(): void;
 }
 /** Additive composer hint. The original selector and its selection state stay native. */
-export declare function FusionHint({ sessionId, directory, load }: FusionHintProps): import("react").JSX.Element | null;
+export declare function FusionHint({ sessionId, directory, load }: FusionHintProps): import("react").JSX.Element;

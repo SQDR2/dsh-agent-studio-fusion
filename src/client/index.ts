@@ -7,6 +7,7 @@ import type { ConfigForms } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { bindAcpConfigForm } from './acp-import.js'
 import { FusionSettings } from './FusionSettings.js'
 import { FusionPanelIcon } from './FusionPanelIcon.js'
+import { FusionPlanCard, planDefinition } from './FusionPlanCard.js'
 import { FusionHint } from './FusionHint.js'
 import { FusionPermission } from './FusionPermission.js'
 import { FusionTool, fusionControlTools } from './FusionTool.js'
@@ -34,6 +35,12 @@ export const FUSION_PANEL_ID = 'fusion'
 export { FusionPanelIcon } from './FusionPanelIcon.js'
 
 export function apply(ctx: Context): void {
+  ctx.inject(['uiConversation'], scope => {
+    scope.uiConversation.events.register(planDefinition)
+    scope.slots.inject('conversation.chat.node', () => scope.slots.register({
+      name: 'conversation.chat.node', key: 'fusion-implementation-plan',
+    }, FusionPlanCard))
+  })
   // Follow DSH's language setting (Chinese or English) when the locale service is present.
   ctx.inject(['locale'], scope => {
     const locale = (scope as unknown as { locale: Parameters<typeof bindLocale>[0] }).locale

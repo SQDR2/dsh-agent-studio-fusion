@@ -81,6 +81,10 @@ flowchart TD
 6. Quota or provider errors are handled per role: switch a model or schedule a continuation, with progress kept. A scheduled continuation never fires before either role's own provider retry time.
 7. When something needs your judgement, the host reports `needs-decision` with the current state and the available choices, and the task waits there for your answer.
 
+## Implementation plans and Sidekick Goals (1.7.0)
+
+Ordinary role-separated implementation orders display a Lead plan before dispatch. Its text becomes the native Sidekick Goal when supported; older hosts show a regular-order notice. Reports disarm the Goal, rework resumes it and Lead acceptance completes it. Live bridge waits can park the Lead without repeated polling. Display is not approval and grants no permissions.
+
 ## Plan approval (experimental)
 
 Only when the **host exposes the native Plan service** and the conversation is in **role-separated mode** does the Lead gain a `fusion_plan` tool. The tool description guides it, and it is used only when **you explicitly ask for approval first** — the host does no enforced classification. Questions, explanations and requests that only ask for a plan are answered directly, without a review.
@@ -108,7 +112,7 @@ The dialog shows the full plan and offers two paths: **confirm the current versi
 | New requirements during review | Invalidate the approval | A new message from you is recorded as a scope change and voids an unconsumed approval. Progress-only text ("进度如何？", "查看进度", "status?") does not. A message with an attachment or any non-text block is never progress-only |
 | Exiting Plan manually | **Not an approval** | Without an approval, implementation actions, delegation, exploration, rework, takeover and scope expansion are all refused. Only read-only tools and `fusion_plan` remain |
 | Dispatching an approved plan to a Sidekick Goal | **Unavailable** | The host's Goal service can create a child goal, but has no contract to bind this approval to that child |
-| Goal-side experiment | Isolated test | A one-time receipt transfer inside the test covers binding, disarm and the review round. Production makes no `goals.create` call |
+| Goal-side experiment | Isolated test | A one-time receipt transfer inside the test covers binding, disarm and the review round. This restriction applies to approval transfer, not ordinary implementation orders |
 | Automatic execution or automatic resume | **Not done** | There is no path that bypasses `needs-decision`, no automatic dispatch, no auto-resume and no replay |
 
 When a plan is approved but cannot be dispatched, the host returns a structured `needs-decision` (`reasonCode: approved-plan-needs-goal-support`) that states no ordinary Worker fallback was started and the approval is retained, so you decide how to continue. The full design and milestones: **[docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md)** (Chinese).

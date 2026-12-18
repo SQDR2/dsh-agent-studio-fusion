@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.7.0 — 2026-12-18
+
+- Publish a persistent Lead plan before ordinary enforced-v3 implementation dispatch. On Goal-capable hosts the Sidekick receives that same plan as its native Goal. Reports disarm it; feedback resumes it and acceptance completes it. Explicit Plan-mode approval remains separate and cannot authorize a child.
+- Park the Lead during a live bridged handoff. Matching wait slices no longer count as repeated failures; cancellation and steering interrupt the wait. Show the waiting state in the composer.
+- Coverage: mocked model runs with the native DSH host and client component tests. No paid provider run claimed.
+
 ## 1.6.1 — 2026-12-17
 
 ### Picking the pair's own route in the native menu drains Fusion again

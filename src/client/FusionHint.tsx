@@ -38,7 +38,7 @@ export function FusionHint({ sessionId, directory, load }: FusionHintProps) {
     const off = onSettingsChanged(refresh)
     return () => { active = false; abort.abort(); off() }
   }, [fusion, lang, selected?.model])
-  if (!fusion) return null
+  if (!fusion) return <FusionStatus sessionId={sessionId} attentionOnly />
   return <>
     {message && <p role="status" style={{ margin: '8px 12px', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px' }}>{message}</p>}
     <FusionStatus sessionId={sessionId} attentionOnly />

@@ -6,6 +6,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { bi } from '../bilingual.js'
 import { FUSION_SOURCE_KIND } from '../message-source.js'
+import { NativeWorkerGoal, nativeWorkerGoals } from './native-worker-goal.js'
+import { publishImplementationPlan } from './implementation-plan.js'
 import { NativeWorkerNotices } from './native-worker-notices.js'
 import { SessionId as NativeSessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -333,7 +335,33 @@ export const ESCALATE_AFTER_REWORKS = 2
  * Worker running — leaving the Lead no way to poll (session-fd19e98a).
  */
 export const BRIDGE_WAIT_CAP_MS = 150_000
-const WAIT_SLICE = Symbol('fusion-wait-slice')
+/** Observe only. A bridge deadline must detach the wait, never interrupt the child or
+ * leave a transport.settle abort listener attached to an expired tool signal. */
+async function waitForWorkerWake(parent: Agent, child: Agent, signal: AbortSignal, capMs?: number) {
+  type Wake = 'idle' | 'steering' | 'aborted' | 'slice'
+  const dispose: (() => void)[] = []
+  try {
+    return await new Promise<Wake>(resolve => {
+      const abort = () => resolve('aborted')
+      const check = () => {
+        if (signal.aborted) abort()
+        else if (child.status === 'idle') resolve('idle')
+        else if (parent.inbox.nextStep.some(message => message.source.kind === 'user')) resolve('steering')
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      dispose.push(() => signal.removeEventListener('abort', abort))
+      dispose.push(parent.ctx.on('agent/inbox/inserted', ({ agent }) => { if (agent === parent) check() }))
+      dispose.push(child.ctx.on('agent/status', ({ agent }) => { if (agent === child) check() }))
+      dispose.push(child.ctx.on('agent/disposed', ({ agent }) => { if (agent === child) resolve('idle') }))
+      if (capMs !== undefined) {
+        const timer = setTimeout(() => resolve('slice'), capMs)
+        timer.unref?.()
+        dispose.push(() => clearTimeout(timer))
+      }
+      check()
+    })
+  } finally { for (const remove of dispose) remove() }
+}
 /** Lead takeover submissions allowed per escalated work order. */
 export const MAX_LEAD_SUBMISSIONS = 3
 
@@ -354,6 +382,7 @@ export class FusionCoordinator {
   readonly #auxiliary = new NativeAuxiliaryRequests()
   readonly #dispose: (() => void)[] = []
   readonly #nestedChecks = new Map<string, { agent: Agent; parent: symbol }>()
+  readonly #workerGoal: NativeWorkerGoal
   readonly #reviewRequests = new Map<string, { turn: number; step: number; ticket: ReviewTicket }>()
   /**
    * Whether one call is a frozen acceptance check Fusion dispatched itself.
@@ -397,6 +426,7 @@ export class FusionCoordinator {
     this.leases = new WorkspaceWriteLease(options.leaseRoot)
     this.taskContext = new NativeTaskContext(store, id => ctx.agents.get(NativeSessionId(id)))
     this.onDemand = new NativeOnDemandContext(store, this.taskContext)
+    this.#workerGoal = new NativeWorkerGoal(ctx, store)
     const notices = new NativeWorkerNotices(store)
     this.scopes = new NativeFusionScopes({
       route: (binding, role) => this.modelControl?.route(binding, role) ?? binding.profile[role],
@@ -417,7 +447,10 @@ export class FusionCoordinator {
       taskContext: (agent, binding, role) => binding.profile.interactionMode === 'model-like'
         ? this.onDemand.message(agent, binding, role) : this.taskContext.message(agent, binding, role),
       beforeStep: (agent, binding, role) => {
-        if (role !== 'lead') return
+        if (role === 'worker') {
+          if (roleSeparated(binding)) this.#workerGoal.beforeStep(agent, binding, this.state(binding.taskId), this.#runtime(binding.taskId).briefRevision ?? 0)
+          return
+        }
         notices.projectHistory(agent, binding)
         this.#acknowledgeUserRetry(agent, binding.taskId)
         if (roleSeparated(binding)) {
@@ -630,7 +663,7 @@ export class FusionCoordinator {
         }
       } catch (error) { this.#trackingFailed(exec.agent!, `Workflow observation failed: ${String(error)}`) }
     }))
-    this.#dispose.push(ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+    this.#dispose.push(ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
       const owner = this.owner(agent)
       if (!owner || !enforcedWorkflow(owner.binding) || signal.aborted || this.#accessBlocked(agent, owner.binding, owner.role)) return
       const { binding, role } = owner, state = this.state(binding.taskId)
@@ -647,7 +680,25 @@ export class FusionCoordinator {
         })
         return
       }
-      if (role === 'lead' && state.phase === 'REVIEWING') instruction = 'The current report has not been accepted. Inspect its evidence and call fusion_review_result; failed checks cannot be accepted. Use needs-decision for a genuine missing user decision.'
+      // A bridge may return a wait slice before the Worker is done. Park outside
+      // the MCP call so the Host can wait without a model poll or a tool deadline.
+      if (role === 'lead' && state.phase === 'WORKER_RUNNING' && state.currentWorkOrder && state.acceptedChild
+        && this.#runtime(binding.taskId).background && !this.#leadMutations.has(binding.taskId)) {
+        const child = ctx.agents.get(NativeSessionId(state.acceptedChild))
+        if (child && child.session.header.parentSession === agent.id && child.status !== 'idle') {
+          const wake = await waitForWorkerWake(agent, child, signal)
+          if (wake !== 'idle') return // steering runs the next step, cancellation owns background teardown
+        }
+        if (signal.aborted || this.#accessBlocked(agent, binding, role)) return
+        const current = this.state(binding.taskId)
+        if (current.phase !== 'WORKER_RUNNING' || current.currentWorkOrder?.id !== state.currentWorkOrder.id
+          || current.acceptedChild !== state.acceptedChild || current.acceptedMessageId !== state.acceptedMessageId
+          || !this.#runtime(binding.taskId).background || this.#leadMutations.has(binding.taskId)) return
+        // Submission alone does not run checks. The bounded repair is keyed to
+        // this milestone, so ignoring it cannot trigger an endless wake loop.
+        instruction = 'The background handoff is still uncollected. Call fusion_wait once now to collect its result and run any required checks, even if the closing notice says the report is persisted. Review the returned evidence before claiming completion. Do not restart the Worker.'
+      }
+      else if (role === 'lead' && state.phase === 'REVIEWING') instruction = 'The current report has not been accepted. Inspect its evidence and call fusion_review_result; failed checks cannot be accepted. Use needs-decision for a genuine missing user decision.'
       else if (role === 'lead' && adaptiveWorkflow(binding) && state.phase === 'REWORK') instruction = 'Your review requires a correction. Send the specific feedback to the same Sidekick through fusion_rework; do not end the task before the correction and its checks. If a real user decision is missing, explain it explicitly.'
       else if (role === 'worker' && state.currentWorkOrder && !this.#runtime(binding.taskId).submitted) {
         // A text order whose Worker already emitted a valid, bound text report has
@@ -2040,9 +2091,11 @@ export class FusionCoordinator {
     return JSON.stringify({ status: 'worker-running', childId: state.acceptedChild, messageId: state.acceptedMessageId,
       briefRevision: this.#runtime(binding.taskId).briefRevision ?? 0, delivery,
       mode: state.currentWorkOrder?.mode ?? 'implement',
-      next: state.currentWorkOrder?.mode === 'explore'
-        ? 'The Worker is exploring read-only with no write lease. Continue read-only analysis, use fusion_rework for more facts, or fusion_wait to collect the source findings before planning implementation.'
-        : 'The Worker retains write ownership. Continue read-only work, use fusion_rework to steer the same Worker, or call fusion_wait for its report and native checks.' })
+      next: delivery === 'wait-slice' && enforcedWorkflow(binding)
+        ? 'The Worker is still running. Yield with a brief progress update now. The Host will wait and prompt you to collect the result. Do not poll, redelegate or claim completion.'
+        : state.currentWorkOrder?.mode === 'explore'
+          ? 'The Worker is exploring read-only with no write lease. Continue read-only analysis, use fusion_rework for more facts, or fusion_wait to collect the source findings before planning implementation.'
+          : 'The Worker retains write ownership. Continue read-only work, use fusion_rework to steer the same Worker, or call fusion_wait for its report and native checks.' })
   }
 
   /** A disposed Worker is a terminal persisted state, not an unknown side effect, when nothing is still running. */
@@ -2070,24 +2123,19 @@ export class FusionCoordinator {
     if (!resident || resident.session.header.parentSession !== agent.id) return this.#collectAbsentWorker(agent, binding, exec)
     try {
       // Bridge transports cannot hold a call past their own timeout, so the
-      // settle is sliced: the Worker keeps running and the Lead re-polls with
-      // fusion_wait instead of receiving a false failure (session-fd19e98a).
+      // live wait is sliced. The Host parks an enforced Lead at turn-stopping;
+      // only a quiescent Worker proceeds to the durable settlement check.
       const capMs = this.#bridgeWaitCapMs(binding)
-      const settled = capMs === undefined ? await this.transport.settle(agent, childId, exec.signal, true)
-        : await Promise.race([
-          this.transport.settle(agent, childId, exec.signal, true),
-          new Promise<typeof WAIT_SLICE>(resolve => {
-            const timer = setTimeout(() => resolve(WAIT_SLICE), capMs)
-            timer.unref?.()
-          }),
-        ])
-      if (settled === WAIT_SLICE || !settled) {
+      const wake = capMs !== undefined && resident.status !== 'idle'
+        ? await waitForWorkerWake(agent, resident, exec.signal, capMs) : undefined
+      exec.signal.throwIfAborted()
+      if (wake === 'slice' || wake === 'steering' || !await this.transport.settle(agent, childId, exec.signal, true)) {
         exec.signal.throwIfAborted()
         this.scopes.assertReady(agent)
         // The native inbox remains authoritative. Return this tool so the Lead
         // can consume steering, retaining the exact Worker and its write lease.
         this.#saveRuntime({ ...this.#runtime(binding.taskId), background: true })
-        return this.#runningReply(binding, settled === WAIT_SLICE ? 'wait-slice' : 'user-steering')
+        return this.#runningReply(binding, wake === 'slice' ? 'wait-slice' : 'user-steering')
       }
       if (this.effects.pending(binding.taskId).length) throw new Error('Worker stopped with unfinished native effects; inspection is required')
       exec.signal.throwIfAborted()
@@ -2280,6 +2328,10 @@ export class FusionCoordinator {
         throw new Error('Previous Worker task must be complete and quiescent under the same frozen profile and workspace')
       }
     } else if (priorChild || resident) throw new Error('New Worker identity is already in use')
+    if (mode === 'implement' && roleSeparated(binding)) {
+      exec.signal.throwIfAborted()
+      publishImplementationPlan(this.store, agent, order, args.brief, !!nativeWorkerGoals(this.ctx))
+    }
     const changeBase = mode === 'implement' ? captureChangeBase(this.store, binding.taskId, base, allowedPaths) : undefined
     // A direct preparation step may become delegated work without completing
     // the user task. Preserve its lease on every preflight error, and release
@@ -2744,6 +2796,7 @@ export class FusionCoordinator {
       // A retained runtime belongs to the work order, so completing the task ends
       // it: an accepted change must not leave a process running underneath it.
       await this.#stopJobs(binding.taskId)
+      await this.#workerGoal.accept(binding, this.state(binding.taskId), exec.signal)
       this.append(binding.taskId, 'task/completed', { snapshot: snapshot.id, verification: 'verified' })
     }
     return JSON.stringify({ decision, taskId: binding.taskId, phase: this.state(binding.taskId).phase, verification: this.state(binding.taskId).verification })
@@ -2925,6 +2978,7 @@ export class FusionCoordinator {
           }
           const explorationSubmitted = order.mode === 'explore'
             ? captureExploration(this.store, order, runtime.base, current, submitted, args.sources ?? [], snapshotFailure) : undefined
+          if (role === 'worker' && roleSeparated(binding) && order.mode === 'implement') this.#workerGoal.submit(agent, binding, order)
           this.#saveRuntime({ ...runtime, ...this.#textOrderWorkspaceRecord(runtime), submitted, textReport: undefined, explorationSubmitted })
           if (role === 'lead') { this.#release(binding.taskId); return this.#validate(agent, binding, exec) }
           exec.concludeTurn()
@@ -3065,7 +3119,7 @@ export class FusionCoordinator {
     } } as const
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Delegate a bounded implementation to an independent persistent Worker. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
       parameters: { goal: { type: 'string', description: 'The complete implementation outcome, including all planned stages.', required: true },
-        brief: { type: 'string', description: 'The current stage plan. Put temporary deferrals and sequencing here; later feedback may advance this stage.', required: true },
+        brief: { type: 'string', description: 'Write the user-visible implementation plan in the user’s language. Include concrete steps, sequencing, and acceptance criteria. Never include secrets.', required: true },
         constraints: { ...optionalStringList, description: 'Default none. Only durable requirements that remain true across every planned implementation stage. Do not freeze a temporary deferral such as not implementing stage two yet.' },
         allowedPaths: { ...stringList, description: 'Workspace-relative files or directories the Worker may change across all planned stages, including regression tests. A directory grants every file under it; a trailing /** is accepted as the same grant, other wildcards are refused. The Worker cannot expand this set; after a report you can add paths with fusion_rework addAllowedPaths.' },
         block: { type: 'boolean', description: 'Default true. False permits read-only Lead work while the Worker retains write ownership.' },
