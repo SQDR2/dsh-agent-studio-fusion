@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ToolSchema, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { requestOutputReservation } from '../context/guard.js'
 import type { PhysicalRoute, Role } from '../contracts.js'
@@ -9,7 +9,7 @@ import type { SessionBinding } from './bindings.js'
 import { digestOf } from '../digest.js'
 import { isFusionSelectionLabel } from '../identity.js'
 import { fusionToolDiagnostic, projectRoleTools } from './tool-table.js'
-import { installNativePresentation } from './tool-seam.js'
+import { installNativePresentation, toolSchemas, type ScopedToolService } from './tool-seam.js'
 import { pinNativeRoute, requiresSelectedRoute, restoreNativeIntent } from './route-pin.js'
 
 export interface FusionScopeCallbacks {
@@ -190,16 +190,22 @@ export class NativeFusionScopes {
       // from the payload and gave it to the scoped executor's `describe()` instead, which
       // `installNativePresentation` already owns. Test the payload shape, not the version:
       // only a waterfall that actually handed `tools` in can have it replaced from here.
-      if (!('tools' in assembled) || assembled.tools === undefined) return { ...assembled, variables }
+      // 0.3.0 hands the waterfall a presentation without tool declarations at all (the
+      // runtime adds them after it), so this branch is inert there and the role ceiling
+      // comes from the root registry `installNativePresentation` selects.
+      const carried = (assembled as unknown as { tools?: readonly ToolSchema[] | null }).tools
+      if (carried === undefined || carried === null) return { ...assembled, variables }
       // Another plugin may replace assembled.tools inside next() (dsh-tool-search swaps
       // in its eager set). Put this role's permitted tools back from the registry.
       // Required means "this agent registered it and the role may see it", so a legacy
       // allowlist that names a model-like-only tool is not a gap. The deny-only guard
       // still rejects a hidden local tool that was not restored.
       const projected = projectRoleTools({
-        assembled: assembled.tools,
+        assembled: carried,
         allowlist: readOnlyTools,
-        registry: scope.tools.schemas(agent),
+        // The seam answers the model-facing fields the table carries; the assembly's own
+        // element type is what `projectRoleTools` returns, so name it here.
+        registry: toolSchemas(scope.tools as unknown as ScopedToolService, agent) as unknown as readonly ToolSchema[],
         always: this.callbacks.alwaysTools?.(entry.binding, role) ?? workerAlwaysTools(role),
       })
       if (projected.missing.length) throw new Error(fusionToolDiagnostic(projected.missing))

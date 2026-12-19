@@ -31,6 +31,7 @@ import process from 'node:process'
 import { Readable, Writable } from 'node:stream'
 import { client as createClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { llmFailure } from '../llm-failure.js'
 import { DEFAULT_MODEL_ID } from './config.js'
 import { promptCapabilitiesOf } from './prompt-capabilities.js'
 
@@ -187,7 +188,7 @@ function errorCode(error: unknown): unknown {
 }
 
 function abortError(): LlmError {
-  return new LlmError('ACP request was aborted', 'ABORTED')
+  return llmFailure('ACP request was aborted', 'ABORTED')
 }
 
 export class AcpAgentProcess {
@@ -277,7 +278,7 @@ export class AcpAgentProcess {
         throw error
       if (errorCode(error) === AUTH_REQUIRED_CODE) {
         const available = (live.init.authMethods ?? []).map(method => method.id).join(', ')
-        throw new LlmError(
+        throw llmFailure(
           `${PLUGIN_ID}: ACP agent "${this.options.route}" requires authentication; sign in with the agent's own CLI or set authMethod${available.length > 0 ? ` (one of: ${available})` : ''} — ${describeError(error)}`,
           'MISSING_CREDENTIAL',
           { cause: error },
@@ -329,7 +330,7 @@ export class AcpAgentProcess {
         await this.withAbort(live.connection.agent.request('session/set_model', { sessionId: session.sessionId, modelId: target }), signal)
       }
       else {
-        throw new LlmError(
+        throw llmFailure(
           `${PLUGIN_ID}: ACP agent "${this.options.route}" does not expose model selection; use model "${DEFAULT_MODEL_ID}"`,
           'MODEL_NOT_FOUND',
         )
@@ -338,7 +339,7 @@ export class AcpAgentProcess {
     catch (error) {
       if (error instanceof LlmError)
         throw error
-      throw new LlmError(
+      throw llmFailure(
         `${PLUGIN_ID}: ACP agent "${this.options.route}" rejected model "${target}": ${describeError(error)}`,
         'MODEL_NOT_FOUND',
         { cause: error },
@@ -372,7 +373,7 @@ export class AcpAgentProcess {
     catch (error) {
       if (error instanceof LlmError)
         throw error
-      throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" rejected reasoning effort "${effort}": ${describeError(error)}`, 'INVALID_REQUEST', { cause: error })
+      throw llmFailure(`${PLUGIN_ID}: ACP agent "${this.options.route}" rejected reasoning effort "${effort}": ${describeError(error)}`, 'INVALID_REQUEST', { cause: error })
     }
   }
 
@@ -479,13 +480,13 @@ export class AcpAgentProcess {
   private requireLive(generation: number): LiveAgent {
     const live = this.live
     if (live === undefined || live.generation !== generation)
-      throw new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" restarted during the request`, 'TRANSPORT')
+      throw llmFailure(`${PLUGIN_ID}: ACP agent "${this.options.route}" restarted during the request`, 'TRANSPORT')
     return live
   }
 
   private ensure(signal?: AbortSignal): Promise<LiveAgent> {
     if (this.disposed)
-      return Promise.reject(new LlmError(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT'))
+      return Promise.reject(llmFailure(`${PLUGIN_ID}: ACP agent "${this.options.route}" was disposed`, 'TRANSPORT'))
     if (this.live !== undefined)
       return Promise.resolve(this.live)
     this.starting ??= this.start().finally(() => {
@@ -561,7 +562,7 @@ export class AcpAgentProcess {
         if (child.exitCode === null)
           child.kill('SIGKILL')
         const available = (init.authMethods ?? []).map(method => method.id).join(', ')
-        throw new LlmError(
+        throw llmFailure(
           `${PLUGIN_ID}: ACP agent "${this.options.route}" rejected authMethod "${profile.authMethod}"${available.length > 0 ? ` (available: ${available})` : ''}: ${describeError(error)}${this.stderrSuffix()}`,
           'MISSING_CREDENTIAL',
           { cause: error },
@@ -590,7 +591,7 @@ export class AcpAgentProcess {
   }
 
   private startError(message: string, cause?: unknown): LlmError {
-    return new LlmError(
+    return llmFailure(
       `${PLUGIN_ID}: ACP agent "${this.options.route}" ${message}${this.stderrSuffix()}`,
       'TRANSPORT',
       cause === undefined ? undefined : { cause },
@@ -600,7 +601,7 @@ export class AcpAgentProcess {
   private transportError(stage: string, error: unknown): LlmError {
     if (error instanceof LlmError)
       return error
-    return new LlmError(
+    return llmFailure(
       `${PLUGIN_ID}: ACP agent "${this.options.route}" ${stage} failed: ${describeError(error)}${this.stderrSuffix()}`,
       'TRANSPORT',
       { cause: error },

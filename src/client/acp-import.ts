@@ -235,7 +235,6 @@ export interface AcpFormSnapshot<T = any> {
   user: unknown
   revision: number | undefined
   writable: boolean
-  mode?: 'host' | 'memory'
 }
 
 const DEFAULT_UNAVAILABLE_SNAPSHOT: AcpFormSnapshot = Object.freeze({
@@ -297,7 +296,6 @@ export function useAcpConfigForm(): AcpFormSnapshot & { form: ConfigForm<any> | 
     user: snapshot.user,
     revision: snapshot.revision,
     writable: snapshot.writable,
-    mode: snapshot.mode,
     form: boundForm,
   }
 }

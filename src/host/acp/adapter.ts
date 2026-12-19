@@ -38,7 +38,8 @@ import type { PromptImage, PromptImages } from './transcript.js'
 import type { PermissionTurn } from './permission.js'
 import type { AcpAgentProfile, AcpMcpServerHttp } from './types.js'
 import { homedir } from 'node:os'
-import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { llmFailure } from '../llm-failure.js'
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MODEL_ID, spawnFacts } from './config.js'
 import { AcpAgentProcess, applyConfigOptions } from './agent-process.js'
 import { addUsage, ChunkTranslator, metaUsage, usageDelta } from './chunk-translator.js'
@@ -211,7 +212,7 @@ export class AcpAdapter extends LlmAdapter {
   async advertisedModels(provider: string, signal?: AbortSignal): Promise<readonly AcpAdvertisedModel[]> {
     const profile = this.profiles().get(provider)
     if (profile === undefined)
-      throw new LlmError(`${PLUGIN_ID}: no ACP agent is configured for provider "${provider}"`, 'PROVIDER_NOT_FOUND')
+      throw llmFailure(`${PLUGIN_ID}: no ACP agent is configured for provider "${provider}"`, 'PROVIDER_NOT_FOUND')
     return this.agent(provider, profile).discoverModels(profile.cwd ?? homedir(), signal)
   }
 
@@ -374,7 +375,7 @@ export class AcpAdapter extends LlmAdapter {
     const route = options.provider
     const profile = this.profiles().get(route)
     if (profile === undefined)
-      throw new LlmError(`${PLUGIN_ID}: no ACP agent is configured for provider "${route}"`, 'PROVIDER_NOT_FOUND')
+      throw llmFailure(`${PLUGIN_ID}: no ACP agent is configured for provider "${route}"`, 'PROVIDER_NOT_FOUND')
     const signal = options.signal
     if (signal?.aborted) {
       yield { type: 'finish', reason: { kind: 'aborted', failure: failure('ABORTED', 'request aborted before start') } }

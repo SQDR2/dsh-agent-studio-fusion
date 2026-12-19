@@ -9,6 +9,14 @@
  * | Model-facing tool table | carried in `system-prompt/assemble` | owned by the selected executor's `describe()` |
  * | Programmatic dispatch | `ctx.tools.execute(input)` runs ONE call | `ctx.tools.execute(batch)` runs a raw call batch |
  *
+ * 0.3.0 replaced the executor contract with root tool registries:
+ *
+ * | Concern | 0.2.2 | 0.3.0 |
+ * | --- | --- | --- |
+ * | Per-scope presentation | `setExecutor(executor)` | `setRoot(registry)`, a `ToolRegistry` |
+ * | Model-facing tool table | the executor's `describe()` | the root's `getAll(scope)` |
+ * | Registration projection | `ctx.tools.schemas(scope)` | `ctx.tools.getAll(scope)` + `projectToolSchema()` |
+ *
  * Fusion must not depend on the newer symbols at import time: this repository typechecks
  * against the published 0.2.0-rc.2 declarations, which declare neither `setExecutor` nor
  * the batch overload. Every newer capability is read structurally from the live service
@@ -50,6 +58,22 @@ async function resolveNativeExecutor(): Promise<NativeExecutorConstructor | unde
 let nativeExecutor: NativeExecutorConstructor | undefined
 
 /**
+ * The deployment's native root registry constructor, when this Host ships one.
+ *
+ * 0.3.0 publishes it from `@deepseek-ai/dsh-tools/pipeline`, the same package that
+ * owns the batch pipeline the built-in `tool-registry-native` row mounts. A Host
+ * without that subpath answers `undefined`, which leaves the root branch inert.
+ */
+async function resolveNativeRoot(): Promise<NativeRootConstructor | undefined> {
+  try {
+    const module = await import('@deepseek-ai/dsh-tools/pipeline') as { NativeToolRegistry?: NativeRootConstructor }
+    return typeof module.NativeToolRegistry === 'function' ? module.NativeToolRegistry : undefined
+  } catch { return undefined }
+}
+
+let nativeRoot: NativeRootConstructor | undefined
+
+/**
  * Resolution starts at module load, not at plugin load.
  *
  * Scope installation is synchronous and can happen through any composition that mounts
@@ -58,6 +82,7 @@ let nativeExecutor: NativeExecutorConstructor | undefined
  * time `apply()` finishes.
  */
 const executorReady: Promise<void> = resolveNativeExecutor().then((Native) => { nativeExecutor = Native })
+const rootReady: Promise<void> = resolveNativeRoot().then((Native) => { nativeRoot = Native })
 
 /** Model-facing tool schema as the 0.2.2 executor contract spells it. */
 export interface ToolSchemaLike {
@@ -66,6 +91,22 @@ export interface ToolSchemaLike {
   readonly parameters: Record<string, unknown>
   readonly deferLoading?: boolean
 }
+
+/** One entry of a root registry: the definition plus everything else a call needs. */
+interface RootEntryLike extends ToolSchemaLike {
+  readonly output?: unknown
+}
+
+/** The root-registry members Fusion reads and delegates. */
+interface RootLike {
+  register(tool: unknown): () => void
+  include(registry: unknown): () => void
+  get(name: string, scope?: unknown): RootEntryLike | undefined
+  getAll(scope?: unknown): readonly RootEntryLike[]
+}
+
+/** Structural constructor of the 0.3.0 native root registry. */
+type NativeRootConstructor = new () => RootLike
 
 /** Structural view of a canonical tool result (identical on both releases). */
 export interface ToolExecutionOutcome {
@@ -82,9 +123,11 @@ export interface ToolExecutionOutcome {
 export interface ScopedToolService {
   presentAs?(mode: 'native' | 'ptc'): () => void
   setExecutor?(executor: unknown): () => void
+  setRoot?(registry: unknown): () => void
+  get?(name: string): unknown
+  getAll?(scope?: unknown): readonly RootEntryLike[]
   restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
   guard?(guard: (exec: never) => string | undefined): () => void
-  get?(name: string): unknown
   schemas?(scope?: unknown): readonly ToolSchemaLike[]
   execute?(input: unknown): Promise<unknown>
 }
@@ -123,6 +166,11 @@ export function usesToolExecutors(tools: ScopedToolService): boolean {
   return typeof tools.setExecutor === 'function'
 }
 
+/** Whether this Host replaced the executor contract with root tool registries. */
+export function usesToolRoots(tools: ScopedToolService): boolean {
+  return typeof tools.setRoot === 'function'
+}
+
 /**
  * Resolve the deployment's native executor once, before any Agent exists.
  *
@@ -134,6 +182,13 @@ export function usesToolExecutors(tools: ScopedToolService): boolean {
  */
 export async function prepareToolSeam(ctx: Context): Promise<void> {
   const tools = ctx.tools as unknown as ScopedToolService
+  if (usesToolRoots(tools)) {
+    await rootReady
+    if (nativeRoot === undefined) {
+      ctx.logger.warn('dsh-agent-studio-fusion: this Host selects root tool registries but publishes no @deepseek-ai/dsh-tools/pipeline NativeToolRegistry; Fusion roles keep the deployment tool table')
+    }
+    return
+  }
   if (!usesToolExecutors(tools)) return
   await executorReady
   if (nativeExecutor === undefined) {
@@ -148,13 +203,14 @@ export async function prepareToolSeam(ctx: Context): Promise<void> {
  * `system-prompt/assemble` waterfall. Re-selecting is free there, so the caller keeps its
  * own disposer per ceiling.
  *
- * 0.2.2 replaced that with a per-scope executor whose `describe()` builds the table. Three
- * properties of that contract shape this function:
+ * 0.2.2 replaced that with a per-scope executor whose `describe()` builds the table, and
+ * 0.3.0 replaced the executor with a per-scope root registry whose `getAll()` builds it.
+ * Three properties of both later contracts shape this function:
  *
  * - A restriction cannot stand in for it: restrictions never apply to the viewing scope's
  *   own registrations, and the tools a role ceiling narrows are exactly that (Fusion's own
  *   capabilities, a preset's `write`/`edit`).
- * - `setExecutor` may be called only once per scope, and it throws on a second call.
+ * - `setExecutor`/`setRoot` may be called only once per scope, and it throws on a second call.
  * - Disposing it leaves the selection *unavailable* rather than restoring the previous one.
  *
  * Fusion installs and detaches its role scope repeatedly on one Agent (a model-menu switch
@@ -175,6 +231,7 @@ export function installNativePresentation(
 ): (() => void) | undefined {
   const tools = scope.tools as unknown as ScopedToolService
   if (typeof tools.presentAs === 'function') return tools.presentAs('native')
+  if (typeof tools.setRoot === 'function') return installRootPresentation(agent, scope, tools, permit, owned)
   if (typeof tools.setExecutor !== 'function') return undefined
   const standing = executors.get(agent)
   if (standing !== undefined) {
@@ -267,12 +324,143 @@ class RestrictedExecutor {
 }
 
 /**
+ * The one root-registry registration each Agent keeps for its lifetime (0.3.0+).
+ *
+ * Same rationale as the executor handle: `setRoot()` accepts one root per scope and
+ * leaves the selection unavailable when disposed, while Fusion installs and detaches a
+ * role scope repeatedly over one Agent's life. The registration is keyed by the Agent
+ * OBJECT, so a resumed Agent that shares a durable id cannot inherit a stale ceiling.
+ */
+const roots = new WeakMap<object, RootHandle>()
+
+/**
+ * Select a narrowed native root for one Agent, once, and swap ceilings into it.
+ * @param agent - the Agent whose scope this is; the registration is keyed by the object.
+ * @param scope - the Agent's own (scoped) context.
+ * @param tools - `scope.tools` with `setRoot` present.
+ * @param permit - the role's permitted names, or undefined when the role has no ceiling.
+ * @param owned - whether Fusion currently owns this role's table.
+ * @returns a function that detaches this install's ceiling; never unregisters the root.
+ */
+function installRootPresentation(
+  agent: object,
+  scope: Context,
+  tools: ScopedToolService,
+  permit: () => readonly string[] | undefined,
+  owned: () => boolean,
+): (() => void) | undefined {
+  const standing = roots.get(agent)
+  if (standing !== undefined) {
+    standing.install(permit, owned)
+    return () => standing.release()
+  }
+  const Root = nativeRoot
+  if (Root === undefined) {
+    scope.logger.warn('dsh-agent-studio-fusion: no native tool root registry is available on this Host, so Fusion roles keep the deployment tool table')
+    return undefined
+  }
+  const wrapped = new RestrictedRoot(new Root())
+  const handle = new RootHandle(wrapped, tools.setRoot!(wrapped))
+  roots.set(agent, handle)
+  handle.install(permit, owned)
+  return () => handle.release()
+}
+
+/** Keeps one Agent's root selection and treats install/release as a ceiling stack. */
+class RootHandle {
+  private layers: { permit: () => readonly string[] | undefined; owned: () => boolean }[] = []
+
+  constructor(
+    private readonly root: RestrictedRoot,
+    private readonly disposer: () => void,
+  ) {
+    this.root.bind(() => this.layers.at(-1))
+  }
+
+  install(permit: () => readonly string[] | undefined, owned: () => boolean): void {
+    this.layers.push({ permit, owned })
+  }
+
+  release(): void {
+    this.layers.pop()
+  }
+}
+
+/**
+ * A native root whose model-facing entries are the role's permitted subset.
+ *
+ * Registration and inclusion delegate untouched, and so does lookup: the ceiling here is
+ * a declaration contract, while the deny-only guard and `tools.restrict()` remain the
+ * gates that refuse a call. The active layer is read per query, so a work-order or lease
+ * change reaches the next request without touching the root selection.
+ */
+class RestrictedRoot implements RootLike {
+  private layer: (() => { permit: () => readonly string[] | undefined; owned: () => boolean } | undefined) = () => undefined
+
+  constructor(private readonly native: RootLike) {}
+
+  bind(layer: () => { permit: () => readonly string[] | undefined; owned: () => boolean } | undefined): void {
+    this.layer = layer
+  }
+
+  register(tool: unknown): () => void {
+    return this.native.register(tool)
+  }
+
+  include(registry: unknown): () => void {
+    return this.native.include(registry)
+  }
+
+  get(name: string, scope?: unknown): RootEntryLike | undefined {
+    const permitted = this.permitted()
+    return permitted !== undefined && !permitted.has(name) ? undefined : this.native.get(name, scope)
+  }
+
+  getAll(scope?: unknown): readonly RootEntryLike[] {
+    const all = this.native.getAll(scope)
+    const permitted = this.permitted()
+    return permitted === undefined ? all : all.filter(entry => permitted.has(entry.name))
+  }
+
+  /** The ceiling in force for this query, or undefined when the whole table stands. */
+  private permitted(): Set<string> | undefined {
+    const active = this.layer()
+    // Nothing installed or not owned: the deployment's whole table stands.
+    if (active === undefined || !active.owned()) return undefined
+    // No ceiling is not an empty ceiling: an undefined list keeps the whole table.
+    const permit = active.permit()
+    return permit === undefined ? undefined : new Set(permit)
+  }
+}
+
+/**
+ * Project the entries a scope can call onto the model-facing schema fields.
+ *
+ * 0.2.2 exposed this as `ctx.tools.schemas(scope)`; 0.3.0 removed it and left
+ * `ctx.tools.getAll(scope)`, whose entries already carry the same three fields.
+ * @param tools - `ctx.tools`.
+ * @param scope - the viewing Agent or preset.
+ * @returns one schema per entry, in registration order.
+ */
+export function toolSchemas(tools: ScopedToolService, scope: unknown): readonly ToolSchemaLike[] {
+  if (typeof tools.schemas === 'function') return tools.schemas(scope)
+  if (typeof tools.getAll !== 'function') return []
+  return tools.getAll(scope).map(definition => ({
+    name: definition.name,
+    description: definition.description,
+    parameters: definition.parameters,
+    ...(definition.deferLoading === undefined ? {} : { deferLoading: definition.deferLoading }),
+  }))
+}
+
+/**
  * Run one programmatic call through the guarded pipeline on either release.
  *
  * 0.2.1 takes the call itself; 0.2.2 takes a raw batch, where `arguments` is the model's
  * JSON string and the outcome is correlated by `callId`. `log` is deliberately omitted on
  * the batch path: neither release records `tool/call`/`tool/result` for a call Fusion
  * dispatches outside a model step, and passing it would invent root events.
+ * 0.3.0 keeps the same batch shape, so both later contracts share that branch.
  * @param tools - `ctx.tools`.
  * @param call - the single call to dispatch.
  * @returns its canonical settled result.
@@ -282,7 +470,7 @@ export async function executeSingleTool(
   call: SingleToolCall,
 ): Promise<ToolExecutionOutcome> {
   if (typeof tools.execute !== 'function') throw new Error('This Host exposes no ctx.tools.execute; Fusion cannot dispatch a native check')
-  if (!usesToolExecutors(tools)) {
+  if (!usesToolExecutors(tools) && !usesToolRoots(tools)) {
     return await tools.execute({
       callId: call.callId, rootCallId: call.rootCallId, parent: call.parent,
       name: call.name, arguments: call.arguments, agent: call.agent, signal: call.signal,

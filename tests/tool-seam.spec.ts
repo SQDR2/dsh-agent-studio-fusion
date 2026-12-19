@@ -4,7 +4,9 @@ import {
   executeSingleTool,
   installNativePresentation,
   rootCallIdOf,
+  toolSchemas,
   usesToolExecutors,
+  usesToolRoots,
   type ScopedToolService,
 } from '../src/host/tool-seam.js'
 
@@ -37,10 +39,68 @@ function batchTools(overrides: Partial<ScopedToolService> = {}) {
   return { service, setExecutor, execute }
 }
 
+/** The 0.3.0 service: a root registry owns the table, and `execute` still takes the batch. */
+function rootTools(overrides: Partial<ScopedToolService> = {}) {
+  const setRoot = vi.fn((_registry: unknown) => () => {})
+  const execute = vi.fn(async (input: unknown) => ({
+    results: [{ callId: (input as { calls: { id: string }[] }).calls[0]!.id, result: { isError: false, content: [], value: { kind: 'foreground' } } }],
+  }))
+  const service: ScopedToolService = {
+    setRoot, execute,
+    getAll: () => [{ name: 'read', description: 'read a file', parameters: { type: 'object' } }],
+    ...overrides,
+  }
+  return { service, setRoot, execute }
+}
+
 describe('tool seam', () => {
   it('detects the executor contract by the function, never by a version string', () => {
     expect(usesToolExecutors(legacyTools().service)).toBe(false)
     expect(usesToolExecutors(batchTools().service)).toBe(true)
+  })
+  it('detects the root-registry contract by `setRoot`', () => {
+    expect(usesToolRoots(legacyTools().service)).toBe(false)
+    expect(usesToolRoots(batchTools().service)).toBe(false)
+    expect(usesToolRoots(rootTools().service)).toBe(true)
+  })
+
+  it('projects the model-facing table from `getAll` when the Host has no `schemas`', () => {
+    const { service } = rootTools()
+    expect(toolSchemas(service, {})).toEqual([{ name: 'read', description: 'read a file', parameters: { type: 'object' } }])
+    // A Host that still answers `schemas` keeps its own projection.
+    const legacy = legacyTools()
+    expect(toolSchemas(legacy.service, {})).toEqual([schema('read')])
+  })
+
+  it('selects a narrowed root once per Agent and stacks the ceiling', () => {
+    const { service, setRoot } = rootTools()
+    const agent = {}
+    const scope = { tools: service, logger: { warn: vi.fn() } } as unknown as Context
+    const dispose = installNativePresentation(agent, scope, () => ['read'], () => true)
+    expect(setRoot).toHaveBeenCalledTimes(1)
+    // The registry Fusion selects is a full `ToolRegistry`, not an executor shape.
+    const root = setRoot.mock.calls[0]![0] as Record<string, unknown>
+    for (const member of ['register', 'include', 'get', 'getAll']) expect(root[member]).toBeTypeOf('function')
+    // A second install on the same Agent swaps the ceiling instead of re-selecting a root,
+    // because `setRoot()` throws on a second call for one scope.
+    const second = installNativePresentation(agent, scope, () => undefined, () => false)
+    expect(setRoot).toHaveBeenCalledTimes(1)
+    expect(second).toBeTypeOf('function')
+    dispose?.()
+    second?.()
+  })
+
+  it('dispatches a single call as a raw batch on the root contract', async () => {
+    const { service, execute } = rootTools()
+    const outcome = await executeSingleTool(service, {
+      name: 'bash', arguments: { command: 'true' }, agent: undefined, callId: 'check-root',
+      signal: new AbortController().signal, rootCallId: 'delegate-root',
+    })
+    // 0.3.0 removed the single-call input: the call must arrive as the model's JSON string.
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
+      calls: [{ type: 'tool-call', id: 'check-root', name: 'bash', arguments: '{"command":"true"}' }],
+    }))
+    expect(outcome.value).toEqual({ kind: 'foreground' })
   })
 
   it('presents natively with the mode selector on 0.2.1', () => {

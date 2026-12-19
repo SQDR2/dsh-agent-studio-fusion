@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { createUserMessage, isAgentLoopRequest, LlmError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import { llmFailure } from './llm-failure.js'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -110,7 +111,7 @@ export class NativeContextGuard {
       catch (error) {
         const reason = `Fusion 上下文检查失败：${error instanceof Error ? error.message : String(error)}`
         if (!auxiliary && request.purpose !== 'session-title') guard.blocked(owner, reason)
-        yield { type: 'finish', reason: { kind: 'error', failure: new LlmError(reason, 'FUSION_CONTEXT_UNAVAILABLE').failure } }
+        yield { type: 'finish', reason: { kind: 'error', failure: llmFailure(reason, 'FUSION_CONTEXT_UNAVAILABLE').failure } }
         return
       }
       request.signal?.throwIfAborted()
@@ -122,7 +123,7 @@ export class NativeContextGuard {
         const reason = `Fusion 上下文 ${check.measurement.inputTokens} 超过本轮预算 ${check.budget}（估算）`
         if (isAgentLoopRequest(request) && request.purpose === undefined) guard.#rejected.set(agent, { owner, recordId, ...check })
         else if (!auxiliary && request.purpose !== 'session-title') guard.blocked(owner, reason)
-        yield { type: 'finish', reason: { kind: 'error', failure: new LlmError(reason, FUSION_CONTEXT_BUDGET).failure } }
+        yield { type: 'finish', reason: { kind: 'error', failure: llmFailure(reason, FUSION_CONTEXT_BUDGET).failure } }
         return
       }
       if (isAgentLoopRequest(request) && request.purpose === undefined) guard.#rejected.delete(agent)

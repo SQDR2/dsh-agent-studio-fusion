@@ -17,7 +17,7 @@ function setup() {
   cleanup.push(async () => { dispose(); await ctx.fiber.dispose(); store.close() })
   const stream = (next: () => AsyncIterable<StreamChunk>, signal?: AbortSignal) => ctx.waterfall('llm/stream', {
     provider: 'fixture', model: 'worker', sessionId: agent.id, purpose: 'compaction', maxTokens: 65536, messages: [], signal,
-  } as GenerateOptions, next)
+  } as unknown as GenerateOptions, next)
   const rows = () => store.listDocumentIds('usage:').map(id => store.readDocument(id)!.value as NativeUsageRecord)
   return { store, stream, rows }
 }

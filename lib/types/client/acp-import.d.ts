@@ -70,7 +70,6 @@ export interface AcpFormSnapshot<T = any> {
     user: unknown;
     revision: number | undefined;
     writable: boolean;
-    mode?: 'host' | 'memory';
 }
 /** Bind the dsh-fusion ConfigForm instance to an external store readable by React. */
 export declare function bindAcpConfigForm(form: ConfigForm<any>): () => void;

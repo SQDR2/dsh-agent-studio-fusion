@@ -33,7 +33,7 @@ function loopBuilt(system: string): GenerateOptions {
       { role: 'system', content: [{ type: 'text', text: system }] },
       { role: 'user', content: [{ type: 'text', text: '修一下弹窗的伸缩方向' }] },
     ],
-  } as unknown as GenerateOptions
+  } as unknown as unknown as GenerateOptions
 }
 
 describe('Fusion Lead detection on the Antigravity route', () => {
@@ -59,7 +59,7 @@ describe('Fusion Lead detection on the Antigravity route', () => {
   })
 
   it('prefers an explicitly supplied system prompt', () => {
-    const options = { ...loopBuilt(LEAD.model), system: 'REVIEW_POLICY: answer with one JSON object' } as GenerateOptions
+    const options = { ...loopBuilt(LEAD.model), system: 'REVIEW_POLICY: answer with one JSON object' } as unknown as GenerateOptions
     expect(systemPromptOf(options)).toBe('REVIEW_POLICY: answer with one JSON object')
   })
 })

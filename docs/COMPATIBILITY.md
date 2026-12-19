@@ -1,17 +1,33 @@
 # DSH compatibility
 
-Fusion supports **DeepSeek Harness 0.2.1-rc.5 and later releases through the 0.2 line**
-(`>=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.2 <0.3.0-0`) on **Node 24 or newer** (`engines.node` is `>=24.0.0`).
+Fusion supports **DeepSeek Harness 0.2.1-rc.5 and later releases through the 0.3 line**
+(`>=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.4`) on **Node 24 or newer**
+(`engines.node` is `>=24.0.0`).
 It is an ordinary external plugin: it uses only DSH's public plugin APIs and
 never patches, replaces or rebuilds DSH itself. `engines.dsh` declares the supported runtime, and every
 `@deepseek-ai/dsh*` peer uses the same range. 0.2.1-rc.5 is the tested floor rather than a guess: this release is
 developed and verified against that Host checkout on Node 24.13.0, and it publishes the `WebServer.getOrigin()`
 origin accessor the ACP Sidekick bridge resolves its endpoint from (0.2.0-rc.2 did not).
 
+The 0.3 line is verified against **0.3.0-rc.4**, whose tool runtime replaced scoped executors with root
+tool registries. Fusion adapts through the same structural seam instead of a version check, so one build
+serves both lines:
+
+| Concern | 0.2.x | 0.3.0-rc.4 |
+| --- | --- | --- |
+| Role tool ceiling | `setExecutor()`, or `presentAs('native')` on 0.2.1 | `setRoot()` over a narrowed `NativeToolRegistry` |
+| Model-facing table | the executor's `describe()`, else the `system-prompt/assemble` payload | the root's `getAll()`, else the same payload when a Host still carries it |
+| Registration projection | `ctx.tools.schemas(scope)` | `ctx.tools.getAll(scope)` projected onto name/description/parameters |
+| Programmatic dispatch | single input (0.2.1) or raw batch (0.2.2) | raw batch |
+| Provider failure codes | any string on `LlmError` | `LlmError.fromFailure()`, because the constructor takes only built-in codes |
+| Deployment model catalog | `sessionController.modelCatalog()` | `modelController.catalog()` |
+| Continuable subagent provider | `prepareContinuable()` | `continuable: true` |
+
 ## What Fusion depends on
 
 Public services always used (`ctx.*`): `agents`, `subagents`, `sessions`, `sessionQuery`, `sessionController`
-(`modelCatalog`, `selectModel`, `resolveAgent`), `llm` (`stream` hooks, `resolveModelInfo`, `registerAdapter`),
+(`selectModel`, `resolveAgent`), `modelController` (`catalog`, when the Host exposes it), `llm` (`stream` hooks,
+`resolveModelInfo`, `registerAdapter`),
 `tools` (`guard`, `execute`, per-agent catalog), `commands`, `webServer`, `agentDefaultModel`, `logger`.
 
 Services Fusion looks up at runtime (`ctx.get`), with what happens when one is missing:

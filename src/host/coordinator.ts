@@ -399,7 +399,11 @@ export class FusionCoordinator {
   #isNestedCheck(exec: Readonly<ToolExecution>): boolean {
     const nested = this.#nestedChecks.get(exec.callId)
     if (nested === undefined || nested.agent !== exec.agent) return false
-    return nested.parent === exec.parent || exec.parent === undefined
+    // 0.3.0 wraps the enclosing call in a `ToolCallParent` ({ token, environment }); the
+    // 0.2.x contracts carried that token itself. Read the token out of either shape.
+    const enclosing = exec.parent as unknown as { token?: symbol } | symbol | undefined
+    const token = typeof enclosing === 'object' && enclosing !== null ? enclosing.token : enclosing
+    return nested.parent === token || exec.parent === undefined
   }
   readonly #reads = new Map<string, number>()
   readonly #held = new Map<TaskId, LeaseRecord>()

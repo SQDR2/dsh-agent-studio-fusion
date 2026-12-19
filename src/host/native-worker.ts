@@ -106,8 +106,16 @@ export class NativeWorkerTransport {
   }
 
   assertAvailable(): void {
-    const provider = this.ctx.subagents.getProvider(this.provider)
-    if (!provider?.prepareContinuable || provider.inheritsParentContext !== false) {
+    // 0.2.x declared `prepareContinuable()`; 0.3.0 registers the same capability as
+    // `continuable: true` and lets the subagent manager create and own the child. Either
+    // spelling means "local continuable provider", so probe both instead of one release.
+    const provider = this.ctx.subagents.getProvider(this.provider) as unknown as {
+      readonly continuable?: boolean
+      readonly prepareContinuable?: unknown
+      readonly inheritsParentContext: boolean
+    } | undefined
+    const continuable = provider?.continuable === true || typeof provider?.prepareContinuable === 'function'
+    if (!continuable || provider?.inheritsParentContext !== false) {
       throw new Error(`Fusion requires an independent continuable provider: ${this.provider}`)
     }
   }

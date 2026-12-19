@@ -186,7 +186,7 @@ async function runAdapter(adapter: AcpAdapter, sessionId: string | undefined, ex
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
     signal: controller.signal,
     ...extra,
-  } as GenerateOptions
+  } as unknown as GenerateOptions
   for await (const chunk of adapter.stream(options)) chunks.push(chunk)
   return chunks
 }
@@ -682,7 +682,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     const h = harness()
     const log = logPath()
     const adapter = adapterWith(h, log)
-    await runAdapter(adapter, SESSION, { purpose: 'compaction' } as Partial<GenerateOptions>)
+    await runAdapter(adapter, SESSION, { purpose: 'compaction' } as unknown as Partial<GenerateOptions>)
     adapter.dispose()
     expect(sessionNews(log)[0]!.mcpServers).toEqual([])
   })
@@ -725,7 +725,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
       for await (const _chunk of adapter.stream({
         provider: 'devin', model: 'default', sessionId: SESSION as GenerateOptions['sessionId'],
         messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }], signal: controller.signal,
-      } as GenerateOptions)) { /* drain */ }
+      } as unknown as GenerateOptions)) { /* drain */ }
     })().catch(() => {})
     await until(() => sessionNews(log).length === 1, 'the first session/new')
     controller.abort()
@@ -805,7 +805,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     const stream = adapter.stream({
       provider: 'devin', model: 'default', sessionId: SESSION as GenerateOptions['sessionId'],
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }], signal: controller.signal,
-    } as GenerateOptions)
+    } as unknown as GenerateOptions)
     // Stop after the first chunk: the turn never finishes, so its capability must go.
     for await (const _chunk of stream) break
     expect((await rpc(h.bridge, `token-${SESSION}`, 'tools/list')).body!.error).toMatchObject({ code: -32001 })
@@ -821,7 +821,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     await runAdapter(adapter, SESSION)
     expect(await listedTools(h.bridge, `token-${SESSION}`)).toEqual(['read', 'bash'])
     // A compaction request borrows the Worker's DSH session id; its own setup fails.
-    const chunks = await runAdapter(adapter, SESSION, { provider: 'compact', purpose: 'compaction' } as Partial<GenerateOptions>)
+    const chunks = await runAdapter(adapter, SESSION, { provider: 'compact', purpose: 'compaction' } as unknown as Partial<GenerateOptions>)
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error' } })
     // The Worker's capability is untouched: it still lists (and may call) its real tools.
     expect(await listedTools(h.bridge, `token-${SESSION}`)).toEqual(['read', 'bash'])
@@ -844,7 +844,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
         provider: 'compact', model: 'default', purpose: 'compaction',
         sessionId: SESSION as GenerateOptions['sessionId'],
         messages: [{ role: 'user', content: [{ type: 'text', text: 'summarise' }] }], signal: controller.signal,
-      } as GenerateOptions)) { /* drain */ }
+      } as unknown as GenerateOptions)) { /* drain */ }
     })().catch(() => {})
     await until(() => sessionNews(compactionLog).length === 1, 'the compaction session/new')
     controller.abort()
@@ -862,7 +862,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
       undefined, undefined, h.bridge)
     await runAdapter(adapter, SESSION)
     expect(await listedTools(h.bridge, `token-${SESSION}`)).toEqual(['read', 'bash'])
-    const chunks = await runAdapter(adapter, SESSION, { provider: 'compact', purpose: 'compaction' } as Partial<GenerateOptions>)
+    const chunks = await runAdapter(adapter, SESSION, { provider: 'compact', purpose: 'compaction' } as unknown as Partial<GenerateOptions>)
     expect(JSON.stringify(chunks.at(-1))).toContain('TIMEOUT')
     expect(await listedTools(h.bridge, `token-${SESSION}`)).toEqual(['read', 'bash'])
     adapter.dispose()
@@ -877,7 +877,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     // close it — and it must do so exactly once.
     const effort = vi.spyOn(AcpAgentProcess.prototype, 'selectEffort').mockRejectedValue(new Error('effort switch refused'))
     try {
-      const chunks = await runAdapter(adapter, SESSION, { reasoningEffort: 'high' } as Partial<GenerateOptions>)
+      const chunks = await runAdapter(adapter, SESSION, { reasoningEffort: 'high' } as unknown as Partial<GenerateOptions>)
       expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error' } })
       expect(closed).toHaveBeenCalledTimes(1)
       // The declaration was made, and the capability that came with it is gone.
@@ -900,7 +900,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     try {
       // The second turn reuses the stored binding, so #revokeBridge owns the close and the
       // catch must not close it a second time.
-      const chunks = await runAdapter(adapter, SESSION, { reasoningEffort: 'high' } as Partial<GenerateOptions>)
+      const chunks = await runAdapter(adapter, SESSION, { reasoningEffort: 'high' } as unknown as Partial<GenerateOptions>)
       expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error' } })
       expect(closed).toHaveBeenCalledTimes(1)
       expect(sessionNews(log)).toHaveLength(1)
@@ -921,7 +921,7 @@ describe('ACP adapter — real session/new carries the bridge only for a Sidekic
     for await (const chunk of adapter.stream({
       provider: 'devin', model: 'default', sessionId: SESSION as GenerateOptions['sessionId'],
       messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }], signal: controller.signal,
-    } as GenerateOptions)) {
+    } as unknown as GenerateOptions)) {
       last = chunk
       if (chunk.type === 'finish' && revokedBeforeFinish === undefined) {
         // The caller stops right after the error finish; the grant must already be dead.

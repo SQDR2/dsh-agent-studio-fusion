@@ -12,6 +12,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { AcpWorkerFacts } from './bridge.js'
 import type { AcpHost, AcpHostAgent } from './host.js'
 import type { AcpAgentProfile } from './types.js'
@@ -21,7 +22,7 @@ import process from 'node:process'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { AcpToolBridge, ACP_MCP_PATH } from './bridge.js'
 import { installAcpBridgeRoute } from './bridge-route.js'
-import { executeSingleTool } from '../tool-seam.js'
+import { executeSingleTool, toolSchemas } from '../tool-seam.js'
 import type { ScopedToolService } from '../tool-seam.js'
 import { AcpAdapter } from './adapter.js'
 import { ContextWindows } from './context-windows.js'
@@ -139,7 +140,7 @@ export function installAcp(ctx: Context, options: InstallAcpOptions): () => void
   const bridge = new AcpToolBridge({
     agentOf: sessionId => agents()?.get(SessionId(sessionId)) as Agent | undefined,
     workerFacts: agent => options.coordinator()?.workerFacts(agent),
-    schemasOf: agent => ctx.tools.schemas(agent),
+    schemasOf: agent => toolSchemas(ctx.tools as unknown as ScopedToolService, agent) as unknown as readonly ToolSchema[],
     // The bridge is written against one call; the seam picks the transport that this
     // Host actually exposes (0.2.1 single input, 0.2.2 one-call raw batch).
     execute: input => executeSingleTool(ctx.tools as unknown as ScopedToolService, input),

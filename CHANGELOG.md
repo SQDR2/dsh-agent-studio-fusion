@@ -20,6 +20,16 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.9.0 — 2026-12-19
+
+- Run on DeepSeek Harness 0.3.0-rc.4. 0.3.0 replaced the scoped tool executor with root tool registries, narrowed `LlmError` to its built-in codes, and moved the deployment model catalog off the Session controller; this release adapts each one through the existing structural seam, so the same build still runs the 0.2 line. `engines.dsh` and every `@deepseek-ai/dsh*` peer now accept `^0.3.0-rc.4` as well.
+- A role's tool ceiling is installed with `setRoot()` over a narrowed `NativeToolRegistry`, and the model-facing table comes from that root's `getAll()`; the `ctx.tools.schemas()` call has no successor, so the projection reads the entries directly. Programmatic checks dispatch as the raw batch 0.3.0 accepts.
+- Provider-owned failure codes (`AGY_ERROR`, `BUSY`, `MODEL_NOT_FOUND`, the Fusion context codes and the rest) go through `LlmError.fromFailure()`, because the 0.3.0 constructor takes only `BuiltinLlmFailureCode`.
+- The model catalog is read from `modelController.catalog()` and its types from `@deepseek-ai/dsh-api-settings-controller/types`; a Host without that service keeps the LLM-registry fallback.
+- A continuable subagent provider is recognized by either spelling: `continuable: true` on 0.3.0, `prepareContinuable()` on 0.2.x. A nested check still proves its enclosing call, now by reading `parent.token` out of the `ToolCallParent` wrapper.
+- Client side: React 19 types, `mode` dropped from the ACP form snapshot, and the tool slots read `sessionId` from the Session standard props.
+- Coverage: typecheck and the full suite (86 files, 753 cases) against 0.3.0-rc.4 declarations and React 19, plus new seam cases for the root-registry contract: detection, one-time root selection with a stacked ceiling, `getAll()` projection, and batch dispatch. No paid provider run claimed.
+
 ## 1.8.0 — 2026-12-18
 
 - Require explicit user approval for every ordinary role-separated implementation plan before acquiring the writer lease, creating a Sidekick Goal or dispatching a bridge. Feedback creates a new revision; cancellation and stale clicks do not dispatch. Scope expansion and acceptance amendments require a fresh approval.

@@ -10,7 +10,8 @@
 import { dirname, join } from 'node:path'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { LlmAdapter, LlmError, type GenerateOptions, type LlmModelInfo, type LlmProviderInfo, type LlmResolvedModelInfo, type RequestMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, type GenerateOptions, type LlmModelInfo, type LlmProviderInfo, type LlmResolvedModelInfo, type RequestMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { llmFailure } from '../llm-failure.js'
 import { Err, NETWORK_RETRY_DELAYS_MS, accountsShareSingleEgress, isAccountScopedFailure, isAuthoritativeAuthError, looksLikeAuthFailure, looksLikeAuthVerificationJitter, looksLikeContextWindowExceeded, looksLikeEligibilityFailure, looksLikeHardRateLimit, looksLikeNetworkError, looksLikeRateLimit, networkRetryDelayMs, shouldMarkAuthRequired, ELIGIBILITY_ERROR_HINT, PROVIDER_ID, type PluginConfig } from './types.js'
 import { modelFamilyOf, type ManagedAccount, type ModelFamily } from './pool-types.js'
 import type { AccountPoolManager } from './pool.js'
@@ -1033,7 +1034,7 @@ export class AgyAdapter extends LlmAdapter {
     model: LlmResolvedModelInfo
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>
   }> {
-    if (signal?.aborted) throw signal.reason ?? new LlmError('aborted', 'ABORTED')
+    if (signal?.aborted) throw signal.reason ?? llmFailure('aborted', 'ABORTED')
     const modelInfo = await this.resolveModel(provider, model, signal)
     return {
       model: modelInfo,
@@ -1106,7 +1107,7 @@ export class AgyAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const cfg = this.deps.getConfig()
     const bin = this.deps.bin()
-    if (!bin) throw new LlmError('agy binary not found on PATH — install it via https://antigravity.google/docs/cli/install', Err.AGY_NOT_INSTALLED)
+    if (!bin) throw llmFailure('agy binary not found on PATH — install it via https://antigravity.google/docs/cli/install', Err.AGY_NOT_INSTALLED)
     const isReview = typeof options.system === 'string' && options.system.includes('REVIEW_POLICY')
     const isTitle = options.purpose === 'session-title'
     // Both probes below need the system prompt, whichever shape it arrived in.
@@ -1116,7 +1117,7 @@ export class AgyAdapter extends LlmAdapter {
     // length/format constraints): see the mode selection below.
     const isAux = options.purpose === 'compaction' || isTitle || isReview
     if (isAux && !isReview && !cfg.allowAuxiliary) {
-      throw new LlmError('auxiliary calls are disabled for the antigravity route (allowAuxiliary: false)', Err.AUX_DISABLED)
+      throw llmFailure('auxiliary calls are disabled for the antigravity route (allowAuxiliary: false)', Err.AUX_DISABLED)
     }
     // Prefer direct native agy_tool cards when the host registered the mirror
     // tool. Code Mode (`run_code` only) still wraps, because that host rejects
@@ -1250,10 +1251,10 @@ export class AgyAdapter extends LlmAdapter {
       } else if (options.reasoningEffort !== undefined) {
         const wanted = String(options.reasoningEffort)
         if (entry && entry.efforts === null) {
-          throw new LlmError('model ' + model + ' has no selectable reasoning efforts', Err.UNSUPPORTED_REASONING_EFFORT)
+          throw llmFailure('model ' + model + ' has no selectable reasoning efforts', Err.UNSUPPORTED_REASONING_EFFORT)
         }
         if (entry && entry.efforts && !entry.efforts.includes(wanted)) {
-          throw new LlmError('reasoning effort ' + wanted + ' is not supported by ' + model, Err.UNSUPPORTED_REASONING_EFFORT)
+          throw llmFailure('reasoning effort ' + wanted + ' is not supported by ' + model, Err.UNSUPPORTED_REASONING_EFFORT)
         }
         effort = wanted
       } else if (entry && entry.efforts) {
@@ -1298,7 +1299,7 @@ export class AgyAdapter extends LlmAdapter {
             }, delayMs)
             const onAbort = () => {
               clearTimeout(timer)
-              reject(new LlmError('aborted during rate-limit spacing', Err.AGY_ERROR))
+              reject(llmFailure('aborted during rate-limit spacing', Err.AGY_ERROR))
             }
             options.signal?.addEventListener('abort', onAbort, { once: true })
           })
@@ -1427,7 +1428,7 @@ export class AgyAdapter extends LlmAdapter {
           const waitStr = countdown !== null && countdown > 0
             ? ` (earliest reset in ${Math.ceil(countdown / 1000)}s)`
             : ''
-          throw new LlmError(`All Antigravity accounts are unavailable: ${why}${waitStr}. Add an account, wait for reset, or run /agy clear-cooldown.`, Err.AGY_ERROR)
+          throw llmFailure(`All Antigravity accounts are unavailable: ${why}${waitStr}. Add an account, wait for reset, or run /agy clear-cooldown.`, Err.AGY_ERROR)
         }
       }
     }
@@ -1677,10 +1678,10 @@ export class AgyAdapter extends LlmAdapter {
         newlySentImageIds.push(...res.stagedIds)
       }
       if (prompt.trim() === '') {
-        throw new LlmError('request carries no user text or images to forward to agy', Err.AGY_ERROR)
+        throw llmFailure('request carries no user text or images to forward to agy', Err.AGY_ERROR)
       }
     } else if (prompt.trim() === '') {
-      throw new LlmError('request carries no user text to forward to agy', Err.AGY_ERROR)
+      throw llmFailure('request carries no user text to forward to agy', Err.AGY_ERROR)
     }
     // Intentionally no prompt-side "recovery boundary" injection: keyword
     // matching on user text (missing/not found/enoent) false-positives and
@@ -1728,7 +1729,7 @@ export class AgyAdapter extends LlmAdapter {
           yield* this.driveSpan(liveRun, rescueFrom, hasToolSupport, isCodeMode, goalContext, supportsGoalUpdate, supportsPlanExit, options.signal)
           return
         }
-        throw new LlmError(
+        throw llmFailure(
           'Duplicate request ignored: an identical request is already running for this session.',
           Err.BUSY,
         )
@@ -1743,7 +1744,7 @@ export class AgyAdapter extends LlmAdapter {
         liveRun === undefined &&
         now - prevPrompt.startedAt < 2_000
       ) {
-        throw new LlmError(
+        throw llmFailure(
           'Duplicate request ignored: an identical request is already running for this session.',
           Err.BUSY,
         )
@@ -1982,7 +1983,7 @@ export class AgyAdapter extends LlmAdapter {
       dispatchHeartbeat.unref?.()
     }
     const dispatchSleep = async (ms: number): Promise<void> => {
-      if (options.signal?.aborted) throw new LlmError('request aborted during dispatch backoff', Err.AGY_ERROR)
+      if (options.signal?.aborted) throw llmFailure('request aborted during dispatch backoff', Err.AGY_ERROR)
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           options.signal?.removeEventListener('abort', onAbort)
@@ -1990,7 +1991,7 @@ export class AgyAdapter extends LlmAdapter {
         }, ms)
         const onAbort = () => {
           clearTimeout(timer)
-          reject(new LlmError('request aborted during dispatch backoff', Err.AGY_ERROR))
+          reject(llmFailure('request aborted during dispatch backoff', Err.AGY_ERROR))
         }
         options.signal?.addEventListener('abort', onAbort, { once: true })
       })
@@ -2065,7 +2066,7 @@ export class AgyAdapter extends LlmAdapter {
           release?.()
           release = null
           if (e instanceof AbortedWaitError) {
-            throw new LlmError('request aborted while waiting for the agy credential slot', Err.AGY_ERROR)
+            throw llmFailure('request aborted while waiting for the agy credential slot', Err.AGY_ERROR)
           }
           if (e instanceof WaitTimeoutError) {
             // The slot never arrived within the hard cap. Retry if allowed,
@@ -2091,14 +2092,14 @@ export class AgyAdapter extends LlmAdapter {
               dispatchBackoffMs = Math.min(dispatchBackoffMs * 2, 15_000)
               continue
             }
-            throw new LlmError(
+            throw llmFailure(
               'could not take the agy credential slot within ' + cfg.dispatchTimeoutMinutes +
               'm (another run may be wedged holding it). Check the console for the dispatch heartbeat, restart DSH if a run is truly stuck.',
               Err.TIMEOUT,
             )
           }
           const detail = e instanceof SlotUnavailableError ? e.message : brief(String(e))
-          throw new LlmError(detail, Err.AGY_ERROR)
+          throw llmFailure(detail, Err.AGY_ERROR)
         }
       }
       dispatchSettled = true
@@ -2153,7 +2154,7 @@ export class AgyAdapter extends LlmAdapter {
     // that owns releaseOnce() until the process-outcome closure takes over.
     if (options.signal?.aborted) {
       releaseOnce()
-      throw new LlmError('request aborted before the agy process was spawned', Err.AGY_ERROR)
+      throw llmFailure('request aborted before the agy process was spawned', Err.AGY_ERROR)
     }
     // Only SECONDARY pool accounts get an isolated HOME. The primary
     // account rides the real system HOME (agy 1.1.15 keeps credentials in
@@ -2200,7 +2201,7 @@ export class AgyAdapter extends LlmAdapter {
         const jitter = Math.floor(Math.random() * 300) // 100~400ms organic jitter
         const targetInterval = this.minSpawnIntervalMs + jitter
         if (elapsed < targetInterval) {
-          if (options.signal?.aborted) throw new LlmError('request aborted before the agy process was spawned', Err.AGY_ERROR)
+          if (options.signal?.aborted) throw llmFailure('request aborted before the agy process was spawned', Err.AGY_ERROR)
           await new Promise<void>((r, reject) => {
             const timer = setTimeout(() => {
               options.signal?.removeEventListener('abort', onAbort)
@@ -2208,7 +2209,7 @@ export class AgyAdapter extends LlmAdapter {
             }, targetInterval - elapsed)
             const onAbort = () => {
               clearTimeout(timer)
-              reject(new LlmError('request aborted before the agy process was spawned', Err.AGY_ERROR))
+              reject(llmFailure('request aborted before the agy process was spawned', Err.AGY_ERROR))
             }
             options.signal?.addEventListener('abort', onAbort, { once: true })
           })
@@ -2296,7 +2297,7 @@ export class AgyAdapter extends LlmAdapter {
     } catch (e) {
       releaseOnce()
       this.clearInFlightPrompt(sessionKey, prompt)
-      throw new LlmError('failed to spawn agy: ' + brief(String(e)), Err.PROCESS_EXIT)
+      throw llmFailure('failed to spawn agy: ' + brief(String(e)), Err.PROCESS_EXIT)
     } finally {
       // Generator abandoned while suspended inside the try (throttle sleep):
       // the async outcome closure below was never created, so nothing else

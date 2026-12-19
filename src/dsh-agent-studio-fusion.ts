@@ -8,9 +8,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ModelModality } from '@deepseek-ai/dsh-llm'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller'
+// 0.3.0 moved the deployment catalog out of the Session controller: the model catalog now
+// answers through `settingsController`'s models namespace, and its types live beside it.
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -97,9 +99,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   backfillHistory(store)
   const budget = new NativeRequestBudget(store, config.authorizationPath)
   const physicalCatalog = async (): Promise<ModelCatalog> => {
-    const sessionController = ctx.get('sessionController') as { modelCatalog: () => Promise<ModelCatalog> } | undefined
-    if (sessionController) {
-      const catalog = await sessionController.modelCatalog()
+    const modelController = ctx.get('modelController') as { catalog: () => Promise<ModelCatalog> } | undefined
+    if (modelController) {
+      const catalog = await modelController.catalog()
       return { ...catalog, groups: catalog.groups.filter((group: ModelCatalog['groups'][number]) => !isFusionProvider(group.id)) }
     }
     const llm = ctx.llm
@@ -294,7 +296,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     } catch (error) { restoreFailure.set(payload.agent.id, String(error)); return { kind: 'reject' } }
     return next()
   }, { prepend: true }))
-  const apiHandler: Parameters<Context['webServer']['register']>[0]['handler'] = async (req, res) => {
+  // `register()` takes a route union now, so name the handler route instead of indexing it.
+  const apiHandler: WebRoute['handler'] = async (req, res) => {
     if (!trustedRequest(req)) return json(res, 403, { error: 'forbidden' })
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -318,8 +321,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           finally { res.off('close', disconnected) }
         }
         if (url.searchParams.get('view') === 'catalog') {
-          const sessionController = ctx.get('sessionController') as { modelCatalog: () => Promise<any> } | undefined
-          return json(res, 200, sessionController ? await sessionController.modelCatalog() : { groups: [] })
+          const modelController = ctx.get('modelController') as { catalog: () => Promise<unknown> } | undefined
+          return json(res, 200, modelController ? await modelController.catalog() : { groups: [] })
         }
         if (url.searchParams.get('view') === 'cache') {
           let pairs: CachePairRoutes[] = []

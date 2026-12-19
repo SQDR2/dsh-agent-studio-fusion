@@ -49,7 +49,6 @@ function createMockForm(options?: {
     value: options?.value ?? { acp: { agents: {} } },
     base: {},
     user: options?.user ?? { acp: { agents: {} } },
-    mode: 'host',
   }
 
   const mutate = vi.fn(async (_ops: readonly SettingsPathOpView[], _rev?: number) => {
