@@ -20,7 +20,7 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
-## 1.9.1 — 2026-12-21
+## 1.9.2 — 2026-12-21
 
 - Bound bridged Lead review and wait calls to a single monotonic budget from the tool call's start (`BRIDGE_REVIEW_CAP_MS` = 165 s for implementation reviews, `BRIDGE_WAIT_CAP_MS` = 150 s for worker waits), so pending bridged reviews expire cleanly without dispatching a Worker and slow approvals use only the remaining bridge wait budget before collecting once.
 - Render Lead implementation plans in `FusionPlanCard` as safe structured Markdown (headings, lists, fenced code, collapsible `Scope` lists, and expandable long file paths) while preserving a toggle to show the exact raw plan text.

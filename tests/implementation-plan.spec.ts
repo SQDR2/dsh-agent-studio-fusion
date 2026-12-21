@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { FusionPlanCard, planDefinition } from '../src/client/FusionPlanCard.js'
 
 it('shows a persistent, initially open plan without treating its text as HTML', async () => {
+  pinLanguage('zh-CN')
   const data = { id: 'order-1', text: 'Fix <table>\nCheck it', goals: false }
   const event = { type: 'plugin:dsh-agent-studio-fusion/plan', data, seq: 42 }
   expect(planDefinition.match(event as never)).toEqual({ id: data.id, role: 'start' })
