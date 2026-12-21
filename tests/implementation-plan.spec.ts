@@ -17,8 +17,10 @@ it('shows a persistent, initially open plan without treating its text as HTML', 
   let root!: ReactTestRenderer
   await act(async () => { root = create(React.createElement(FusionPlanCard, { node: node as never })) })
   expect(root.root.findByType('details').props.open).toBe(true)
-  expect(root.root.findByType('div').children).toEqual([data.text])
+  expect(root.root.findByType('label').children.at(-1)).toBe('显示原文')
   expect(root.root.findByType('small')).toBeDefined()
+  await act(async () => { root.root.findByType('input').props.onChange({ currentTarget: { checked: true } }) })
+  expect(root.root.findAllByType('pre')[0].children).toEqual([data.text])
   await act(async () => root.unmount())
 })
 
@@ -75,7 +77,7 @@ it.each([
   expect(fetch.mock.calls[1][1].method).toBe('POST')
   expect(JSON.parse(String(fetch.mock.calls[1][1].body))).toEqual({ action: 'implementation-plan', ...identity, decision,
     ...(decision === 'feedback' ? { feedback: 'add tests' } : {}) })
-  expect(root.root.findByType('span').children.join('')).toBe(`v2 · ${label}`)
+  expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toBe(`v2 · ${label}`)
   expect(root.root.findByType('details').props.open).toBe(status !== 'approved')
   expect(buttons()).toHaveLength(0)
   await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
@@ -94,7 +96,7 @@ it('reflects another tab approving on poll and on reload, including an expired r
   }
   fetch.mockResolvedValueOnce(reply('expired'))
   await act(async () => root.update(card({ ...plan, id: 'expired' })))
-  expect(root.root.findByType('span').children.join('')).toContain('Expired')
+  expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toContain('Expired')
   expect(root.root.findAllByType('button')).toHaveLength(0)
 })
 
@@ -143,6 +145,6 @@ it('pauses polling in a hidden tab and refreshes immediately on return', async (
   doc.visibilityState = 'visible'
   await act(async () => { doc.dispatchEvent(new Event('visibilitychange')) })
   expect(fetch).toHaveBeenCalledTimes(2)
-  expect(root.root.findByType('span').children.join('')).toContain('已失效')
+  expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toContain('已失效')
   expect(root.root.findAllByType('button')).toHaveLength(0)
 })

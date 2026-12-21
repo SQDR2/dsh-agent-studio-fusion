@@ -58,8 +58,9 @@ export class ImplementationReviews {
   #closed = false
   constructor(private readonly store: SqliteFusionStore) {}
 
-  async review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment = false): Promise<Decision> {
+  async review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment = false, timeoutMs?: number): Promise<Decision> {
     if (this.#closed || signal.aborted || !appendPlan || agent.session.header.parentSession) return expired
+    const deadline = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs
     const { taskId } = order, sessionId = String(agent.id), id = randomUUID()
     const binding = new BindingRepository(this.store), selection = binding.read(sessionId)
     const userSeq = humanSeq(agent), initial = this.store.load(taskId)
@@ -73,7 +74,7 @@ export class ImplementationReviews {
     const identity = { sessionId, taskId, id, revision, digest: fingerprint() }
     const valid = () => {
       try {
-        if (this.#closed || signal.aborted || agent.status !== 'running' || agent.ctx.agents.get(agent.id) !== agent
+        if (performance.now() >= deadline || this.#closed || signal.aborted || agent.status !== 'running' || agent.ctx.agents.get(agent.id) !== agent
           || agent.session.id !== sessionId || humanSeq(agent) !== userSeq || fingerprint() !== identity.digest) return false
         const state = this.store.load(taskId)
         return state?.seq === initial.seq && state.control.mode === 'running' && !state.control.recovering
@@ -87,8 +88,10 @@ export class ImplementationReviews {
     if (!valid()) return expired
     return new Promise<Decision>(resolve => {
       const dispose: (() => void)[] = []
+      let timer: ReturnType<typeof setTimeout> | undefined
       const finish = (result: Decision): ReviewStatus => {
         if (!this.#pending.delete(id)) return expired
+        if (timer !== undefined) clearTimeout(timer)
         for (const remove of dispose) {
           try { remove() } catch { result = expired }
         }
@@ -118,6 +121,7 @@ export class ImplementationReviews {
         dispose.push(agent.ctx.on('session/event', (session, event) => {
           if (session === agent.session && (event.type === 'turn/end' || event.type === 'user/message' && isHumanMessage(event.data))) invalidate()
         }))
+        if (timeoutMs !== undefined) timer = setTimeout(invalidate, Math.max(0, deadline - performance.now()))
         appendPlan(agent.session, 'plugin:dsh-agent-studio-fusion/plan', { ...identity, text, goals, amendment })
       } catch { invalidate() }
     })

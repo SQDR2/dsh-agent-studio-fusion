@@ -44,6 +44,7 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
   const task = snapshot.status?.task
   if (!snapshot.status?.selected || !task) return null
   if (attentionOnly && !task.attention) return null
+  const compactAttention = attentionOnly && task.attention
   const { usage } = task
   const verification = task.automatedChecks === 0 && task.verification === 'verified' ? tr(lang, '仅经 Lead 审查（未运行自动检查）', 'Lead review only (no automated checks ran)')
     : ({ verified: tr(lang, '验证通过', 'verified'), partial: tr(lang, '部分验证', 'partly verified'), unverified: tr(lang, '尚未验证', 'unverified') })[task.verification]
@@ -52,6 +53,18 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
     const total = usage.byRole.lead.output.knownTokens + usage.byRole.worker.output.knownTokens
     return total ? tr(lang, ` · 输出占 ${Math.round(usage.byRole[role].output.knownTokens / total * 100)}%`, ` · ${Math.round(usage.byRole[role].output.knownTokens / total * 100)}% of output`) : ''
   }
+  if (compactAttention) return <details className="fusion-status fusion-status-attention" key={task.id}
+    onToggle={event => setExpandedTask(event.currentTarget.open ? task.id : undefined)}>
+    <style>{styles}</style>
+    <summary aria-label={tr(lang, 'Fusion 需要处理', 'Fusion needs attention')} data-ud-check="fusion-status-summary">
+      <span className="fusion-status-label" role="status">{tr(lang, '需要处理', 'Action needed')} · {stage}</span>
+      <span className="fusion-status-detail-label">{tr(lang, '查看恢复操作', 'View recovery')}</span>
+    </summary>
+    <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 恢复详情', 'Fusion recovery details')}>
+      <p>{detail ?? tr(lang, '任务需要处理，请查看原因并继续。', 'This task needs attention. Review the reason and continue.')}</p>
+      {task.modelControl && task.stage !== '完成' && <FusionRecovery sessionId={sessionId} task={task} />}
+    </div>
+  </details>
   return <details className="fusion-status" key={task.id} onToggle={event => setExpandedTask(event.currentTarget.open ? task.id : undefined)}>
     <style>{styles}</style>
     <summary aria-label={tr(lang, `Fusion · ${stage}，任务详情`, `Fusion · ${stage}, task details`)} data-ud-check="fusion-status-summary">

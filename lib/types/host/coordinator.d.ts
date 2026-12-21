@@ -156,6 +156,10 @@ export declare const ESCALATE_AFTER_REWORKS = 2;
  * Worker running — leaving the Lead no way to poll (session-fd19e98a).
  */
 export declare const BRIDGE_WAIT_CAP_MS = 150000;
+/** Observe only. A bridge deadline must detach the wait, never interrupt the child or
+ * leave a transport.settle abort listener attached to an expired tool signal. */
+/** Review expires early enough to return before the bridge's three-minute deadline. */
+export declare const BRIDGE_REVIEW_CAP_MS = 165000;
 /** Lead takeover submissions allowed per escalated work order. */
 export declare const MAX_LEAD_SUBMISSIONS = 3;
 /** Native AgentLoop owns work; optional auxiliary calls use the public LLM service. */

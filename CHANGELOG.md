@@ -20,6 +20,13 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.9.1 — 2026-12-21
+
+- Bound bridged Lead review and wait calls to a single monotonic budget from the tool call's start (`BRIDGE_REVIEW_CAP_MS` = 165 s for implementation reviews, `BRIDGE_WAIT_CAP_MS` = 150 s for worker waits), so pending bridged reviews expire cleanly without dispatching a Worker and slow approvals use only the remaining bridge wait budget before collecting once.
+- Render Lead implementation plans in `FusionPlanCard` as safe structured Markdown (headings, lists, fenced code, collapsible `Scope` lists, and expandable long file paths) while preserving a toggle to show the exact raw plan text.
+- Render `FusionStatus` in `attentionOnly` mode as a compact recovery disclosure (`Action needed` / `View recovery`) showing the pause reason and `FusionRecovery` controls without the full telemetry bar.
+- Coverage: typecheck, full unit suite (86 files, 760 cases), and native host suite against `0.2.2-rc.2` (12 files / 355 cases passed; Windows-only `windows-readonly.spec.ts` skipped on Linux). No paid provider run claimed.
+
 ## 1.9.0 — 2026-12-19
 
 - Run on DeepSeek Harness 0.3.0-rc.4. 0.3.0 replaced the scoped tool executor with root tool registries, narrowed `LlmError` to its built-in codes, and moved the deployment model catalog off the Session controller; this release adapts each one through the existing structural seam, so the same build still runs the 0.2 line. `engines.dsh` and every `@deepseek-ai/dsh*` peer now accept `^0.3.0-rc.4` as well.

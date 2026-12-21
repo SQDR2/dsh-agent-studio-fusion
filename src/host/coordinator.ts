@@ -338,6 +338,12 @@ export const ESCALATE_AFTER_REWORKS = 2
 export const BRIDGE_WAIT_CAP_MS = 150_000
 /** Observe only. A bridge deadline must detach the wait, never interrupt the child or
  * leave a transport.settle abort listener attached to an expired tool signal. */
+/** Review expires early enough to return before the bridge's three-minute deadline. */
+export const BRIDGE_REVIEW_CAP_MS = 165_000
+/** Remaining time is measured from the Lead tool call's monotonic start. */
+const bridgeRemaining = (startedAt: number | undefined, capMs: number): number | undefined =>
+  startedAt === undefined ? undefined : Math.max(0, capMs - (performance.now() - startedAt))
+
 async function waitForWorkerWake(parent: Agent, child: Agent, signal: AbortSignal, capMs?: number) {
   type Wake = 'idle' | 'steering' | 'aborted' | 'slice'
   const dispose: (() => void)[] = []
@@ -410,6 +416,7 @@ export class FusionCoordinator {
   readonly #installErrors = new Map<string, string>()
   readonly #trackingErrors = new Map<TaskId, string>()
   readonly #leadMutations = new Map<TaskId, symbol>()
+  readonly #bridgeStarts = new Map<symbol, number>()
   /**
    * The user-message seq of a gated Lead turn that already tried to start an effect. Keyed by the
    * user message, so the next user message clears it without any other bookkeeping.
@@ -553,6 +560,7 @@ export class FusionCoordinator {
       const owner = exec.agent && this.owner(exec.agent)
       if (owner?.role !== 'lead' || !FUSION_TOOLS.has(exec.name) || isRead(exec)) return next()
       const taskId = owner.binding.taskId
+      const leadRoute = this.modelControl.route(owner.binding, 'lead')
       if (this.#leadMutations.has(taskId)) {
         // fusion_wait is the polling primitive: while another control call is
         // still in flight it must answer with status, not deadlock the Lead.
@@ -560,8 +568,12 @@ export class FusionCoordinator {
         throw new Error('Another Fusion control call is active; issue delegation, steering, wait and takeover sequentially')
       }
       this.#leadMutations.set(taskId, exec.token)
+      if (routeTransportName(leadRoute.provider) !== undefined) this.#bridgeStarts.set(exec.token, performance.now())
       try { return await next() }
-      finally { if (this.#leadMutations.get(taskId) === exec.token) this.#leadMutations.delete(taskId) }
+      finally {
+        this.#bridgeStarts.delete(exec.token)
+        if (this.#leadMutations.get(taskId) === exec.token) this.#leadMutations.delete(taskId)
+      }
     }))
     // An observer exception is contained by native AgentRegistry. Root backstops
     // prevent a partially installed child from reaching either tools or an LLM.
@@ -2142,8 +2154,9 @@ export class FusionCoordinator {
       // live wait is sliced. The Host parks an enforced Lead at turn-stopping;
       // only a quiescent Worker proceeds to the durable settlement check.
       const capMs = this.#bridgeWaitCapMs(binding)
+      const remaining = bridgeRemaining(this.#bridgeStarts.get(exec.token), BRIDGE_WAIT_CAP_MS) ?? capMs
       const wake = capMs !== undefined && resident.status !== 'idle'
-        ? await waitForWorkerWake(agent, resident, exec.signal, capMs) : undefined
+        ? await waitForWorkerWake(agent, resident, exec.signal, remaining) : undefined
       exec.signal.throwIfAborted()
       if (wake === 'slice' || wake === 'steering' || !await this.transport.settle(agent, childId, exec.signal, true)) {
         exec.signal.throwIfAborted()
@@ -2235,7 +2248,9 @@ export class FusionCoordinator {
     const visible = { ...order, acceptance: checks.map(check => ({ id: check.id, mandatory: true,
       verificationKind: check.kind, description: [check.description === check.command ? '' : check.description,
         check.command, check.baseline, check.parser].filter(Boolean).join(' · ') })) }
-    const result = await this.implementationReviews.review(agent, visible, brief, !!nativeWorkerGoals(this.ctx), exec.signal, amendment)
+    const reviewRemaining = bridgeRemaining(this.#bridgeStarts.get(exec.token), BRIDGE_REVIEW_CAP_MS)
+    const result = await this.implementationReviews.review(agent, visible, brief, !!nativeWorkerGoals(this.ctx), exec.signal, amendment,
+      reviewRemaining)
     exec.signal.throwIfAborted()
     if (result.status !== 'approved') {
       this.#planStop.set(task, { seq, status: result.status })

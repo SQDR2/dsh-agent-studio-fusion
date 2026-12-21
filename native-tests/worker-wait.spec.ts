@@ -19,7 +19,7 @@ import { MockAdapter, textResponse, toolCallResponse } from '@fusion-host-test/m
 import { TestSessionQuery } from '@fusion-host-test/session-query'
 import { hostPlugin, mountWorkingDirectory } from './host-plugin.js'
 import { mountNativeShell, shellTool, shellCommand, py } from './shell-fixture.js'
-import { BRIDGE_WAIT_CAP_MS, FusionCoordinator } from '../src/host/coordinator.js'
+import { BRIDGE_REVIEW_CAP_MS, BRIDGE_WAIT_CAP_MS, FusionCoordinator } from '../src/host/coordinator.js'
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
 import { completeProfile } from '../src/profile/resolve.js'
 import { loadPromptBundle } from '../src/prompts.js'
@@ -27,7 +27,7 @@ import { loadPromptBundle } from '../src/prompts.js'
 const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 afterEach(() => { vi.restoreAllMocks() })
 
-async function setup(slices: number, steer = false, implement = false) {
+async function setup(slices: number, steer = false, implement = false, review: 'normal' | 'slow' | 'pending' = 'normal') {
   const root = mkdtempSync(join(tmpdir(), 'fusion-wait-'))
   const workspace = join(root, 'project')
   mkdirSync(workspace)
@@ -92,15 +92,24 @@ async function setup(slices: number, steer = false, implement = false) {
   const coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
     workerTools: [shellTool], authorizeRequest: () => {}, reserveRequest: () => {} })
   await coordinator.select(parent)
+  let timeOffset = 0
+  const now = performance.now.bind(performance)
+  vi.spyOn(performance, 'now').mockImplementation(() => now() + timeOffset)
   ctx.on('session/event', (session, event) => {
     if (session === parent.session && String(event.type) === 'plugin:dsh-agent-studio-fusion/plan') {
+      if (review === 'pending') return
+      if (review === 'slow') timeOffset = 149_000
       queueMicrotask(() => coordinator.implementationReviews.decide({ ...event.data, decision: 'approve' }))
     }
   })
   const taskId = coordinator.bindings.read(parent.id)!.binding.taskId
   const timeout = globalThis.setTimeout
-  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) =>
-    timeout(fn, ms === BRIDGE_WAIT_CAP_MS ? 10 : ms, ...args)) as typeof setTimeout)
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) => {
+    const cap = review === 'pending' ? BRIDGE_REVIEW_CAP_MS : BRIDGE_WAIT_CAP_MS
+    const duration = review !== 'slow' && typeof ms === 'number' && ms > cap - 5000 && ms <= cap ? 10 : ms
+    return timeout(fn as (...args: unknown[]) => void, duration as number, ...args)
+  }) as typeof setTimeout)
+
   parent.followup(user(implement ? 'Fix addition.' : 'Locate addition.'))
   return { release, lead, worker, parent, coordinator, store, taskId, async close() {
     await coordinator.close(); await ctx.fiber.dispose(); store.close(); rmSync(root, { recursive: true, force: true })
@@ -143,6 +152,31 @@ it.each([false, true])('wakes for collection once after Worker settlement (steer
   } finally { release.resolve(); await close() }
 })
 
+it('uses the remaining bridge budget after a slow approval, then collects once', async () => {
+  const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true, 'slow')
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 4000 })
+    expect(parent.status).toBe('running')
+    expect(store.listDocumentIds(`worker-goal:${taskId}:`)).toHaveLength(1)
+    expect(coordinator.state(taskId).lease?.holder).toBe(coordinator.state(taskId).acceptedChild)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(0)
+    release.resolve()
+    await parent.whenIdle()
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  } finally { release.resolve(); await close() }
+})
+
+it('expires a pending bridged implementation review without dispatching a Worker', async () => {
+  const { parent, coordinator, store, taskId, close } = await setup(0, false, true, 'pending')
+  const reviewId = () => (store.readDocument(`implementation-revision:${taskId}`)?.value as { id?: string } | undefined)?.id
+  try {
+    await vi.waitFor(() => expect(reviewId()).toBeTruthy(), { timeout: 5000 })
+    await vi.waitFor(() => expect(coordinator.implementationReviews.status(parent.id, taskId, reviewId()!).status).toBe('expired'), { timeout: 5000 })
+    expect(coordinator.state(taskId).acceptedChild).toBeUndefined()
+    expect(store.listDocumentIds(`worker-goal:${taskId}:`)).toHaveLength(0)
+  } finally { await close() }
+})
 it('retains the implementation lease while parked and runs checks once before review', async () => {
   const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true)
   try {

@@ -14,7 +14,7 @@ export declare class ImplementationReviews {
     #private;
     private readonly store;
     constructor(store: SqliteFusionStore);
-    review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment?: boolean): Promise<Decision>;
+    review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment?: boolean, timeoutMs?: number): Promise<Decision>;
     status(sessionId: string, taskId: string, id: string): ReviewStatus;
     decide(body: Record<string, unknown>): ReviewStatus;
     close(): void;
