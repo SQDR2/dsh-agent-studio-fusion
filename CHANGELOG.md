@@ -20,6 +20,15 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.9.3 — 2026-12-21
+
+- Handle DSH 0.3.0 foreground check timeout promotion (`kind: 'promoted'`): pass explicit check `timeoutMs` budgets and wait on promoted jobs through `ctx.jobs` to collect full output and exit codes instead of misclassifying slow builds/tests as `effect/outcome-unknown` (`NEEDS_DECISION` / `RECOVERING`).
+- Bound bridged acceptance checks with `BRIDGE_CHECK_CAP_MS` (160 s) via `#activeChecks` (`checks-running` wait slices + `agent/turn-stopping` parking) and slice automatic check-failure rework on bridge routes so long suites and auto-repairs do not hit the 3-minute MCP deadline.
+- Clear stale `bridge:blocked` markers once a subsequent Lead control transition (`delegate`, `rework`, `wait`, `review`, `finish_direct`) succeeds, and handle already-submitted disposed Workers cleanly in `#stopBackground` and startup stale-recovery checks instead of pausing Lead as `WORKFLOW_INCOMPLETE` / `RECOVERING`.
+- Key `#gatedEffect` by current turn (`turn/start` seq), include `effect/outcome-unknown` in `#gatedSince`, preserve claimed human messages when a Lead `agent/pre-step` is rejected, and re-announce the gate reason on fresh user turns so follow-up commands never silently disappear in 0 ms.
+- Restore model catalog reasoning levels across DSH 0.2.x and fallback paths (`model-catalog.ts`).
+- Coverage: typecheck, full unit suite (88 files, 767 cases), and native host suites against `0.3.0-rc.4` (`worker-wait.spec.ts` 10/10 and targeted `coordinator.spec.ts` 59/59 passed). No paid provider run claimed.
+
 ## 1.9.2 — 2026-12-21
 
 - Bound bridged Lead review and wait calls to a single monotonic budget from the tool call's start (`BRIDGE_REVIEW_CAP_MS` = 165 s for implementation reviews, `BRIDGE_WAIT_CAP_MS` = 150 s for worker waits), so pending bridged reviews expire cleanly without dispatching a Worker and slow approvals use only the remaining bridge wait budget before collecting once.
