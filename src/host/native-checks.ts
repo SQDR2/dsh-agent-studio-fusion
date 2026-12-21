@@ -365,10 +365,99 @@ export function programLocations(name: string, home = homedir()): string[] {
   }).slice(0, 3)
 }
 
+/** Structural subset of `@deepseek-ai/dsh-jobs` used when `bash`/`pwsh` promotes a slow check. */
+interface NativeJobChunk { readonly channel?: string; readonly text: string }
+interface NativeJobView { readonly status: string; readonly detail?: string }
+interface NativeJobRead { readonly chunks: readonly NativeJobChunk[]; readonly lossy: boolean; readonly job: NativeJobView }
+interface NativeJobsLike {
+  wait(id: unknown, timeoutMs: number, owner?: unknown, signal?: AbortSignal): Promise<NativeJobView>
+  read(id: unknown, owner?: unknown): NativeJobRead
+  kill(id: unknown, owner?: unknown, reason?: string): void
+  remove(id: unknown, owner?: unknown): void
+}
+
+const PROMOTED_KILL_WAIT_MS = 5_000
+
+/** Parse the shell job's terminal `exit code: N` detail (may be followed by `; [sandbox: ...]`). */
+export function parsePromotedExitCode(detail: string | undefined): number | null {
+  if (!detail) return null
+  const match = /^exit code:\s*(-?\d+)\b/.exec(detail.trim())
+  return match ? Number(match[1]) : null
+}
+
+/**
+ * Settle a foreground check command that DSH 0.3.0 promoted to a background job on timeout.
+ * Waiting through `ctx.jobs` keeps `awaited=true` (preventing stray `tool-jobs` notices) and
+ * turns a slow but healthy test/build into a normal completed receipt instead of `outcome-unknown`.
+ */
+async function collectPromotedCheck(
+  jobs: NativeJobsLike,
+  jobId: string,
+  owner: unknown,
+  initialOutput: string,
+  remainingMs: number,
+  signal: AbortSignal,
+): Promise<{ state: ToolEvidence['state']; exitCode: number | null; outText: string; errText: string; truncated: boolean }> {
+  let outText = initialOutput
+  let errText = ''
+  let truncated = initialOutput.includes('(Omitted ') || initialOutput.includes('[output truncated')
+  const drain = () => {
+    try {
+      const read = jobs.read(jobId, owner)
+      if (read.lossy) truncated = true
+      const stdoutDelta = read.chunks.filter(chunk => chunk.channel !== 'stderr').map(chunk => chunk.text).join('')
+      const stderrDelta = read.chunks.filter(chunk => chunk.channel === 'stderr').map(chunk => chunk.text).join('')
+      if (stdoutDelta) outText = outText ? `${outText}\n${stdoutDelta}` : stdoutDelta
+      if (stderrDelta) errText = errText ? `${errText}\n${stderrDelta}` : stderrDelta
+    } catch { /* job may already be removed or unreadable */ }
+  }
+  const stopAndClean = async (reason: string): Promise<boolean> => {
+    try {
+      jobs.kill(jobId, owner, reason)
+      const stopped = await jobs.wait(jobId, PROMOTED_KILL_WAIT_MS, owner)
+      drain()
+      if (stopped.status !== 'running' && stopped.status !== 'stopping') {
+        try { jobs.remove(jobId, owner) } catch { /* already gone */ }
+        return true
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+  let view: NativeJobView
+  try {
+    view = await jobs.wait(jobId, Math.max(0, remainingMs), owner, signal)
+  } catch {
+    if (signal.aborted) {
+      const settled = await stopAndClean('tool call aborted')
+      return { state: settled ? 'cancelled' : 'outcome-unknown', exitCode: null, outText, errText, truncated }
+    }
+    return { state: 'outcome-unknown', exitCode: null, outText, errText, truncated }
+  }
+  if (view.status === 'running' || view.status === 'stopping') {
+    const settled = await stopAndClean('check timed out')
+    errText = errText ? `${errText}\n[check timed out]` : '[check timed out]'
+    return { state: settled ? 'cancelled' : 'outcome-unknown', exitCode: null, outText, errText, truncated }
+  }
+  drain()
+  try { jobs.remove(jobId, owner) } catch { /* already gone */ }
+  if (view.status === 'completed') {
+    const exitCode = parsePromotedExitCode(view.detail)
+    if (exitCode !== null) return { state: 'completed', exitCode, outText, errText, truncated }
+  }
+  if (view.status === 'killed') {
+    if (view.detail) errText = errText ? `${errText}\n[${view.detail}]` : `[${view.detail}]`
+    return { state: 'cancelled', exitCode: null, outText, errText, truncated }
+  }
+  if (view.detail) errText = errText ? `${errText}\n[${view.detail}]` : `[${view.detail}]`
+  return { state: 'outcome-unknown', exitCode: null, outText, errText, truncated }
+}
+
 /** Trusted producer: commands run through native dispatch/permission and retain the enclosing tool token. */
 interface CheckInput {
   ctx: Context; store: SqliteFusionStore; exec: ToolRunContext; root: string; order: WorkOrder;
-  nativeTimeout?: boolean; authorizeNested(callId: string): () => void; uncertain?(evidence: ToolEvidence): void
+  nativeTimeout?: boolean; signal?: AbortSignal; authorizeNested(callId: string): () => void; uncertain?(evidence: ToolEvidence): void
 }
 
 /**
@@ -383,8 +472,11 @@ interface CheckInput {
  */
 async function invokeCheck(input: CheckInput, check: FrozenCheck, before: WorkspaceSnapshot) {
   const { ctx, store, exec, root, order } = input
+  const signal = input.signal ?? exec.signal
   if (definitionDigest(root, check.definition) !== check.plan.definitionDigest) throw new Error(`Frozen acceptance definition changed: ${check.definition.id}`)
   const startedAt = new Date().toISOString()
+  const budgetMs = (check.definition.timeoutSeconds ?? order.policy.commandMaxSeconds) * 1000
+  const deadline = Date.now() + budgetMs
   const callId = ToolCallId(`fusion-check-${randomUUID()}`)
   const operationId = OperationId(callId)
   const empty = store.putArtifact(order.taskId, Buffer.from(''), 'text/plain')
@@ -400,23 +492,46 @@ async function invokeCheck(input: CheckInput, check: FrozenCheck, before: Worksp
     // One call through the release seam: 0.2.1 takes the single input below, 0.2.2 derives a
     // one-call raw batch from it. `rootCallId`/`parent` are the 0.2.1 nested-dispatch
     // correlation — the enclosing tool token is what keeps PTC mode from collapsing this call.
+    // Always pass the check's timeout budget so DSH 0.3.0's 60s default does not prematurely
+    // promote ordinary test/build suites into background jobs.
     result = await executeSingleTool(ctx.tools as unknown as ScopedToolService, {
       callId, rootCallId: exec.rootCallId, parent: exec.token,
       name: nativeShellTool, arguments: { command: check.definition.command, description: check.definition.description,
-        workdir: root, ...(input.nativeTimeout && check.definition.timeoutSeconds === undefined ? {} : { timeoutMs: (check.definition.timeoutSeconds ?? order.policy.commandMaxSeconds) * 1000 }), run_in_background: false },
-      agent: exec.agent, signal: exec.signal,
+        workdir: root, timeoutMs: budgetMs, run_in_background: false },
+      agent: exec.agent, signal,
     })
   } catch (error) {
-    const evidence: ToolEvidence = { ...started, state: 'outcome-unknown', endedAt: new Date().toISOString(),
+    const evidence: ToolEvidence = { ...started, state: signal.aborted ? 'cancelled' : 'outcome-unknown', endedAt: new Date().toISOString(),
       stderr: store.putArtifact(order.taskId, Buffer.from(String(error)), 'text/plain') }
     store.writeDocument(key, 1, { check, evidence })
-    input.uncertain?.(evidence)
+    if (evidence.state === 'outcome-unknown') input.uncertain?.(evidence)
     throw error
   } finally { remove() }
   // Both releases type deferred context as `UserMessage`; the seam keeps the outcome
   // structural so it can describe either shape.
   for (const context of result.additionalContexts ?? []) exec.deferContext(context as UserMessage)
   const raw = record(result.value)
+
+  // DSH 0.3.0's `bash`/`pwsh` may still promote a command to a background job if its executor
+  // caps `timeoutMs` below the check's budget. Wait on that job through `ctx.jobs` instead of
+  // falsely marking a healthy running build/test as `outcome-unknown`.
+  if (!result.isError && raw?.kind === 'promoted' && typeof raw.jobId === 'string') {
+    const jobs = ctx.get('jobs') as NativeJobsLike | undefined
+    if (jobs && typeof jobs.wait === 'function' && typeof jobs.read === 'function'
+      && typeof jobs.kill === 'function' && typeof jobs.remove === 'function') {
+      const promoted = await collectPromotedCheck(
+        jobs, raw.jobId, exec.agent?.id,
+        typeof raw.output === 'string' ? raw.output : '',
+        Math.max(0, deadline - Date.now()), signal,
+      )
+      const evidence: ToolEvidence = { ...started,
+        exitCode: promoted.exitCode, endedAt: new Date().toISOString(),
+        stdout: store.putArtifact(order.taskId, Buffer.from(promoted.outText), 'text/plain'),
+        stderr: store.putArtifact(order.taskId, Buffer.from(promoted.errText), 'text/plain'),
+        state: promoted.state }
+      return { key, evidence, text: `${promoted.outText}\n${promoted.errText}`, truncated: promoted.truncated, before }
+    }
+  }
 
   const stdout = record(raw?.stdout), stderr = record(raw?.stderr)
   const nativeForeground = !result.isError && raw?.kind === 'foreground'
@@ -429,7 +544,7 @@ async function invokeCheck(input: CheckInput, check: FrozenCheck, before: Worksp
     exitCode: completed ? Number(raw.exitCode) : null, endedAt: new Date().toISOString(),
     stdout: store.putArtifact(order.taskId, Buffer.from(outText), 'text/plain'),
     stderr: store.putArtifact(order.taskId, Buffer.from(errText), 'text/plain'),
-    state: completed ? 'completed' : exec.signal.aborted ? 'cancelled' : 'outcome-unknown' }
+    state: completed ? 'completed' : signal.aborted ? 'cancelled' : 'outcome-unknown' }
   return { key, evidence, text: `${outText}\n${errText}`, truncated: Boolean(stdout?.truncated || stderr?.truncated), before }
 }
 
@@ -451,6 +566,7 @@ function receiptCounts(check: FrozenCheck, text: string): PlannedReceipt['counts
  * candidate hide new failures.
  */
 export async function runBaselineChecks(input: CheckInput & { checks: readonly FrozenCheck[] }): Promise<FrozenCheck[]> {
+  const signal = input.signal ?? input.exec.signal
   const out: FrozenCheck[] = []
   // A baseline is measured on the untouched workspace, so the commands run one at
   // a time here: a baseline that a sibling command perturbed would freeze the
@@ -458,7 +574,7 @@ export async function runBaselineChecks(input: CheckInput & { checks: readonly F
   const before = input.checks.some(check => check.definition.baseline === 'no-new-failures') ? snapshotWorkspace(input.root) : undefined
   for (const check of input.checks) {
     if (check.definition.baseline !== 'no-new-failures') { out.push(check); continue }
-    input.exec.signal.throwIfAborted()
+    signal.throwIfAborted()
     const run = await invokeCheck(input, check, before!)
     // The closing snapshot is the real state after this command. Recording it is what
     // lets a later receipt prove the command changed nothing; leaving it undefined made
@@ -521,12 +637,13 @@ export async function runNativeChecks(input: CheckInput & {
   report: WorkerReport; checks: readonly FrozenCheck[];
 }): Promise<{ report: WorkerReport; receipts: PlannedReceipt[]; verdict: ReturnType<typeof evaluateReport> }> {
   const { store, exec, root, order, checks } = input
+  const signal = input.signal ?? exec.signal
   if (order.mode === 'text' && checks.length) throw new Error('Text assignments cannot run workspace checks')
   const receipts: PlannedReceipt[] = []
   // One snapshot for the whole batch of commands, compared once at the end: see
   // invokeCheck for why a per-command snapshot is wrong under concurrency.
   for (const batch of checkBatches(checks)) {
-    exec.signal.throwIfAborted()
+    signal.throwIfAborted()
     const before = snapshotWorkspace(root)
     const runs = await Promise.all(batch.map(check => invokeCheck(input, check, before)))
     // The batch's closing snapshot is the honest post-command state: every command in
@@ -550,6 +667,7 @@ export async function runNativeChecks(input: CheckInput & {
       }
       pending.push(receipt)
     }
+    signal.throwIfAborted()
     receipts.push(...pending)
     if (after.id !== before.id) throw new Error('Acceptance command changed the source snapshot; rework is required')
   }

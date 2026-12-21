@@ -146,4 +146,45 @@ describe('a rejected step reports the gate instead of ending silently', () => {
     expect(decision).toEqual({ kind: 'reject' })
     expect(notices).toEqual([{ role: 'lead', reason: 'lead is paused (TIMEOUT); use local Fusion controls to continue' }])
   })
+
+  it('preserves claimed human messages in the session and marks userSent when rejecting a Lead turn', async () => {
+    const store = new SqliteFusionStore(':memory:')
+    stores.push(store)
+    const binding = new BindingRepository(store).select('lead-b', TaskId(TASK), { profile, prompts })
+    const handlers = new Map<string, ((...args: unknown[]) => unknown)[]>()
+    const appended: { type: string; data: unknown }[] = []
+    const scope = {
+      on: (event: string, handler: (...args: unknown[]) => unknown) => {
+        handlers.set(event, [...handlers.get(event) ?? [], handler])
+        return () => undefined
+      },
+      tools: { guard: () => () => undefined, restrict: () => () => undefined, presentAs: () => () => undefined, schemas: () => [] },
+      systemPrompt: { section: () => () => undefined },
+    }
+    const agent = { id: 'lead-b', status: 'idle', ctx: scope, session: {
+      append: (type: string, data: unknown) => { appended.push({ type, data }); return { seq: appended.length } },
+    } }
+    const notices: { role: string; reason: string; userSent?: boolean }[] = []
+    const scopes = new NativeFusionScopes({
+      canRequest: () => 'Fusion execution is gated: PAUSED',
+      canExecute: () => undefined, beforeRequest: () => undefined, installTools: () => [],
+      blockedNotice: (_agent, _binding, role, reason, userSent) => { notices.push({ role, reason, userSent }) },
+    })
+    scopes.install(agent as never, binding, 'lead')
+    const preStep = handlers.get('agent/pre-step')![0]! as (payload: unknown, next: () => unknown) => Promise<unknown>
+
+    const userMsg = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '提交并推送' }] }
+    const noticeMsg = { id: 'n1', role: 'user', source: { kind: 'tool-jobs' }, content: [{ type: 'text', text: 'job finished' }] }
+    expect(await preStep({ agent, messages: [userMsg, noticeMsg], turn: 3, step: 1, signal: new AbortController().signal },
+      () => { throw new Error('must not enter') })).toEqual({ kind: 'reject' })
+    expect(appended).toEqual([{ type: 'user/message', data: userMsg }])
+    expect(notices).toEqual([{ role: 'lead', reason: 'Fusion execution is gated: PAUSED', userSent: true }])
+
+    appended.length = 0
+    notices.length = 0
+    expect(await preStep({ agent, messages: [noticeMsg], turn: 4, step: 1, signal: new AbortController().signal },
+      () => { throw new Error('must not enter') })).toEqual({ kind: 'reject' })
+    expect(appended).toEqual([])
+    expect(notices).toEqual([{ role: 'lead', reason: 'Fusion execution is gated: PAUSED', userSent: false }])
+  })
 })

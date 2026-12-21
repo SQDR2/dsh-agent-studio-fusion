@@ -19,7 +19,7 @@ import { MockAdapter, textResponse, toolCallResponse } from '@fusion-host-test/m
 import { TestSessionQuery } from '@fusion-host-test/session-query'
 import { hostPlugin, mountWorkingDirectory } from './host-plugin.js'
 import { mountNativeShell, shellTool, shellCommand, py } from './shell-fixture.js'
-import { BRIDGE_REVIEW_CAP_MS, BRIDGE_WAIT_CAP_MS, FusionCoordinator } from '../src/host/coordinator.js'
+import { BRIDGE_CHECK_CAP_MS, BRIDGE_REVIEW_CAP_MS, BRIDGE_WAIT_CAP_MS, FusionCoordinator } from '../src/host/coordinator.js'
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
 import { completeProfile } from '../src/profile/resolve.js'
 import { loadPromptBundle } from '../src/prompts.js'
@@ -208,4 +208,110 @@ it('preserves the progress window across live wait slices but counts stale and f
     expect(observe('stale')).toBe(true)
     expect([observe(undefined, true), observe(undefined, true), observe(undefined, true)]).toEqual([false, false, true])
   } finally { await close() }
+})
+
+it('slices slow acceptance checks on a bridge route, parks until completion, and verifies cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fusion-check-slice-'))
+  const workspace = join(root, 'project')
+  mkdirSync(workspace)
+  writeFileSync(join(workspace, 'calc.py'), 'def add(a, b):\n    return a - b\n')
+  writeFileSync(join(workspace, 'test_calc.py'), 'import time, unittest\nfrom calc import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self):\n        time.sleep(0.35)\n        self.assertEqual(add(2, 3), 5)\n')
+  const ctx = new Context()
+  const store = new SqliteFusionStore(join(root, 'fusion.sqlite'))
+  await mountAgentLoopTestDependencies(ctx, { tools: { mode: 'native' } })
+  await mountWorkingDirectory(ctx, workspace)
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(hostPlugin(JsonlSessionPersistence), { root: join(root, 'sessions') })
+  await ctx.plugin(GoalService)
+  await ctx.plugin(GoalDriver)
+  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(TestSessionQuery)
+  await ctx.plugin(SubagentRuntime)
+  await ctx.plugin(Spawn, { providerName: 'spawn' })
+  await mountNativeShell(ctx, { dshHome: join(root, 'home'), timeoutMs: 5000 })
+  const lead = new MockAdapter([
+    toolCallResponse('delegate', 'fusion_delegate', {
+      goal: 'Fix addition', brief: 'Correct calc.py and preserve the tests.', constraints: [], requirements: ['addition'],
+      allowedPaths: ['calc.py'], checks: [{ id: 'addition', description: 'Addition passes', kind: 'test', parser: 'unittest',
+        command: py('python3 -B -m unittest -v test_calc'), definitionPaths: ['test_calc.py'] }],
+    }),
+    textResponse('Waiting for checks to finish.'),
+    toolCallResponse('collect-checks', 'fusion_wait', {}),
+    toolCallResponse('review', 'fusion_review_result', { decision: 'accept', reason: 'Addition test passed after check slice.',
+      requirements: [{ index: 1, met: true, evidence: 'calc.py uses a + b and the native test passed.' }] }),
+    textResponse('Completed.'),
+  ], undefined, 8000)
+  const worker = new MockAdapter([
+    toolCallResponse('edit', shellTool, { description: 'Correct addition',
+      command: shellCommand("printf 'def add(a, b):\\n    return a + b\\n' > calc.py", "[IO.File]::WriteAllText((Join-Path $PWD 'calc.py'), \"def add(a, b):`n    return a + b`n\")") }),
+    toolCallResponse('done', 'fusion_submit_result', { status: 'completed', summary: 'Fixed addition.', unresolved: [] }),
+  ], undefined, 8000)
+  ctx.llm.registerAdapter(['antigravity'], lead)
+  ctx.llm.registerAdapter(['worker-test'], worker)
+  const parent = (await ctx.agents.create({ sessionId: SessionId('lead-slice'), meta: { cwd: workspace },
+    agentOptions: { provider: 'antigravity', model: 'lead' } })).agent
+  installModelSelection(parent.ctx, { current: { provider: 'antigravity', model: 'lead' }, assembled: undefined })
+  const prompts = loadPromptBundle()
+  const profile = completeProfile({ id: 'fusion-auto', version: 'check-slice', enabled: true, interactionMode: 'model-like',
+    workflowPolicy: 'enforced-v3', lead: { provider: 'antigravity', model: 'lead' },
+    worker: { provider: 'worker-test', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
+  const coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
+    workerTools: [shellTool], authorizeRequest: () => {}, reserveRequest: () => {} })
+  await coordinator.select(parent)
+  ctx.on('session/event', (session, event) => {
+    if (session === parent.session && String(event.type) === 'plugin:dsh-agent-studio-fusion/plan') {
+      queueMicrotask(() => coordinator.implementationReviews.decide({ ...event.data, decision: 'approve' }))
+    }
+  })
+  const taskId = coordinator.bindings.read(parent.id)!.binding.taskId
+  const realSetTimeout = globalThis.setTimeout
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn, ms, ...args) => {
+    const duration = typeof ms === 'number' && ms > BRIDGE_CHECK_CAP_MS - 5000 && ms <= BRIDGE_CHECK_CAP_MS ? 20 : ms
+    return realSetTimeout(fn as (...args: unknown[]) => void, duration as number, ...args)
+  }) as typeof setTimeout)
+  try {
+    parent.followup(user('Fix addition.'))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+    expect(lead.requests.some(r => JSON.stringify(r.messages).includes('checks-running'))).toBe(true)
+    expect(lead.requests.some(r => JSON.stringify(r.messages).includes('Acceptance checks have finished'))).toBe(true)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  } finally {
+    await coordinator.close(); await ctx.fiber.dispose(); store.close(); rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('clears a stale sticky bridge timeout when fusion_rework succeeds so Lead parks for Sidekick instead of pausing', async () => {
+  const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true)
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 5000 })
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    // Simulate a prior bridged wait timeout recorded for this same work order (session-2aa5cf77).
+    const orderId = coordinator.state(taskId).currentWorkOrder!.id
+    coordinator.workflow.blockBridge(binding, 'timed-out', orderId, 1)
+    expect(coordinator.workflow.bridgeState(binding)).toMatchObject({ failure: 'timed-out', workOrderId: orderId })
+    // Releasing the Worker lets the parked Lead collect via fusion_wait, which clears the stale bridge block.
+    release.resolve()
+    await parent.whenIdle()
+    expect(coordinator.workflow.bridgeState(binding)).toBeUndefined()
+    expect(coordinator.modelControl.waiting(binding, 'lead')).toBeUndefined()
+    expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+  } finally { release.resolve(); await close() }
+})
+
+it('preserves a follow-up user message and re-announces when a paused task rejects the turn', async () => {
+  const { lead, release, parent, coordinator, store, taskId, close } = await setup(0, false, true)
+  try {
+    await vi.waitFor(() => expect(lead.requests).toHaveLength(2), { timeout: 5000 })
+    await coordinator.pause(parent)
+    expect(coordinator.state(taskId).control.mode).toBe('paused')
+    const beforeCalls = lead.requests.length
+    parent.followup(user('提交并推送代码'))
+    await parent.whenIdle()
+    expect(lead.requests).toHaveLength(beforeCalls)
+    const userMessages = parent.session.snapshotEvents().filter(e => e.type === 'user/message')
+    expect(userMessages.some(e => JSON.stringify(e.data.content).includes('提交并推送代码'))).toBe(true)
+    expect(userMessages.some(e => e.data.source?.kind === 'plugin:dsh-agent-studio-fusion'
+      && JSON.stringify(e.data.content).includes('Fusion 没有把这一轮发给模型'))).toBe(true)
+  } finally { release.resolve(); await close() }
 })

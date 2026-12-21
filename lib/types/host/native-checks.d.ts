@@ -82,6 +82,8 @@ export declare function probeMissingPrograms(root: string, programs: readonly st
  * absolute path lets the Lead retry once instead of searching.
  */
 export declare function programLocations(name: string, home?: string): string[];
+/** Parse the shell job's terminal `exit code: N` detail (may be followed by `; [sandbox: ...]`). */
+export declare function parsePromotedExitCode(detail: string | undefined): number | null;
 /** Trusted producer: commands run through native dispatch/permission and retain the enclosing tool token. */
 interface CheckInput {
     ctx: Context;
@@ -90,6 +92,7 @@ interface CheckInput {
     root: string;
     order: WorkOrder;
     nativeTimeout?: boolean;
+    signal?: AbortSignal;
     authorizeNested(callId: string): () => void;
     uncertain?(evidence: ToolEvidence): void;
 }

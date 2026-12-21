@@ -156,6 +156,8 @@ export declare const ESCALATE_AFTER_REWORKS = 2;
  * Worker running — leaving the Lead no way to poll (session-fd19e98a).
  */
 export declare const BRIDGE_WAIT_CAP_MS = 150000;
+/** Acceptance checks slice before the bridge's three-minute MCP deadline without aborting the running command. */
+export declare const BRIDGE_CHECK_CAP_MS = 160000;
 /** Observe only. A bridge deadline must detach the wait, never interrupt the child or
  * leave a transport.settle abort listener attached to an expired tool signal. */
 /** Review expires early enough to return before the bridge's three-minute deadline. */
@@ -241,7 +243,7 @@ export declare class FusionCoordinator {
     acpRunsWorker(binding: SessionBinding): boolean;
     wait(agent: Agent, exec: ToolRunContext): Promise<string>;
     delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text'): Promise<string>;
-    rework(agent: Agent, feedback: string, exec: ToolRunContext, block?: boolean, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[]): Promise<string>;
+    rework(agent: Agent, feedback: string, exec: ToolRunContext, block?: boolean, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[], sliceImmediately?: boolean): Promise<string>;
     review(agent: Agent, decision: 'accept' | 'rework' | 'needs-decision', reason: string, exec: ToolRunContext, verdicts?: readonly {
         index: number;
         met: boolean;

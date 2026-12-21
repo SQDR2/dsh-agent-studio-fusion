@@ -35,7 +35,7 @@ export interface FusionScopeCallbacks {
    * Host uses this to write the reason once instead of leaving a silent dead
    * end the user can only escape by starting a new session.
    */
-  blockedNotice?(agent: Agent, binding: SessionBinding, role: Role, reason: string): void
+  blockedNotice?(agent: Agent, binding: SessionBinding, role: Role, reason: string, userSent?: boolean): void
   canExecute(exec: Readonly<ToolExecution>, binding: SessionBinding, role: Role): string | undefined
   beforeRequest(agent: Agent, turn: number, step: number, binding: SessionBinding, role: Role): void
   /** Disclosed context window for this physical model, read when the request is built. */
@@ -154,15 +154,25 @@ export class NativeFusionScopes {
       try { this.#pin(agent, entry, role) } catch (error) { entry.ready = false; throw error }
     }))
     entry.dispose.push(scope.on('agent/pre-step', async (payload, next) => {
+      const preserveHumanMessages = (): boolean => {
+        if (payload.agent !== agent || role !== 'lead') return false
+        const claimedHuman = (payload.messages ?? []).filter(message => message.source === undefined || message.source.kind === 'user')
+        if (claimedHuman.length && typeof agent.session?.append === 'function') {
+          for (const message of claimedHuman) agent.session.append('user/message', message, { surfaceOp: 'append' })
+        }
+        return claimedHuman.length > 0
+      }
       if (payload.agent !== agent || !entry.ready) {
-        this.callbacks.blockedNotice?.(agent, entry.binding, role, 'Fusion scope initialization failed')
+        const userSent = preserveHumanMessages()
+        this.callbacks.blockedNotice?.(agent, entry.binding, role, 'Fusion scope initialization failed', userSent)
         return { kind: 'reject' }
       }
       await this.callbacks.prepareRequest?.(agent, entry.binding, role, payload.signal)
       payload.signal.throwIfAborted()
       const blocked = this.callbacks.canRequest(agent, entry.binding, role)
       if (blocked) {
-        this.callbacks.blockedNotice?.(agent, entry.binding, role, blocked)
+        const userSent = preserveHumanMessages()
+        this.callbacks.blockedNotice?.(agent, entry.binding, role, blocked, userSent)
         return { kind: 'reject' }
       }
       this.callbacks.beforeStep?.(agent, entry.binding, role)

@@ -117,6 +117,11 @@ export class NativeWorkflow {
           if (state?.phase === 'WORKER_RUNNING' && state.currentWorkOrder && state.control.mode === 'running'
             && state.acceptedChild && state.acceptedChild === reply.childId && state.acceptedMessageId === reply.messageId) return false
         }
+        if (reply?.status === 'checks-running' && reply.delivery === 'wait-slice') {
+          const state = this.store.load(binding.taskId)
+          if (state?.phase === 'WORKER_RUNNING' && state.currentWorkOrder && state.control.mode === 'running'
+            && state.acceptedChild && state.acceptedChild === reply.childId) return false
+        }
       }
     }
     const id = `workflow-progress:${binding.taskId}:${exec.agent!.id}`, row = this.store.readDocument(id)

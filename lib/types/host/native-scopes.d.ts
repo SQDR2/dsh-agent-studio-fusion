@@ -27,7 +27,7 @@ export interface FusionScopeCallbacks {
      * Host uses this to write the reason once instead of leaving a silent dead
      * end the user can only escape by starting a new session.
      */
-    blockedNotice?(agent: Agent, binding: SessionBinding, role: Role, reason: string): void;
+    blockedNotice?(agent: Agent, binding: SessionBinding, role: Role, reason: string, userSent?: boolean): void;
     canExecute(exec: Readonly<ToolExecution>, binding: SessionBinding, role: Role): string | undefined;
     beforeRequest(agent: Agent, turn: number, step: number, binding: SessionBinding, role: Role): void;
     /** Disclosed context window for this physical model, read when the request is built. */
