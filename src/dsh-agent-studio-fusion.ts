@@ -42,6 +42,7 @@ import { AcpConfigSchema, agentsOf } from './host/acp/config.js'
 import type { AcpConfig } from './host/acp/types.js'
 import { installAcp } from './host/acp/index.js'
 import { installAgy } from './host/agy/index.js'
+import { readModelCatalog, readPhysicalModelCatalog } from './host/model-catalog.js'
 import { prepareToolSeam } from './host/tool-seam.js'
 
 export * from './index.js'
@@ -98,23 +99,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const cachePolicy = new CachePolicy(store)
   backfillHistory(store)
   const budget = new NativeRequestBudget(store, config.authorizationPath)
-  const physicalCatalog = async (): Promise<ModelCatalog> => {
-    const modelController = ctx.get('modelController') as { catalog: () => Promise<ModelCatalog> } | undefined
-    if (modelController) {
-      const catalog = await modelController.catalog()
-      return { ...catalog, groups: catalog.groups.filter((group: ModelCatalog['groups'][number]) => !isFusionProvider(group.id)) }
-    }
-    const llm = ctx.llm
-    const groups: any[] = []
-    for (const p of llm.listProviders()) {
-      if (isFusionProvider(p.id)) continue
-      try {
-        const models = await llm.listModels(p.id)
-        groups.push({ id: p.id, name: p.name, models: models.map(m => ({ id: m.id, name: m.name })) })
-      } catch { /* ignore */ }
-    }
-    return { groups, default: { provider: '', model: '' }, routableProviders: [], failures: [] } as unknown as ModelCatalog
-  }
+  const physicalCatalog = (): Promise<ModelCatalog> => readPhysicalModelCatalog(ctx)
   /**
    * The combos to resolve: the saved list, or the one profile file a benchmark
    * deployment names. A profile file keeps its legacy contract, so only saved
@@ -321,8 +306,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           finally { res.off('close', disconnected) }
         }
         if (url.searchParams.get('view') === 'catalog') {
-          const modelController = ctx.get('modelController') as { catalog: () => Promise<unknown> } | undefined
-          return json(res, 200, modelController ? await modelController.catalog() : { groups: [] })
+          return json(res, 200, await readModelCatalog(ctx))
         }
         if (url.searchParams.get('view') === 'cache') {
           let pairs: CachePairRoutes[] = []
