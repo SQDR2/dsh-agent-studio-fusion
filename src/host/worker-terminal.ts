@@ -10,11 +10,14 @@ export function absentWorkerOutcome(input: { pendingEffects: number; outcomeUnkn
 }
 
 /** Settlement notice text. It must match whether a report was persisted, and must not send the Lead back to a disposed Worker. */
-export function workerSettlementGuidance(submitted: boolean): string {
+export function workerSettlementGuidance(submitted: boolean, failureCode?: string): string {
+  if (!submitted && failureCode) {
+    return `Worker ended without a structured report. Check fusion_wait once if not collected. ${workerStopExplanation(failureCode).next}`
+  }
   if (submitted) {
     return 'The Worker has ended and a structured report is already persisted; this notice is not task acceptance. Read the persisted state and review the report with fusion_review_result or fusion_read_state. If the current phase is WORKER_RUNNING, call fusion_wait once to collect the persisted report and run checks. Otherwise do not call fusion_wait again. Explain what is unfinished and await a user decision when the report is incomplete or blocked.'
   }
-  return 'The Worker has ended without a structured report. This notice is not task acceptance, and it is not a provider or quota outage. Call fusion_wait once: it returns the terminal status "worker ended without submitting a report" (WORKFLOW_INCOMPLETE) from persisted state and does not restart the Worker. Do not keep waiting.'
+  return 'The Worker has ended without a structured report. This notice is not task acceptance. If not yet collected, call fusion_wait once for the recorded cause; only classify as "worker ended without submitting a report" (WORKFLOW_INCOMPLETE) when no more specific failure exists. Do not keep waiting.'
 }
 
 /**
@@ -45,7 +48,7 @@ export function workerStopExplanation(code: string): { reasonCode: string; next:
   }
   if (transientWorkerWait(code)) return {
     reasonCode: 'worker-transient-error',
-    next: 'The Worker provider failed with a transient error after its own retries. The Sidekick is not permanently unavailable: you may re-dispatch once with fusion_rework or a new fusion_delegate (a bounded recovery). If it fails again, explain the provider problem and await the user or a route change.',
+    next: 'A transient Worker request failed. Respect retry timing. Reconcile files, jobs and remote effects first. If safe, resume only remaining work once via fusion_rework on the same Worker. Never replay uncertain effects. If it fails again, explain progress and ask the user to continue in chat.',
   }
   return {
     reasonCode: 'worker-unavailable',

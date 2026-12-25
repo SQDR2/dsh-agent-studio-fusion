@@ -413,3 +413,11 @@ describe('native final context admission and compaction', () => {
     expect(large.measurement.quality).toBe('heuristic')
   })
 })
+
+it('reads pressure from the current model window and refuses a different route baseline', async () => {
+  const { contextLoad } = await import('../src/host/native-context.js')
+  const { ctx, agent, send, binding } = await setup([textResponse('Done')], { capacity: 32000 })
+  await send('Measure this current context')
+  expect(contextLoad(ctx, agent, binding.profile.lead)).toMatchObject({ window: 32000, highPressure: false })
+  expect(contextLoad(ctx, agent, binding.profile.worker)).toBeNull()
+})

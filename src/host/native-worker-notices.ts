@@ -6,6 +6,7 @@ import type { ArtifactRef, TaskId } from '../contracts.js'
 import { digestOf } from '../digest.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { SessionBinding } from './bindings.js'
+import { readModelControl } from './native-model-control.js'
 import { workerSettlementGuidance } from './worker-terminal.js'
 import { FUSION_SOURCE_KIND } from '../message-source.js'
 
@@ -47,8 +48,10 @@ export class NativeWorkerNotices {
     // available through owned evidence. This projection claims no task success.
     const artifact = this.store.putArtifact(binding.taskId, Buffer.from(JSON.stringify(original)), 'application/vnd.dsh-fusion.worker-notice+json')
     const submitted = Boolean((this.store.readDocument(`runtime:${binding.taskId}`)?.value as { submitted?: unknown } | undefined)?.submitted)
+    const wait = readModelControl(this.store, binding)?.waits.worker
+    const failureCode = wait?.taskId === task.taskId ? wait.code : undefined
     const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: source.summary },
-      content: [{ type: 'text', text: `${source.summary}\n${workerSettlementGuidance(submitted)} Closing transcript is archived rather than repeated here. For missing failure details use fusion_read_evidence with id ${artifact.id}.\n${JSON.stringify({ childId: source.senderSessionId, originalMessageId: original.id, artifact })}` }] })
+      content: [{ type: 'text', text: `${source.summary}\n${workerSettlementGuidance(submitted, failureCode)} Closing transcript is archived rather than repeated here. For missing failure details use fusion_read_evidence with id ${artifact.id}.\n${JSON.stringify({ childId: source.senderSessionId, originalMessageId: original.id, artifact })}` }] })
     this.store.writeDocument(id, 0, { schemaVersion: 1, taskId: binding.taskId, parentId: agent.id,
       childId: source.senderSessionId, originalMessageId: original.id, originalDigest, artifact, message } satisfies NoticeProjection)
     return message

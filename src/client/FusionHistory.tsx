@@ -1,3 +1,4 @@
+import { HistoryCollaboration } from './FusionCollaboration.js'
 import { useEffect, useState } from 'react'
 import type { HistoryView, HistoryTotals } from '../host/history.js'
 import { tr, useLang, type Lang } from './i18n.js'
@@ -48,6 +49,11 @@ const purpose = (lang: Lang, value: string) => ({ conversation: tr(lang, '任务
   'cache-keepalive': tr(lang, '保活', 'keepalive'), 'session-title': tr(lang, '标题', 'title') } as Record<string, string>)[value] ?? value
 /** A dollar figure, or a dash when it could not be computed. */
 export const money = (value: string | null): string => value === null ? '—' : `$${Number(value).toFixed(2)}`
+/** Human label for a task's verification level, so a finished task shows "verified", not a raw key. */
+const verificationLabel = (lang: Lang, value: string) => ({
+  verified: tr(lang, '已验证', 'verified'), partial: tr(lang, '部分验证', 'partly verified'),
+  unverified: tr(lang, '未验证', 'unverified'),
+} as Record<string, string>)[value] ?? value
 /** What still holds the task, so a refusal says why instead of only that it refused. */
 const blockerText = (lang: Lang, blocker?: string) => ({
   agent: tr(lang, 'Lead 或 Sidekick 仍在运行', 'its Lead or Sidekick is still running'),
@@ -202,8 +208,11 @@ export function FusionHistory() {
             <div className="fusion-history-item-header">
               <div>
                 <strong>{task.title}</strong>
+                {task.directAdjustment && <small>{tr(lang,
+                  `Lead 直接调整 ${task.directAdjustment.files} 个文件 · ${task.directAdjustment.checks} 项检查 · 未独立审核`,
+                  `Lead adjusted ${task.directAdjustment.files} files · ${task.directAdjustment.checks} checks · no independent review`)}</small>}
                 <small>
-                  {new Date(task.createdAt).toLocaleString()} · {task.mode === 'completed' ? tr(lang, '已结束', 'finished') : task.phase} · {tr(lang, `${task.usage.calls} 次请求`, `${task.usage.calls} requests`)}{task.takeovers ? tr(lang, ` · Lead 接手 ${task.takeovers} 次`, ` · ${task.takeovers} Lead takeovers`) : ''}
+                  {new Date(task.createdAt).toLocaleString()} · {task.mode === 'completed' ? tr(lang, '已结束', 'finished') : task.phase} · {verificationLabel(lang, task.verification)} · {tr(lang, `${task.usage.calls} 次请求`, `${task.usage.calls} requests`)}{task.takeovers ? tr(lang, ` · Lead 接手 ${task.takeovers} 次`, ` · ${task.takeovers} Lead takeovers`) : ''}
                   {task.cost?.priced ? tr(lang, ` · 约 ${money(task.cost.apiEquivalentUsd)}`, ` · about ${money(task.cost.apiEquivalentUsd)}`) : ''}
                   {task.cost?.savedUsd !== null && task.cost?.savedUsd !== undefined ? tr(lang, `（省 ${money(task.cost.savedUsd)}）`, ` (saved ${money(task.cost.savedUsd)})`) : ''}
                 </small>
@@ -246,9 +255,10 @@ export function FusionHistory() {
               </p>
             )}
             <details><summary>{tr(lang, '记录详情', 'Details')}</summary><p>{tr(lang, '任务', 'Task')}: {task.id}</p><p>{tr(lang, '会话', 'Session')}: {task.sessionId}</p>
-              <p>{tr(lang, `验证状态：${task.verification}。历史运行状态不代表当前仍在执行。`, `Verification: ${task.verification}. A recorded state does not mean it is still running.`)}</p>
+              <p>{tr(lang, `验证状态：${verificationLabel(lang, task.verification)}。历史运行状态不代表当前仍在执行。`, `Verification: ${verificationLabel(lang, task.verification)}. A recorded state does not mean it is still running.`)}</p>
               <p>{tr(lang, '输入', 'Input')} {tokens(lang, task.usage.input, task.usage.calls)} · {tr(lang, '缓存读取', 'cache read')} {tokens(lang, task.usage.cacheRead, task.usage.calls)} · {tr(lang, '总输出', 'Total output')} {outputTokens(lang, task.usage, task.usage.calls)} Token</p>
             </details>
+            <HistoryCollaboration taskId={task.id} sessionId={task.sessionId} lang={lang} />
           </li>)}</ol>
           <div className="fusion-actions"><button disabled={loading || !cursor} onClick={() => setCursor('')}>{tr(lang, '最新记录', 'Newest')}</button>
             <button disabled={loading || !page.nextCursor} onClick={() => setCursor(page.nextCursor!)}>{tr(lang, '更早记录', 'Older')}</button></div>

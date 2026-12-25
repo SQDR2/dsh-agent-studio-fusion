@@ -1,6 +1,6 @@
 import type { ChatNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { FUSION_API_PATH } from '../identity.js'
 import { tr, useLang } from './i18n.js'
 
@@ -41,10 +41,115 @@ export const planDefinition: ConversationNodeDefinition<ImplementationPlan> = {
   },
 }
 
+// Elect one mounted chat anchor before paint, including overlapping virtual rows.
+// Only the elected row fetches the decision or offers actions. The header uses
+// the public identity; the digest stays in the bound card and its decision POST.
+const anchors = new Map<string, Set<{ current: HTMLDetailsElement | null }>>()
+const observers = new Set<() => void>()
+function subscribe(notify: () => void) { observers.add(notify); return () => { observers.delete(notify) } }
+function anchorKey(plan: ImplementationPlan | ReviewIdentityWithoutDigest) {
+  return JSON.stringify([plan.sessionId, plan.taskId, plan.id, plan.revision])
+}
+export function usePlanAnchor(identity: ReviewIdentityWithoutDigest) {
+  const key = anchorKey(identity)
+  return useSyncExternalStore(subscribe, () => anchors.get(key)?.values().next().value, () => undefined)
+}
+function ChatPlan({ plan }: { plan: Review }) {
+  const key = anchorKey(plan), ref = useRef<HTMLDetailsElement>(null)
+  const owner = usePlanAnchor(plan)
+  useLayoutEffect(() => {
+    const rows = anchors.get(key) ?? new Set<typeof ref>()
+    anchors.set(key, rows)
+    rows.add(ref)
+    observers.forEach(notify => notify())
+    return () => {
+      rows.delete(ref)
+      if (!rows.size) anchors.delete(key)
+      observers.forEach(notify => notify())
+    }
+  }, [key])
+  return owner === ref ? <Plan plan={plan} anchor={ref} /> : null
+}
 export function FusionPlanCard({ node }: { node: ChatNode<'fusion-implementation-plan'> }) {
   const plan = node.data
-  const key = JSON.stringify([plan.sessionId, plan.taskId, plan.id, plan.revision, plan.digest])
-  return <Plan key={key} plan={plan} />
+  return canReview(plan) ? <ChatPlan key={`${anchorKey(plan)}:${plan.digest}`} plan={plan} /> : <Plan plan={plan} />
+}
+
+/** On-demand fallback independent of chat replay. */
+export function PendingPlan({ sessionId, taskId, id, revision }: ReviewIdentityWithoutDigest) {
+  const lang = useLang()
+  const [card, setCard] = useState<Review>()
+  const [retry, setRetry] = useState(0)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    const query = new URLSearchParams({ view: 'implementation-plan', sessionId, taskId, id, card: '1' })
+    const timer = setTimeout(() => controller.abort(), 10000)
+    let live = true
+    setFailed(false)
+    void fetch(`${FUSION_API_PATH}?${query}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error('Unavailable')
+        const { status, card } = await response.json()
+        if (status !== 'pending' || !card || !canReview(card) || card.sessionId !== sessionId || card.taskId !== taskId
+          || card.id !== id || card.revision !== revision || typeof card.text !== 'string' || typeof card.goals !== 'boolean') throw new Error('Expired')
+        if (live) setCard(card)
+      }).catch(() => { if (live) setFailed(true) }).finally(() => clearTimeout(timer))
+    return () => { live = false; clearTimeout(timer); controller.abort() }
+  }, [sessionId, taskId, id, revision, retry])
+  if (card && card.id === id && card.sessionId === sessionId && card.taskId === taskId && card.revision === revision) {
+    return <Plan key={id} plan={card} />
+  }
+  return <div role="status">{tr(lang, 'Fusion · 等待确认', 'Fusion · Awaiting approval')} · v{revision} {failed &&
+    <button type="button" onClick={() => setRetry(n => n + 1)}>{tr(lang, '计划已变化或暂时不可用，重试', 'Plan changed or unavailable. Retry')}</button>}</div>
+}
+type ReviewIdentityWithoutDigest = Omit<ReviewIdentity, 'digest'> & { id: string }
+
+/**
+ * One decision per full card identity (session, task, id, revision, digest),
+ * shared across every mounted copy of the card (chat row and fallback overlay).
+ * A fallback that unmounts mid-POST still reports the outcome, and a surviving
+ * card sees the in-flight submission instead of posting the decision twice.
+ */
+interface SharedDecision { posting: boolean; unknown: boolean; status?: Status }
+const decisions = new Map<string, SharedDecision>()
+const mounted = new Map<string, number>()
+const decisionListeners = new Set<() => void>()
+const EMPTY_DECISION: SharedDecision = { posting: false, unknown: false }
+const decisionKey = (plan: ImplementationPlan) => JSON.stringify([plan.sessionId, plan.taskId, plan.id, plan.revision, plan.digest])
+function subscribeDecision(listener: () => void) { decisionListeners.add(listener); return () => { decisionListeners.delete(listener) } }
+function readDecision(key: string): SharedDecision { return decisions.get(key) ?? EMPTY_DECISION }
+/**
+ * Keep an entry while a copy is mounted, a POST is in flight or its outcome is
+ * unknown, and keep durable terminal answers so a remount shows them at once.
+ * Only idle pending entries are dropped, and the map is capped oldest-first.
+ */
+function pruneDecision(key: string) {
+  const entry = decisions.get(key)
+  if (entry && !mounted.get(key) && !entry.posting && !entry.unknown) decisions.delete(key)
+  // Cap the map by dropping idle entries only: an in-flight or uncertain
+  // submission must survive until it settles, whatever the map size.
+  if (decisions.size <= 64) return
+  for (const [candidate, value] of decisions) {
+    if (decisions.size <= 64) break
+    if (mounted.get(candidate) || value.posting || value.unknown) continue
+    decisions.delete(candidate)
+  }
+}
+/** Drop a terminal answer once no copy is mounted, so the next mount re-reads. */
+function releaseTerminal(key: string) {
+  const entry = decisions.get(key)
+  if (!entry || mounted.get(key) || entry.posting || entry.unknown || !entry.status || entry.status === 'pending') return
+  decisions.delete(key)
+  decisionListeners.forEach(listener => listener())
+}
+function patchDecision(key: string, patch: Partial<SharedDecision>) {
+  const next = { ...readDecision(key), ...patch }
+  // A durable terminal answer ends any in-flight or uncertain submission.
+  if (next.status && next.status !== 'pending') next.posting = false
+  decisions.set(key, next)
+  decisionListeners.forEach(listener => listener())
+  pruneDecision(key)
 }
 
 function PlanPath({ path }: { path: string }) {
@@ -114,30 +219,59 @@ function PlanText({ text }: { text: string }) {
   return <div className="fusion-plan-rendered">{blocks}</div>
 }
 
-function Plan({ plan }: { plan: ImplementationPlan }) {
+function Plan({ plan, anchor }: { plan: ImplementationPlan; anchor?: { current: HTMLDetailsElement | null } }) {
   const lang = useLang()
   const [open, setOpen] = useState(true)
   const [feedback, setFeedback] = useState('')
-  const [status, setStatus] = useState<Status>()
-  const [busy, setBusy] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [readFailed, setReadFailed] = useState(false)
   const [raw, setRaw] = useState(false)
   const request = useRef<(decision?: Decision, feedback?: string) => void>(() => {})
   const reviewable = canReview(plan)
   const { sessionId, taskId, id, revision, digest } = plan
+  const key = reviewable ? decisionKey(plan) : ''
+  const shared = useSyncExternalStore(subscribeDecision, () => readDecision(key), () => EMPTY_DECISION)
+  const status = shared.status
+  const busy = shared.posting
+  // An interrupted POST leaves the outcome unknown until a fresh GET confirms it.
+  const failed = readFailed || shared.unknown
+  useEffect(() => {
+    if (!key) return
+    mounted.set(key, (mounted.get(key) ?? 0) + 1)
+    return () => {
+      const left = (mounted.get(key) ?? 1) - 1
+      if (left > 0) mounted.set(key, left)
+      else { mounted.delete(key); pruneDecision(key) }
+    }
+  }, [key])
+  // A durable terminal answer from another tab/revision is shown once, then
+  // released when this copy unmounts so a later mount re-reads the Host.
+  useEffect(() => () => { if (key) releaseTerminal(key) }, [key])
   useEffect(() => {
     if (!reviewable || !sessionId || !taskId) return
     const query = new URLSearchParams({ view: 'implementation-plan', sessionId, taskId, id })
-    let active = true, posting = false, pending = false, terminal = false
-    let timer: ReturnType<typeof setTimeout> | undefined, current: AbortController | undefined
+    const initial = readDecision(key)
+    let active = true, pending = initial.status === 'pending', terminal = !!initial.status && initial.status !== 'pending'
+    let timer: ReturnType<typeof setTimeout> | undefined, current: AbortController | undefined, currentIsPost = false
     const visible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
     const run = async (decision?: Decision, feedback?: string) => {
-      if (!active || posting || terminal || (decision && !pending)) return
+      const known = readDecision(key)
+      if (!active || terminal || (decision && !pending)) return
+      // Never act on an outcome already known: a terminal answer needs no read,
+      // and an unknown POST outcome is only resolved by a GET, never a new POST.
+      if (known.status && known.status !== 'pending') return
+      if (decision && known.unknown) return
+      if (known.posting) {
+        // Another mounted copy is submitting: poll so a remount during the POST
+        // is never stuck on "submitting" or "unknown" once it settles.
+        if (!decision) timer = setTimeout(() => { void run() }, 500)
+        return
+      }
       clearTimeout(timer)
       current?.abort()
       const controller = new AbortController()
       current = controller
-      if (decision) { posting = true; setBusy(true) }
+      currentIsPost = Boolean(decision)
+      if (decision) patchDecision(key, { posting: true })
       const timeout = setTimeout(() => controller.abort(), 15000)
       try {
         const response = await fetch(decision ? FUSION_API_PATH : `${FUSION_API_PATH}?${query}`, {
@@ -149,24 +283,29 @@ function Plan({ plan }: { plan: ImplementationPlan }) {
         if (!response.ok) throw new Error('Plan request failed')
         const result = await response.json() as { status?: Status }
         if (!result.status || !statuses.includes(result.status)) throw new Error('Unknown plan status')
+        // Record the durable answer before checking mount state: an unmounted
+        // copy still tells the surviving card what the Host actually recorded.
+        // A GET is only a hint: it neither clears an in-flight POST nor reverts
+        // a durable terminal answer another copy already observed.
+        if (decision) patchDecision(key, { posting: false, unknown: false, status: result.status })
+        else {
+          const known = readDecision(key)
+          if (!known.posting && (!known.status || known.status === 'pending')) patchDecision(key, { unknown: false, status: result.status })
+        }
         if (!active || current !== controller) return
         pending = result.status === 'pending'
         terminal = !pending
-        setStatus(result.status)
-        setFailed(false)
-        if (result.status === 'approved') setOpen(false)
+        setReadFailed(false)
+        if (terminal) setOpen(false)
       } catch {
+        if (decision) patchDecision(key, { posting: false, unknown: true })
         if (!active || current !== controller) return
-        // An interrupted POST may have committed. Only a fresh GET can enable decisions again.
         pending = false
-        setFailed(true)
+        setReadFailed(true)
       } finally {
         clearTimeout(timeout)
-        if (active && current === controller) {
-          current = undefined
-          if (posting) { posting = false; setBusy(false) }
-          if (!terminal && visible()) timer = setTimeout(() => { void run() }, pending ? 2500 : 5000)
-        }
+        if (current === controller) current = undefined
+        if (active && !terminal && visible()) timer = setTimeout(() => { void run() }, readDecision(key).status === 'pending' ? 2500 : 5000)
       }
     }
     request.current = run
@@ -179,10 +318,13 @@ function Plan({ plan }: { plan: ImplementationPlan }) {
     return () => {
       active = false
       clearTimeout(timer)
-      current?.abort()
+      // Never abort an in-flight POST on unmount: the Host may already have
+      // recorded the decision. Its own 15s timeout still bounds it, and any
+      // surviving or remounted copy polls/reads the shared outcome.
+      if (current && !currentIsPost) current.abort()
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh)
     }
-  }, [reviewable, sessionId, taskId, id, revision, digest])
+  }, [reviewable, sessionId, taskId, id, revision, digest, key])
 
   const labels = {
     pending: tr(lang, '等待确认', 'Awaiting approval'), approved: tr(lang, '已确认', 'Approved'),
@@ -193,7 +335,7 @@ function Plan({ plan }: { plan: ImplementationPlan }) {
     : status ? labels[status] : tr(lang, '读取中…', 'Loading…')
   const button = { padding: '7px 12px', font: 'inherit', color: 'inherit', background: 'var(--dsw-alias-button-elevated-fill)',
     border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 6, cursor: 'pointer' }
-  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}
+  return <details ref={anchor} open={open} onToggle={event => setOpen(event.currentTarget.open)}
     style={{ marginBlock: 12, padding: 12, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8 }}>
     <style>{`
       .fusion-plan-rendered{overflow-wrap:anywhere;line-height:1.65;font-size:14px}

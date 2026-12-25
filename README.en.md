@@ -42,7 +42,7 @@ dsh plugin --profile web add github:SQDR2/dsh-agent-studio-fusion#v1.6.1
 1. Open **Fusion** in the left sidebar (default below Memory System).
 2. In **Fusion combos**, name the combo and choose a Lead and a Sidekick. Any model you are signed in to works, including a configured Antigravity or ACP route.
 3. Pick **Fusion · combo name** in the model menu and talk as usual.
-4. Fusion's chip near the composer names the role working right now: `Lead · Read Only` / `Sidekick · Full access`.
+4. A Fusion permission chip on the left of the composer names the working role and its permission (`Lead · Read Only` / `Sidekick · Full access`). While a task runs, the top-right of the conversation shows a progress entry only when there is progress, a pending plan or important collaboration; it is not permanent and never occupies the composer.
 
 Your first message can be a plain request — no commands to memorise. For example:
 
@@ -89,7 +89,17 @@ In role-separated mode the Lead summarizes findings in chat. The plan card shows
 - **Send feedback** returns comments to the Lead. Every revision needs its own confirmation. Old cards and repeated clicks cannot dispatch again.
 - **Cancel** stops the proposed handoff. An interrupted host, changed session or bridge timeout invalidates a pending review.
 
-In-scope rework can proceed. Expanded scope, revised checks and new requirements need confirmation. The composer hides ordinary waiting details while retaining recovery notices and `/fusion status`.
+In-scope rework can proceed. Expanded scope, revised checks and new requirements need confirmation. With Fusion selected, click the top-right progress entry to inspect progress, collaboration and recovery options; full usage, history and diagnostics live in the Fusion panel in the left sidebar or `/fusion status`.
+
+### Collaboration during implementation
+
+- **Observe or request review.** Viewing status consumes no model request. Request Lead review schedules an inspection at the next safe step and coalesces duplicate requests. With no reviewable code the Lead evaluates progress only. Neither replaces final acceptance checks.
+- **Send directed feedback.** Address the Sidekick or a running helper through the Lead. Feedback cannot expand permissions. Omit credentials. Historical collaboration pages never restart agents.
+- **Plan the first checkpoint.** For cross-module or repetitive changes, specify a representative `firstSlice`. A supervised implementation also defaults to a first checkpoint when it has three or more path grants, or when a granted path contains a clear high-risk segment (`auth`, `payment`, `security`, `migration`, `permissions` and similar) matched as a whole path segment — never a substring such as `canvasapi`; a test file inside an `auth` folder does match. Grant count is not module count: explicitly request a slice for a broad directory. Review happens between requests, not inside a running command. Use `block=false` with `parallelWork` for valuable independent read-only Lead work.
+- **Share helpers.** Call `fusion_team` without assignments to discover routes. Lead helpers are read-only. Sidekick helpers may receive subsets of approved paths; no helper shell or recursive delegation. Plugin setting `maxActiveHelpers` defaults to 4 (1–16). `resume` reuses a completed helper for the same parent and task, not its write grants. AGY and configured ACP routes are excluded as helpers.
+- **Recover and measure.** `fusion_memory` retrieves work notes, pending decisions and usage on demand. Notes do not change authority. Totals include helper usage once; tokens are not charges and missing usage is not zero. If helper writes are uncertain, inspect files and processes before recovery rather than redispatching. A plain chat recovery lifts only recoverable waits and never fabricates a new intent; quota/credential hard stops need a route change or an explicit continue. A scheduled continuation is bound to the control mode and pause sequence at creation: if the user pauses or stops the task after scheduling, the timer does not resume it; a new user message also cancels it. A timer firing while the task is still running may retry one quota wait, matching the existing one-shot schedule behaviour.
+- **Exact words and requirements.** `requirementLines` binds line numbers to the **latest** human message's exact lines, and quoted requirement fragments bind to the latest human message containing them, so automatic paging never points at a stale message. Numbered slots omit repetition only when the whole request equals the sole requirement; otherwise each numbered exact sentence is kept so the one-to-one verdict mapping stays exact.
+- **Diagnostics scope.** Task-local diagnostics count only confirmed Lead control behaviour: field validation failures (`fusion_delegate` rejected at field validation before any work order), consecutive identical successful reads within one milestone, effective checkpoint reviews carrying a real `verdict`, and `fusion_wait` wait-slice/consultation/user-steering replies counted separately by delivery. `agy_tool` replays are excluded, as are ordinary tool output, Worker tools and error replies; this is not a request ledger and is not used for billing.
 
 Use a DSH Web host with plugin records and a matching Fusion client. Hosts without record support cannot dispatch. Explicit native `/plan` reviews the document separately. Confirm the actual handoff on the Fusion card as well. Manual exit never approves it. Execution confirmation grants no extra DSH permissions.
 
@@ -97,9 +107,13 @@ Use a DSH Web host with plugin records and a matching Fusion client. Hosts witho
 
 **The Lead is read-only by default**: it has no file-writing tools, and its shell commands run in DSH's read-only sandbox, enforced by the program. The composer's permission control reads `Custom` once a task is dispatched, because the Lead's session is pinned to read-only and "read-only plus your approval policy" usually matches no configured preset. That control still sets the **Sidekick's** permission — change it and the Sidekick's next step uses that mode, while the Lead stays read-only. If you would rather it read a name instead of `Custom`, add a preset to your profile's `presets` with `sandbox: read-only` and `approval: never` — pure configuration, this plugin does not depend on it.
 
+**Another restricted exception is a literal UI dimension change**: only when the user's single text-only request is exactly one UI dimension change (for example `统一将行高从36px改为32px` or the English equivalent), the scope is 1–8 non-protected, non-shared CSS/SCSS files or a supported Dart `height`/`width`, with exactly one literal replacement per file, no other instruction, issue, extra authority or other value, and the acceptance command is either empty or only `git diff --check`, may the host let the Lead apply that one replacement after the normal plan approval. Protected/shared paths, non-UI logic, extra work, other values or unsupported checks fall back to ordinary delegation before approval; if the post-edit check fails, the direct run stops immediately and keeps the applied evidence rather than falling back to ordinary delegation. Every direct run is recorded durably, failures keep the applied evidence and the same request is never replayed.
+
 **The one exception is a restricted takeover**: the host unlocks it only when the Sidekick demonstrably cannot finish (still failing after 2 rework rounds, step limit reached, repeated stalls). The Lead may then change only the files the task allows, must pass the same acceptance, and returns to read-only afterwards.
 
 **Cache keepalive does not spend requests for you**: during a paired handoff the Lead's keepalive is off by default unless you turn it on for the combo. When on, it renews the cache at the model's default interval, and a model without prompt caching never pays for pings.
+
+**Risks and limits (no saving or completion promise)**: this plugin makes no cost guarantee; the historical benchmark is the record of one measurement, with small samples and Python only, and does not extrapolate to the current version's saving or completion rate. The restricted direct lane covers only a proven unique literal substitution, has no independent review, and checks only `git diff --check`; it is not general writing or independent acceptance. `requirementLines` and the collaboration projection rely only on confirmable recorded events, never private reasoning. High-risk segment matching is a conservative hint and never replaces human review.
 
 <details>
 <summary>Self-check on Linux</summary>
@@ -118,7 +132,7 @@ The `/fusion` commands read and write local state directly and **never call a mo
 
 | Command | What it does |
 |---|---|
-| `/fusion status` | Current task id, phase, control state, unfinished native operations, cost |
+| `/fusion status` | Current task id, phase, control state, unfinished native operations (reports only the usage actually recorded; no cost promise) |
 | `/fusion pause` | Pause the task (progress, workspace and the Sidekick session are kept) |
 | `/fusion resume` | Let it run once more |
 | `/fusion recover [--effects-stopped] <inspection note>` | Interrupted-work check: confirm the commands and child processes the last Host started have stopped, then open the gate |
@@ -268,7 +282,7 @@ These are the records of **that measurement**, not a promise about the current v
 
 - **Slower than the frontier model alone**: GPT-6 + Flash took about 5× the time of GPT-6 alone, mostly spent in the Sidekick. A faster Sidekick helps a lot.
 - **Lead takeover**: never triggered in 72 measured runs. Only automated tests cover it.
-- **Native Plan approval**: an approved plan cannot be dispatched, and the production path only reports `needs-decision`. See [docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md) (Chinese).
+- **Native Plan approval**: an approved native `/plan` confirms only the planning document; actual implementation still needs confirmation of the same scope on the Fusion implementation-plan card, after which the host dispatches the approved work order. An approved native plan never bypasses Fusion's execution confirmation or raises DSH permissions. See [docs/FUSION-PLAN-GOAL.zh.md](docs/FUSION-PLAN-GOAL.zh.md) (Chinese).
 - **PATH in the macOS desktop app**: DSH Studio opened from the Dock gets only the system PATH, so `node`, `npm`, `cargo` and other tools installed by Homebrew (`/opt/homebrew/bin`), nvm and similar are not found by the shell. This is DSH's environment and affects every model. Before handing off work, Fusion checks the programs the acceptance commands use. When one is missing it tells the Lead where it is installed (for example `/opt/homebrew/bin/node`), and the Lead retries with the full path.
 - **Windows 10/11 and Linux unverified**: see the table above.
 

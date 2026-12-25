@@ -1,11 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import { DeferredReviews, type PlanIdentity } from './deferred-review.js';
 import { ImplementationReviews } from './implementation-plan.js';
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { FusionEvent, Role, TaskId } from '../contracts.js';
+import { type LocalAdjustment } from './local-adjustment.js';
 import { WorkspaceWriteLease } from '../execution/write-lease.js';
 import type { ResolvedProfile } from '../profile/resolve.js';
+import { NativeTeam } from './native-team.js';
+import { Collaboration } from './collaboration.js';
 import type { SqliteFusionStore } from '../task/sqlite-store.js';
 import type { TaskState } from '../task/state.js';
 import type { DeletionBlocker } from '../task/deletion.js';
@@ -16,6 +20,7 @@ import { NativeFusionScopes } from './native-scopes.js';
 import { NativeModelControl } from './native-model-control.js';
 import { NativeWorkflow } from './native-workflow.js';
 import { NativeRoleSandbox } from './native-role-sandbox.js';
+import { type Dimensions } from './direct-dimensions.js';
 import { NativeOnDemandContext } from './native-on-demand-context.js';
 import { NativeTaskContext } from './native-task-context.js';
 import { NativeApprovals } from './native-approvals.js';
@@ -30,6 +35,8 @@ import type { AcpWorkerFacts } from './acp/bridge.js';
 export interface CoordinatorOptions {
     profile: ResolvedProfile;
     workerTools: readonly string[];
+    maxActiveHelpers?: number;
+    allowLocalAdjustments?: boolean;
     /** Must validate existing authorization and durably reserve this actual request. */
     authorizeRequest(agent: Agent, binding: SessionBinding, role: Role, turn: number, step: number): void;
     /** Actual native stream admission, including auxiliary compaction calls. */
@@ -88,7 +95,7 @@ type LooseCheck = {
     baseline?: CheckDefinition['baseline'];
     independent?: boolean;
 };
-/** Fill the defaults a Lead may omit; an explicit test kind without a parser still fails in freezeChecks. */
+/** Unknown suites stay tests and require an explicit parser or an explicit static check. */
 export declare function normalizeChecks(raw: readonly LooseCheck[]): CheckDefinition[];
 /** Consecutive read-only calls allowed before a model must act; the Lead delegates broad reading. */
 export declare const READ_STREAK: Record<Role, number>;
@@ -115,6 +122,15 @@ export declare const DEFAULT_POLICY: {
  */
 export declare const DEFAULT_RETAINED_MINUTES = 30;
 export declare const MAX_RETAINED_MINUTES = 240;
+type SavedDispatch = {
+    kind: 'delegate';
+    args: DelegateInput;
+} | {
+    kind: 'rework';
+    feedback: string;
+    checks?: readonly CheckDefinition[];
+    addAllowedPaths?: readonly string[];
+};
 interface DelegateInput {
     goal: string;
     brief: string;
@@ -122,12 +138,18 @@ interface DelegateInput {
     allowedPaths: string[];
     checks: CheckDefinition[];
     block?: boolean;
+    parallelWork?: string;
+    crossCheck?: string;
+    adjustment?: LocalAdjustment;
+    dimensions?: Dimensions;
     /** Verbatim quotes of the user's hard requirements; frozen as user-provenance constraints. */
     requirements?: string[];
+    requirementLines?: readonly number[];
     /** Authority actions the Lead grants for this work order; anything else stays refused on the Worker's shell. */
     authority?: readonly string[];
     /** Let the Worker declare a background process that outlives its report (dev server, watcher). */
     preserveRuntime?: boolean;
+    firstSlice?: string;
 }
 /** Whitespace-insensitive, otherwise exact: a requirement must be the user's own words. */
 export declare const normalizeQuote: (text: string) => string;
@@ -175,6 +197,8 @@ export declare class FusionCoordinator {
     readonly transport: NativeWorkerTransport;
     readonly activity: NativeFusionActivity;
     readonly leases: WorkspaceWriteLease;
+    readonly team: NativeTeam;
+    readonly collaboration: Collaboration;
     readonly taskContext: NativeTaskContext;
     readonly onDemand: NativeOnDemandContext;
     readonly approvals: NativeApprovals;
@@ -182,6 +206,7 @@ export declare class FusionCoordinator {
     readonly keepalive: NativeCacheKeepalive;
     /** Per-model cache keepalive settings, evidence and defaults (shared with the settings API). */
     readonly cachePolicy: CachePolicy;
+    readonly deferred: DeferredReviews<SavedDispatch>;
     readonly implementationReviews: ImplementationReviews;
     readonly modelControl: NativeModelControl;
     readonly workflow: NativeWorkflow;
@@ -241,9 +266,17 @@ export declare class FusionCoordinator {
     clear(agent: Agent): Promise<void>;
     /** Whether this task's Worker is dispatched over an ACP route (an agent process, not a model route). */
     acpRunsWorker(binding: SessionBinding): boolean;
+    directNote(sessionId: string, taskId: string, orderId: string, briefRevision: number, target: string, text: string, requestId: string): "unavailable" | "queued" | "expired" | "invalid";
+    /** A browser request schedules inspection, never grants authority or interrupts a live tool. */
+    requestCheckpoint(sessionId: string, taskId: string, orderId: string, briefRevision: number): "unavailable" | "queued" | "expired" | "merged";
     wait(agent: Agent, exec: ToolRunContext): Promise<string>;
-    delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text'): Promise<string>;
-    rework(agent: Agent, feedback: string, exec: ToolRunContext, block?: boolean, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[], sliceImmediately?: boolean): Promise<string>;
+    decideDeferred(body: Record<string, unknown>): {
+        status: 'pending' | 'expired' | 'approved' | 'feedback' | 'cancelled';
+    } | undefined;
+    delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text', approved?: PlanIdentity): Promise<string>;
+    rework(agent: Agent, feedback: string, exec: ToolRunContext, block?: boolean, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[], sliceImmediately?: boolean, parallelWork?: string, approved?: PlanIdentity, resumeIntent?: {
+        operationId: string;
+    }): Promise<string>;
     review(agent: Agent, decision: 'accept' | 'rework' | 'needs-decision', reason: string, exec: ToolRunContext, verdicts?: readonly {
         index: number;
         met: boolean;

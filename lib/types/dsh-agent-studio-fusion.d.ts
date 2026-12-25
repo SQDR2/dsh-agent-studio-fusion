@@ -9,6 +9,8 @@ export interface Config {
     authorizationPath?: string;
     databasePath?: string;
     workerTools?: string[];
+    maxActiveHelpers?: number;
+    allowLocalAdjustments?: boolean;
     acp?: AcpConfig;
     /**
      * The built-in Antigravity (agy CLI) side: the `antigravity` provider route, the

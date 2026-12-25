@@ -4,6 +4,8 @@ import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FusionPlanCard, planDefinition } from '../src/client/FusionPlanCard.js'
+import { FusionHint } from '../src/client/FusionHint.js'
+import { FusionOverlay } from '../src/client/FusionOverlay.js'
 
 it('shows a persistent, initially open plan without treating its text as HTML', async () => {
   pinLanguage('zh-CN')
@@ -79,7 +81,7 @@ it.each([
   expect(JSON.parse(String(fetch.mock.calls[1][1].body))).toEqual({ action: 'implementation-plan', ...identity, decision,
     ...(decision === 'feedback' ? { feedback: 'add tests' } : {}) })
   expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toBe(`v2 · ${label}`)
-  expect(root.root.findByType('details').props.open).toBe(status !== 'approved')
+  expect(root.root.findByType('details').props.open).toBe(false)
   expect(buttons()).toHaveLength(0)
   await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
   expect(fetch).toHaveBeenCalledTimes(2)
@@ -91,10 +93,12 @@ it('reflects another tab approving on poll and on reload, including an expired r
   expect(root.root.findAllByType('button')[0].children).toEqual(['Approve and run'])
   fetch.mockResolvedValue(reply('approved'))
   await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
-  for (const view of [root, await mount()]) {
-    expect(view.root.findByType('details').props.open).toBe(false)
-    expect(view.root.findAllByType('button')).toHaveLength(0)
-  }
+  expect(root.root.findByType('details').props.open).toBe(false)
+  expect(root.root.findAllByType('button')).toHaveLength(0)
+  await act(async () => root.update(React.createElement(React.Fragment)))
+  await act(async () => root.update(card(plan)))
+  expect(root.root.findByType('details').props.open).toBe(false)
+  expect(root.root.findAllByType('button')).toHaveLength(0)
   fetch.mockResolvedValueOnce(reply('expired'))
   await act(async () => root.update(card({ ...plan, id: 'expired' })))
   expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toContain('Expired')
@@ -127,7 +131,7 @@ it('ignores a late poll after cancelling and clears timers on unmount', async ()
   expect(fetch.mock.calls[1][1].signal?.aborted).toBe(true)
   await act(async () => resolve(reply('pending')))
   expect(root.root.findAllByType('button')).toHaveLength(0)
-  const other = await mount()
+  const other = await mount({ ...plan, id: 'other' })
   await act(async () => other.unmount())
   await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
   expect(fetch).toHaveBeenCalledTimes(4)
@@ -148,4 +152,299 @@ it('pauses polling in a hidden tab and refreshes immediately on return', async (
   expect(fetch).toHaveBeenCalledTimes(2)
   expect(root.root.findAllByProps({ role: 'status' }).find(node => node.type === 'span')!.children.join('')).toContain('已失效')
   expect(root.root.findAllByType('button')).toHaveLength(0)
+})
+
+it('does not mount the full Fusion status panel in the composer dock', async () => {
+  pinLanguage('zh-CN')
+  const directorySnapshot = { current: undefined }
+  const directory = { subscribe: () => () => {}, getSnapshot: () => directorySnapshot }
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionHint, { sessionId: 's', directory: directory as never, load: () => {} })) })
+  roots.push(root)
+  expect(root.root.findAllByProps({ 'data-ud-check': 'fusion-status-summary' })).toHaveLength(0)
+  expect(root.root.findAllByProps({ 'data-ud-check': 'fusion-status-detail' })).toHaveLength(0)
+})
+
+it('recovers a missing chat approval on demand and yields to late chat replay', async () => {
+  setup()
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('view=status')
+    ? { schemaVersion: 1, selected: true, sessionId: plan.sessionId, task: { id: plan.taskId, stage: '分析', attention: true, pendingPlan: { id: plan.id, revision: plan.revision } } }
+    : { status: 'pending', card: plan } })))
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId: plan.sessionId })) })
+  roots.push(root)
+  expect(root.root.findAllByType('fieldset')).toHaveLength(0)
+  await act(async () => root.root.findByType('button').props.onClick())
+  expect(root.root.findAllByType('fieldset')).toHaveLength(1)
+  const chat = await mount()
+  expect(chat.root.findAllByType('fieldset')).toHaveLength(1)
+  expect(root.root.findAllByType('fieldset')).toHaveLength(0)
+  const duplicate = await mount()
+  expect(duplicate.root.findAllByType('fieldset')).toHaveLength(0)
+  await act(async () => root.update(React.createElement(FusionOverlay, { sessionId: 'different' })))
+  expect(root.toJSON()).toBeNull()
+})
+
+it('shows important collaboration events in the frame overlay', async () => {
+  pinLanguage('zh-CN')
+  const sessionId = 's'
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, selected: true, sessionId, task: { stage: '执行', detail: '正在运行', attention: false, collaboration: { events: [
+    { seq: 1, kind: 'question', at: new Date().toISOString(), text: '是否保留绿点？' },
+    { seq: 2, kind: 'answer', at: new Date().toISOString(), text: '按离线状态显示。' },
+  ], helpers: [], helperCount: 0, nextBefore: null } } }) })))
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
+  roots.push(root)
+  await act(async () => {})
+  expect(root.root.findAll(node => node.children.includes('Sidekick 主动提问'))).not.toHaveLength(0)
+  expect(root.root.findAll(node => node.children.includes('Lead 已答复'))).not.toHaveLength(0)
+})
+
+it('keeps one shared in-flight decision per full identity when the fallback unmounts mid-POST', async () => {
+  pinLanguage('en-US')
+  vi.useFakeTimers()
+  let root!: ReactTestRenderer
+  let release!: (value: { ok: true; json: () => Promise<{ status: string }> }) => void
+  let durable = 'pending'
+  const fetch = vi.fn((url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return new Promise(resolve => { release = resolve })
+    return Promise.resolve({ ok: true, json: async () => ({ status: durable }) })
+  })
+  vi.stubGlobal('fetch', fetch)
+  try {
+    // Two mounted copies of the exact same card identity (chat row + fallback).
+    await act(async () => { root = create(React.createElement(React.Fragment, null,
+      card(plan), card(plan))) })
+    const buttons = root.root.findAllByType('button')
+    // Only one copy offers the approve button; the other is the duplicate header/card.
+    const approve = buttons.find(button => button.children.join('') === 'Approve and run')!
+    await act(async () => { approve.props.onClick() })
+    // While the POST is in flight the decision is recorded once, not per copy.
+    const posts = () => fetch.mock.calls.filter(call => call[1]?.method === 'POST')
+    expect(posts()).toHaveLength(1)
+    // Unmount the whole tree mid-POST, then let the Host answer.
+    await act(async () => { root.unmount() })
+    durable = 'approved'
+    await act(async () => { release({ ok: true, json: async () => ({ status: 'approved' }) }) })
+    // Re-mounting the same identity shows the durable answer and never re-posts.
+    await act(async () => { root = create(card(plan)) })
+    const content = JSON.stringify(root.toJSON())
+    expect(content).toContain('Approved')
+    expect(posts()).toHaveLength(1)
+  } finally {
+    await act(async () => root?.unmount())
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('never auto-resends after an uncertain POST and refreshes the durable decision by GET', async () => {
+  pinLanguage('en-US')
+  vi.useFakeTimers()
+  let root!: ReactTestRenderer
+  let failPost = true
+  const fetch = vi.fn((url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      if (failPost) { failPost = false; return Promise.reject(new Error('lost response')) }
+      return Promise.resolve({ ok: true, json: async () => ({ status: 'approved' }) })
+    }
+    return Promise.resolve({ ok: true, json: async () => ({ status: 'pending' }) })
+  })
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await act(async () => { root = create(card({ ...plan, id: 'uncertain' })) })
+    await act(async () => root.root.findAllByType('button').find(button => button.children.join('') === 'Approve and run')!.props.onClick())
+    // The outcome is unknown: no automatic second POST, only a GET refresh.
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+    const posts = () => fetch.mock.calls.filter(call => call[1]?.method === 'POST')
+    expect(posts()).toHaveLength(1)
+    expect(fetch.mock.calls.filter(call => call[1]?.method !== 'POST').length).toBeGreaterThan(1)
+  } finally {
+    await act(async () => root?.unmount())
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('resets the shared decision when the card identity changes', async () => {
+  pinLanguage('en-US')
+  vi.useFakeTimers()
+  let root!: ReactTestRenderer
+  const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ status: 'pending' }) }))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await act(async () => { root = create(card({ ...plan, id: 'scope-a', digest: 'd-a' })) })
+    await act(async () => root.root.findAllByType('button').find(button => button.children.join('') === 'Approve and run')!.props.onClick())
+    // A different digest/revision is a different identity and still offers its own action.
+    await act(async () => { root.update(card({ ...plan, id: 'scope-a', digest: 'd-b', revision: 3 })) })
+    expect(root.root.findAllByType('button').some(button => button.children.join('') === 'Approve and run')).toBe(true)
+  } finally {
+    await act(async () => root?.unmount())
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('pairs a cross-page answer in the overlay and falls back to a hidden panel without popover', async () => {
+  pinLanguage('zh-CN')
+  const sessionId = 's'
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible',
+    addEventListener: () => {}, removeEventListener: () => {} }))
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, selected: true, sessionId, task: {
+    stage: '执行', detail: '正在运行', attention: false, collaboration: { events: [
+      { seq: 1, kind: 'question', at: new Date().toISOString(), text: '是否保留绿点？', paired: { seq: 2, kind: 'answer', at: new Date().toISOString(), text: '按离线状态显示。' } },
+      { seq: 2, kind: 'answer', at: new Date().toISOString(), text: '按离线状态显示。' },
+    ], helpers: [], helperCount: 0, nextBefore: null } } }) })))
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
+  roots.push(root)
+  await act(async () => {})
+  // The answer is folded into the paired question row, not duplicated.
+  expect(root.root.findAll(node => node.children.includes('按离线状态显示。')).length).toBeGreaterThan(0)
+  // Without the Popover API the panel is hidden until opened and carries no popover attribute.
+  const panel = root.root.findByProps({ className: 'fusion-progress' })
+  expect(panel.props.popover).toBeUndefined()
+  expect(panel.props.hidden).toBe(true)
+  await act(async () => root.root.findByProps({ className: 'fusion-chip' }).props.onClick())
+  expect(root.root.findByProps({ className: 'fusion-progress' }).props.hidden).toBe(false)
+  expect(root.root.findByProps({ className: 'fusion-progress' }).props.role).toBe('dialog')
+})
+
+it('shows an answer-only page paired with its question once, and falls back to replyTo on older Hosts', async () => {
+  pinLanguage('zh-CN')
+  const sessionId = 's'
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible',
+    addEventListener: () => {}, removeEventListener: () => {} }))
+  const at = new Date().toISOString()
+  // An answer-only page: the question is on an earlier page, so `paired` carries it.
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, selected: true, sessionId, task: {
+    stage: '执行', detail: '正在运行', attention: false, collaboration: { events: [
+      { seq: 9, kind: 'answer', at, replyTo: 1, text: '按离线状态显示。',
+        paired: { seq: 1, kind: 'question', at, text: '是否保留绿点？' } },
+    ], helpers: [], helperCount: 0, nextBefore: null } } }) })))
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
+  roots.push(root)
+  await act(async () => {})
+  await act(async () => root.root.findByProps({ className: 'fusion-chip' }).props.onClick())
+  const text = JSON.stringify(root.toJSON())
+  expect(text).toContain('是否保留绿点？')
+  expect(text).toContain('按离线状态显示。')
+  // The question and its answer appear once each, not duplicated as separate rows.
+  expect(text.split('是否保留绿点？').length - 1).toBe(1)
+  expect(text.split('按离线状态显示。').length - 1).toBe(1)
+})
+
+it('pairs a same-page question and answer without Host `paired` (older Host fallback)', async () => {
+  const { progressRows } = await import('../src/client/FusionOverlay.js')
+  const at = new Date().toISOString()
+  const view = { helperCount: 0, helpers: [], nextBefore: null, events: [
+    { seq: 1, kind: 'question', at, text: 'Keep the dot?' },
+    { seq: 2, kind: 'answer', at, text: 'No, use offline.', replyTo: 1 },
+  ] }
+  const rows = progressRows(view as never)
+  expect(rows).toHaveLength(1)
+  expect(rows[0]!.event.seq).toBe(1)
+  expect(rows[0]!.answer?.seq).toBe(2)
+})
+
+it('recovers automatically by GET when a new card mounts before the in-flight POST fails', async () => {
+  pinLanguage('en-US')
+  vi.useFakeTimers()
+  let first!: ReactTestRenderer, second!: ReactTestRenderer
+  let rejectPost!: (error: Error) => void
+  let durable = 'pending'
+  const fetch = vi.fn((url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return new Promise((_, reject) => { rejectPost = reject })
+    return Promise.resolve({ ok: true, json: async () => ({ status: durable }) })
+  })
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await act(async () => { first = create(card({ ...plan, id: 'remount-race' })) })
+    const approve = first.root.findAllByType('button').find(button => button.children.join('') === 'Approve and run')
+    await act(async () => { void approve!.props.onClick() })
+    const posts = () => fetch.mock.calls.filter(call => call[1]?.method === 'POST')
+    expect(posts()).toHaveLength(1)
+    // The first card unmounts while its POST is still in flight: the POST must
+    // not be aborted, and the shared entry stays "posting".
+    await act(async () => { first.unmount() })
+    const postSignal = (posts()[0]![1] as RequestInit).signal
+    expect(postSignal?.aborted).toBe(false)
+    // A new card mounts before the POST settles and waits on the shared state.
+    await act(async () => { second = create(card({ ...plan, id: 'remount-race' })) })
+    expect(JSON.stringify(second.toJSON())).toContain('Submitting')
+    // The Host actually recorded the decision; the lost response then rejects.
+    durable = 'approved'
+    await act(async () => { rejectPost(new Error('lost response')); await Promise.resolve() })
+    // The mounted card polls and reconciles by GET, without a second POST.
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    const text = JSON.stringify(second.toJSON())
+    expect(text).toContain('Approved')
+    expect(posts()).toHaveLength(1)
+    expect(fetch.mock.calls.filter(call => call[1]?.method !== 'POST').length).toBeGreaterThan(0)
+  } finally {
+    await act(async () => second?.unmount())
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('shows a terminal task verification label in history instead of the raw key', async () => {
+  pinLanguage('zh-CN')
+  const totals = { calls: 1, final: 1, provisional: 0, unreported: 0,
+    input: { known: 10, reported: 1 }, output: { known: 20, reported: 1 }, reasoning: { known: 0, reported: 0 },
+    totalOutput: { known: 0, reported: 0 }, cacheRead: { known: 0, reported: 0 } }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('view=history')
+    ? { ok: true, json: async () => ({ totalTasks: 1, totals, groups: [], observedAt: '2026-12-22T10:00:00Z',
+      tasks: [{ id: 'done', sessionId: 's', title: 'Done task', createdAt: '2026-12-22T10:00:00Z', mode: 'completed',
+        phase: 'COMPLETED', verification: 'verified', usage: totals }] }) }
+    : { ok: true, json: async () => ({}) }))
+  const { FusionHistory } = await import('../src/client/FusionHistory.js')
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionHistory)) })
+  roots.push(root)
+  await act(async () => {})
+  const text = JSON.stringify(root.toJSON())
+  expect(text).toContain('已验证')
+  expect(text).not.toContain('验证状态：verified')
+})
+
+it('keeps role dialog and tabIndex in both popover modes', async () => {
+  pinLanguage('en-US')
+  const sessionId = 's'
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible',
+    addEventListener: () => {}, removeEventListener: () => {}, activeElement: null }))
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, selected: true, sessionId, task: {
+    stage: '执行', detail: '正在运行', attention: false,
+    collaboration: { events: [{ seq: 1, kind: 'question', at: new Date().toISOString(), text: 'Q?' }], helpers: [], helperCount: 0, nextBefore: null } } }) })))
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
+  roots.push(root)
+  await act(async () => {})
+  const fallback = root.root.findByProps({ className: 'fusion-progress' })
+  // Without the Popover API the panel is still a focusable dialog.
+  expect(fallback.props.role).toBe('dialog')
+  expect(fallback.props.tabIndex).toBe(-1)
+  expect(fallback.props.popover).toBeUndefined()
+  // With the Popover API the panel keeps the same role and focus target.
+  vi.stubGlobal('HTMLElement', { prototype: { togglePopover: () => {} } })
+  try {
+    let native!: ReactTestRenderer
+    await act(async () => { native = create(React.createElement(FusionOverlay, { sessionId })) })
+    roots.push(native)
+    await act(async () => {})
+    const panel = native.root.findByProps({ className: 'fusion-progress' })
+    expect(panel.props.role).toBe('dialog')
+    expect(panel.props.tabIndex).toBe(-1)
+    expect(panel.props.popover).toBe('auto')
+  } finally {
+    vi.unstubAllGlobals()
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible',
+      addEventListener: () => {}, removeEventListener: () => {}, activeElement: null }))
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, selected: true, sessionId, task: {
+      stage: '执行', detail: '正在运行', attention: false,
+      collaboration: { events: [{ seq: 1, kind: 'question', at: new Date().toISOString(), text: 'Q?' }], helpers: [], helperCount: 0, nextBefore: null } } }) })))
+  }
 })

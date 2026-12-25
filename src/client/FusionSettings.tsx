@@ -19,6 +19,7 @@ interface SettingsState {
   pairs: SavedPairView[]
   maxPairs: number
   authorized: boolean
+  localAdjustments?: { revision: number; enabled: boolean }
   managedAuthorization?: boolean
   reason?: string
 }
@@ -223,6 +224,21 @@ export function FusionSettings() {
       .catch(error => { if (!abort.signal.aborted) setError(String(error)) })
     return () => abort.abort()
   }, [])
+  const setAdjustmentPolicy = async (enabled: boolean) => {
+    if (!state?.localAdjustments || saving) return
+    setSaving(true); setError(undefined); setNotice(undefined)
+    try {
+      const response = await fetch(FUSION_API_PATH, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'local-adjustments', revision: state.localAdjustments.revision, enabled }) })
+      if (!response.ok) throw new Error('Policy not saved')
+      const policy = await response.json()
+      if (policy.enabled !== enabled || !Number.isSafeInteger(policy.revision)) throw new Error('Unconfirmed policy')
+      setState(previous => previous && { ...previous, localAdjustments: policy })
+      setNotice(tr(lang, '微调策略已更新。', 'Adjustment policy updated.'))
+    } catch {
+      setError(tr(lang, '微调策略未确认，请重新打开设置核对。', 'Adjustment policy not confirmed. Reopen settings to verify.'))
+    } finally { setSaving(false) }
+  }
   const addCombo = () => {
     draftKeys += 1
     setDraft(value => [...value, { key: `new-${draftKeys}`, name: tr(lang, `组合 ${value.length + 1}`, `Combo ${value.length + 1}`), pair: {} }])
@@ -351,6 +367,14 @@ export function FusionSettings() {
         <p>{tr(lang, '输出参数跟随原生模型设置，Fusion 不额外限制请求次数或任务轮数。', 'Output settings follow the native model settings; Fusion adds no request or round limits.')}</p>
         <p>{tr(lang, '保存即表示允许 Fusion 使用所选模型的现有账号；费用由这些账号计入，当前未提供可靠的实际账单金额。', 'Saving lets Fusion use the chosen models\' existing accounts; they are billed there, and no reliable billed amount is available here.')}</p>
         {blocked.map(pair => <p key={pair.id} role="status">{`${pair.name}: ${tr(lang, '尚未就绪，需要重新保存这个组合', 'not ready yet; save this combo again')}${pair.reason ? `: ${pair.reason}` : ''}`}</p>)}
+        {state.localAdjustments && <fieldset disabled={saving}>
+          <legend>{tr(lang, '局部微调', 'Local adjustments')}</legend>
+          <label className="fusion-consent"><input type="checkbox" checked={state.localAdjustments.enabled}
+            onChange={event => void setAdjustmentPolicy(event.currentTarget.checked)} />
+            {tr(lang, '允许明确的单文件尺寸微调免重复计划确认', 'Skip repeat plan confirmation for exact single-file dimension changes')}
+          </label>
+          <p>{tr(lang, '立即生效，适用于当前配置中的所有组合。仅限可核验的原生文件编辑，例如“行高从36px改为32px”。目标不明确、外部操作或桥接执行仍需确认。', 'Applies immediately to all combos in this profile. Only exact native edits qualify, e.g. “rowHeight from 36px to 32px”. Ambiguous requests, external actions and bridge execution still require confirmation.')}</p>
+        </fieldset>}
         {state.managedAuthorization && <p>{tr(lang, '运行额度由外部授权配置管理。', 'Run limits are managed by an external authorization file.')}</p>}
       </>}
         <FusionCache refresh={state?.revision ?? 0} />

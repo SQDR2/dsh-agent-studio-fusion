@@ -134,6 +134,7 @@ export function startMcpBridge(opts: {
   maxBodyBytes?: number
 }): Promise<McpBridge> {
   const token = randomBytes(24).toString('hex')
+  const callPrefix = `agy-mcp-${randomBytes(12).toString('hex')}-`
   let callSeq = 0
   // Resolve the caller once per request for BOTH routes. /tools needs it too:
   // `schemas()` without a scope returns the global layer only, so a
@@ -221,7 +222,8 @@ export function startMcpBridge(opts: {
           sendJson(res, 400, { error: 'bad tool name' })
           return;
         }
-        callSeq++
+        // Allocate before awaiting caller resolution. A new bridge must not collide with durable replies.
+        const callId = callPrefix + (++callSeq)
         // Audit trail: the bridge is the only path from an external agent
         // runtime into DSH tools, and it used to log nothing per call, so a
         // failed run could only be reconstructed from transcripts. Log the
@@ -265,7 +267,6 @@ export function startMcpBridge(opts: {
           })
           // One call through the release seam: 0.2.1 runs the single input, 0.2.2 derives a
           // one-call raw batch from it, so this bridge never spells either transport.
-          const callId = 'agy-mcp-' + callSeq
           const call = { callId, name: dshName, arguments: parsed.arguments ?? {}, signal: controller.signal, agent }
           const dispatch = () => executeSingleTool(svc, call)
           const result = await (opts.withToolCallContext && agent !== undefined

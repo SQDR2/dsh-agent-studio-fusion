@@ -1,0 +1,111 @@
+import type { TaskId } from '../contracts.js'
+import type { CollaborationView } from '../status.js'
+import type { SqliteFusionStore } from '../task/sqlite-store.js'
+import { Collaboration, type CollaborationEvent } from './collaboration.js'
+import { redactLine } from './agy/diagnostics.js'
+
+/** Never forward model inputs, raw patch bodies, role notes or tool arguments. */
+function preview(text: string) {
+  if (/-----BEGIN .*PRIVATE KEY-----/i.test(text)) return '[redacted]'
+  return redactLine(text.replace(/\b(password|secret|token|api[_-]?key|access_token|client_secret|authorization|cookie)["']?\s*[:=]\s*[^\r\n]+/gi, '$1: [redacted]'))
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, 640)
+}
+
+/** Public, sanitized counterpart of an event on either side of a reply link. */
+function pair(event: CollaborationEvent): NonNullable<CollaborationView['events'][number]['paired']> {
+  return { seq: event.seq, kind: event.kind, at: event.createdAt, text: preview(event.text),
+    ...(event.kind === 'reviewed' ? { verdict: event.verdict } : {}) }
+}
+
+/** Answer-like kinds that carry a real replyTo link to the event they answer. */
+const REPLY_KINDS = new Set(['answer', 'reviewed', 'checkpoint.stale'])
+/** Question-like kinds a reply may answer. */
+const ASK_KINDS = new Set(['question', 'proposal', 'blocked', 'checkpoint.due', 'progress.due'])
+
+export function collaborationView(store: SqliteFusionStore, taskId: TaskId, before?: number): CollaborationView | undefined {
+  const head = store.readDocument(`collaboration:${taskId}:head`)?.value as { seq: number } | undefined
+  const total = head?.seq ?? 0
+  const end = before ?? total + 1
+  if (!Number.isSafeInteger(end) || end < 1 || end > total + 1) throw new Error('Invalid collaboration page')
+  const after = Math.max(0, end - 21)
+  const channel = new Collaboration(store)
+  // Read one event by seq for cross-page pairing, without widening the page.
+  const readEvent = (seq: number): CollaborationEvent | undefined => {
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq > total) return undefined
+    try { return store.readDocument(`collaboration:${taskId}:event:${seq}`)?.value as CollaborationEvent | undefined } catch { return undefined }
+  }
+  // The answer recorded for a question-like event (may live on a later page).
+  const answerFor = (seq: number): CollaborationEvent | undefined => {
+    const link = store.readDocument(`collaboration:${taskId}:reply:${seq}`)?.value as { seq: number } | undefined
+    const answer = link && readEvent(link.seq)
+    return answer && 'replyTo' in answer && answer.replyTo === seq ? answer : undefined
+  }
+  // Whether a redirect was followed by real change evidence in the same order:
+  // only the next same-order checkpoint or review counts, and the look-ahead is
+  // bounded to one page of events (never a scan to the end of the log). A
+  // checkpoint counts only when its packet names a newer snapshot and real
+  // evidence, never a bare count.
+  const LOOKAHEAD = 20
+  const modifiedAfter = (redirect: CollaborationEvent): boolean => {
+    if (redirect.kind !== 'reviewed' || redirect.verdict !== 'redirect') return false
+    const end = Math.min(total, redirect.seq + LOOKAHEAD)
+    for (let seq = redirect.seq + 1; seq <= end; seq++) {
+      const later = readEvent(seq)
+      if (!later || later.taskId !== redirect.taskId || later.orderId !== redirect.orderId
+        || later.orderRevision !== redirect.orderRevision || later.briefRevision !== redirect.briefRevision) continue
+      if (later.kind === 'checkpoint.due') {
+        const packet = later.packet as { snapshotId?: string; changed?: number; evidence?: { id?: string } | null }
+        return (packet.changed ?? 0) > 0 && Boolean(packet.evidence?.id) && Boolean(packet.snapshotId)
+          && packet.snapshotId !== redirect.snapshotId
+      }
+      if (later.kind === 'reviewed') return later.verdict !== 'redirect' && later.snapshotId !== redirect.snapshotId
+    }
+    return false
+  }
+  const raw = channel.history(taskId, after).filter(e => e.seq < end)
+  const mapped: CollaborationView['events'] = []
+  // Consecutive "continue" reviews collapse into one pass row carrying the count:
+  // a continue review only extends the run when nothing but its own checkpoint
+  // sits between it and the previous continue review.
+  let passRow: CollaborationView['events'][number] | undefined
+  let pendingCheckpoint = false
+  for (const e of raw) {
+    if (e.kind === 'reviewed' && e.verdict === 'continue') {
+      if (passRow && pendingCheckpoint) { passRow.passes = (passRow.passes ?? 1) + 1; pendingCheckpoint = false; continue }
+      pendingCheckpoint = false
+      const event = { seq: e.seq, kind: e.kind, at: e.createdAt, text: preview(e.text), verdict: e.verdict, snapshot: e.snapshotId, evidence: e.evidenceId, passes: 1 } as CollaborationView['events'][number]
+      mapped.push(event)
+      passRow = event
+      continue
+    }
+    // A continue review's own checkpoint may sit between consecutive passes.
+    if (e.kind === 'checkpoint.due' && passRow) { pendingCheckpoint = true }
+    else if (e.kind !== 'checkpoint.due') { passRow = undefined; pendingCheckpoint = false }
+    const event: CollaborationView['events'][number] = {
+      seq: e.seq, kind: e.kind, at: e.createdAt, text: preview(e.text),
+      ...(e.kind === 'user.note' ? { target: e.target } : {}),
+      ...('replyTo' in e ? { replyTo: e.replyTo } : {}),
+      ...(e.kind === 'reviewed' ? { verdict: e.verdict, snapshot: e.snapshotId, evidence: e.evidenceId } : {}),
+      ...(e.kind === 'checkpoint.due' ? { files: e.packet.changed, path: e.packet.evidence && preview(e.packet.evidence.path) } : {}),
+    }
+    if (REPLY_KINDS.has(e.kind) && 'replyTo' in e) {
+      const question = readEvent(e.replyTo)
+      if (question && ASK_KINDS.has(question.kind)) event.paired = pair(question)
+    } else if (ASK_KINDS.has(e.kind)) {
+      const answer = answerFor(e.seq)
+      if (answer) event.paired = pair(answer)
+    }
+    if (e.kind === 'reviewed' && e.verdict === 'redirect' && modifiedAfter(e)) event.modified = true
+    mapped.push(event)
+  }
+  const helpers = store.listDocumentIds(`team:${taskId}:`).map(id => {
+    const row = store.readDocument(id)?.value as CollaborationView['helpers'][number] & { taskId: string }
+    if (row.taskId !== taskId || id !== `team:${taskId}:${row.childId}`) throw new Error('Helper identity mismatch')
+    return { childId: row.childId, role: row.role, route: { provider: row.route.provider, model: row.route.model }, status: row.status,
+      startedAt: row.startedAt, endedAt: row.endedAt, activations: row.activations, summary: row.summary && preview(row.summary) }
+  }).sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  if (!mapped.length && !helpers.length) return undefined
+  const state = store.load(taskId)
+  return { events: mapped, helpers: helpers.slice(0, 32), helperCount: helpers.length, nextBefore: after ? after + 1 : null,
+    ...(state ? { verification: state.verification, terminal: state.phase === 'COMPLETED' || state.phase === 'CANCELLED' } : {}) }
+}

@@ -25,6 +25,28 @@ export interface ProgressObservation {
   role: Role
 }
 
+/**
+ * Task-local workflow diagnostics: cheap, persisted counters of the round trips
+ * that cost the Lead tokens. They are never a request ledger: a bridged
+ * `agy_tool` replay repeats output the model already saw and is not counted.
+ */
+export interface WorkflowDiagnostics {
+  schemaVersion: 1
+  taskId: string
+  /** Failed fusion_delegate validations that never produced a work order. */
+  delegateFailures: number
+  /** Consecutive identical successful read results within one milestone. */
+  repeatedReads: number
+  /** Effective checkpoint reviews: a reviewed verdict was recorded, not a stale refusal. */
+  checkpointReviews: number
+  /** Lead tool replies by delivery kind, counted separately. */
+  waitSlices: number
+  consultations: number
+  userSteering: number
+  /** Last successful read, to count identical consecutive reads in the same milestone. */
+  lastRead?: { milestone: string; fingerprint: string }
+}
+
 export type BridgeDelegateFailure = 'unknown-wrapper' | 'ambiguous' | 'timed-out' | 'worker-inactive'
 
 interface BridgeFailureRecord {
@@ -107,8 +129,12 @@ export class NativeWorkflow {
     // A successful bridge wait slice is expected to repeat. Match the active
     // handoff so errors, stale receipts and unrelated reads remain observable.
     const tool = exec.name === 'agy_tool' ? (exec.arguments as { tool?: unknown } | undefined)?.tool : exec.name
+    const text = result.content.find(block => block.type === 'text')?.text
+    // Diagnostics are task-local counters, not a request ledger: a bridged
+    // agy_tool replay repeats output the model already saw, so it is excluded.
+    const counted = exec.name !== 'agy_tool'
+    if (counted) this.#observeDiagnostics(exec, result, binding, role, tool, text)
     if (role === 'lead' && !result.isError && tool === 'fusion_wait') {
-      const text = result.content.find(block => block.type === 'text')?.text
       if (text) {
         let reply: { status?: unknown; delivery?: unknown; childId?: unknown; messageId?: unknown } | undefined
         try { reply = JSON.parse(text) } catch { /* ordinary tool output */ }
@@ -132,15 +158,73 @@ export class NativeWorkflow {
     const fingerprint = stable
       ?? (failed || read || exec.name.startsWith('fusion_')
         ? digestOf({ name: exec.name, args: exec.arguments, error: result.isError, content: result.content }) : undefined)
+    const milestone = this.milestone(binding)
     // Advancing through a file is real progress, however inefficient. Frozen v1
     // retains its old slicing detector; v2 only interrupts repeated outcomes.
     const tinyPath = !adaptiveWorkflow(binding) && !failed && exec.name === 'read' && typeof args.limit === 'number' && args.limit <= 2
       ? args.file_path ?? args.path : undefined
+    // Only the Lead's repeated reads are a delegation concern; Worker reads are its own work.
+    if (counted && role === 'lead' && read && !failed && fingerprint) this.#observeRepeatedRead(binding, milestone, fingerprint)
     const next = advanceProgress(row?.value as ProgressWindow | undefined, {
-      milestone: this.milestone(binding), fingerprint, tinyPath, role,
+      milestone, fingerprint, tinyPath, role,
     })
     this.store.writeDocument(id, row?.revision ?? 0, next.window)
     return next.stalled
+  }
+
+  /** Task-local diagnostics counters for validation failures, checkpoint reviews and wait replies. */
+  #observeDiagnostics(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>, binding: SessionBinding,
+    role: Role, tool: unknown, text: string | undefined): void {
+    if (!text) return
+    let reply: { status?: unknown; delivery?: unknown; verdict?: unknown } | undefined
+    try { reply = JSON.parse(text) } catch { return /* ordinary tool output */ }
+    // Only an actual Lead control reply counts: a Worker tool or an ordinary
+    // message that happens to contain the same words is never a wait slice.
+    if (role !== 'lead' || result.isError) return
+    if (tool === 'fusion_checkpoint_review' && typeof reply?.verdict === 'string') {
+      // Only a recorded verdict is effective; a stale refusal is not a review.
+      this.#record(binding, current => ({ ...current, checkpointReviews: current.checkpointReviews + 1 }))
+      return
+    }
+    if (tool !== 'fusion_wait' || !['worker-running', 'checks-running'].includes(String(reply?.status))) return
+    if (reply?.delivery === 'wait-slice') {
+      this.#record(binding, current => ({ ...current, waitSlices: current.waitSlices + 1 }))
+    } else if (reply?.delivery === 'consultation') {
+      this.#record(binding, current => ({ ...current, consultations: current.consultations + 1 }))
+    } else if (reply?.delivery === 'user-steering') {
+      this.#record(binding, current => ({ ...current, userSteering: current.userSteering + 1 }))
+    }
+  }
+
+  /**
+   * Count a fusion_delegate field-validation rejection at the site that rejects
+   * it (before any work order exists), not every pre-order failure: a dispatch
+   * failure after the order was persisted is an outcome, not a typo.
+   */
+  recordDelegateValidationFailure(binding: SessionBinding): void {
+    this.#record(binding, current => ({ ...current, delegateFailures: current.delegateFailures + 1 }))
+  }
+
+  /** Count identical consecutive successful reads within the same durable milestone. */
+  #observeRepeatedRead(binding: SessionBinding, milestone: string, fingerprint: string): void {
+    this.#record(binding, current => {
+      const same = current.lastRead?.milestone === milestone && current.lastRead.fingerprint === fingerprint
+      return { ...current, repeatedReads: current.repeatedReads + (same ? 1 : 0), lastRead: { milestone, fingerprint } }
+    })
+  }
+
+  /** Persisted task-local diagnostics counters (never a request ledger). */
+  diagnostics(binding: SessionBinding): WorkflowDiagnostics {
+    const value = this.store.readDocument(`workflow-diagnostics:${binding.taskId}`)?.value as Partial<WorkflowDiagnostics> | undefined
+    return { schemaVersion: 1, taskId: binding.taskId, delegateFailures: value?.delegateFailures ?? 0,
+      repeatedReads: value?.repeatedReads ?? 0, checkpointReviews: value?.checkpointReviews ?? 0,
+      waitSlices: value?.waitSlices ?? 0, consultations: value?.consultations ?? 0, userSteering: value?.userSteering ?? 0,
+      ...(value?.lastRead ? { lastRead: value.lastRead } : {}) }
+  }
+
+  #record(binding: SessionBinding, patch: (current: WorkflowDiagnostics) => WorkflowDiagnostics): void {
+    const id = `workflow-diagnostics:${binding.taskId}`, row = this.store.readDocument(id)
+    this.store.writeDocument(id, row?.revision ?? 0, patch(this.diagnostics(binding)))
   }
 
   /** Records a rejected bridge handoff (enforced-v3 Lead) until a work order exists. */
@@ -246,8 +330,9 @@ export class NativeWorkflow {
   deniedEffect(binding: SessionBinding): boolean { return Boolean(this.store.readDocument(`workflow-effect-denied:${binding.taskId}`)) }
 
   /** At most one repair generation per role and durable milestone, surviving reloads. */
-  repairStop(agent: Agent, binding: SessionBinding, role: Role, instruction: string): boolean {
-    const id = `workflow-stop:${binding.taskId}:${agent.id}:${this.milestone(binding)}`
+  repairStop(agent: Agent, binding: SessionBinding, role: Role, instruction: string, consultationSeq?: number): boolean {
+    const key = consultationSeq === undefined ? this.milestone(binding) : `consultation:${consultationSeq}`
+    const id = `workflow-stop:${binding.taskId}:${agent.id}:${key}`
     if (this.store.readDocument(id)) return false
     this.store.writeDocument(id, 0, { schemaVersion: 1, role, at: new Date().toISOString() })
     agent.send(createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: 'Fusion 工作流尚未完成' },

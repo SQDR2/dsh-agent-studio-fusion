@@ -70,6 +70,16 @@ export declare function progressOnly(message: {
         readonly text?: string;
     }[];
 } | undefined): boolean;
+/** Explicit resume phrases do not amend an already approved plan. */
+export declare function isRecoveryMessage(message: {
+    readonly content?: readonly {
+        readonly type?: string;
+        readonly text?: string;
+    }[];
+    readonly source?: {
+        readonly kind?: string;
+    };
+} | undefined): boolean;
 /** Whether a message came from the human user rather than an automatic wake or plugin notice. */
 export declare function isHumanMessage(message: {
     readonly source?: {

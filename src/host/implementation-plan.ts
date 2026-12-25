@@ -3,13 +3,14 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { randomUUID } from 'node:crypto'
 import type { WorkOrder } from '../contracts.js'
 import { digestOf } from '../digest.js'
+import { DeferredReviews } from './deferred-review.js'
 import { BindingRepository } from './bindings.js'
 import { isHumanMessage } from './native-plan.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 
 const implementationPlanKey = (order: WorkOrder) => `implementation-plan:${order.taskId}:${order.id}`
 
-function implementationText(order: WorkOrder, brief: string) {
+export function implementationText(order: WorkOrder, brief: string) {
   if (!order.goal.trim() || !brief.trim()) throw new Error('Provide a nonempty implementation goal and plan before delegation')
   const zh = /[\u3400-\u9fff]/u.test(order.goal + brief)
   return [order.goal.trim(), brief.trim(),
@@ -35,6 +36,7 @@ export function readImplementationPlan(store: SqliteFusionStore, order: WorkOrde
 type Decision = { status: 'approved' | 'feedback' | 'cancelled' | 'expired'; feedback?: string }
 type ReviewStatus = { status: 'pending' | Decision['status'] }
 interface Identity { id: string; sessionId: string; taskId: string; revision: number; digest: string }
+interface ReviewCard extends Identity { text: string; goals: boolean; amendment: boolean }
 interface Pending extends Identity {
   valid(): boolean
   finish(result: Decision): ReviewStatus
@@ -42,11 +44,11 @@ interface Pending extends Identity {
 const expired = { status: 'expired' } as const
 const reviewKey = (taskId: string, id: string) => `implementation-review:${taskId}:${id}`
 const revisionKey = (taskId: string) => `implementation-revision:${taskId}`
-const appendPlan = (sessionApi as unknown as {
+export const appendPlan = (sessionApi as unknown as {
   appendPluginRecord?: (session: Agent['session'], type: string, data: unknown) => void
 }).appendPluginRecord
 
-function humanSeq(agent: Agent): number | undefined {
+export function humanSeq(agent: Agent): number | undefined {
   if (agent.inbox.nextStep.some(isHumanMessage) || agent.inbox.nextTurn.some(isHumanMessage)) return undefined
   return agent.session.snapshotEvents().findLast(event => event.type === 'user/message' && isHumanMessage(event.data)
     || event.type === 'agent/inbox/spliced' && event.data.inserted.some(isHumanMessage))?.seq
@@ -56,7 +58,7 @@ function humanSeq(agent: Agent): number | undefined {
 export class ImplementationReviews {
   readonly #pending = new Map<string, Pending>()
   #closed = false
-  constructor(private readonly store: SqliteFusionStore) {}
+  constructor(private readonly store: SqliteFusionStore, private readonly decideDeferred?: (body: Record<string, unknown>) => ReviewStatus | undefined) {}
 
   async review(agent: Agent, order: WorkOrder, brief: string, goals: boolean, signal: AbortSignal, amendment = false, timeoutMs?: number): Promise<Decision> {
     if (this.#closed || signal.aborted || !appendPlan || agent.session.header.parentSession) return expired
@@ -84,7 +86,8 @@ export class ImplementationReviews {
       } catch { return false }
     }
     // The head revision also revokes an older waiter in another Host instance.
-    this.store.writeDocument(revisionKey(taskId), previous, identity)
+    const card: ReviewCard = { ...identity, text, goals, amendment }
+    this.store.writeDocument(revisionKey(taskId), previous, card)
     if (!valid()) return expired
     return new Promise<Decision>(resolve => {
       const dispose: (() => void)[] = []
@@ -122,9 +125,20 @@ export class ImplementationReviews {
           if (session === agent.session && (event.type === 'turn/end' || event.type === 'user/message' && isHumanMessage(event.data))) invalidate()
         }))
         if (timeoutMs !== undefined) timer = setTimeout(invalidate, Math.max(0, deadline - performance.now()))
-        appendPlan(agent.session, 'plugin:dsh-agent-studio-fusion/plan', { ...identity, text, goals, amendment })
+        appendPlan(agent.session, 'plugin:dsh-agent-studio-fusion/plan', card)
       } catch { invalidate() }
     })
+  }
+
+  /** A stored card is display data, not authority to resurrect a waiter. */
+  card(sessionId: string, taskId: string, id: string): ReviewCard | undefined {
+    const deferred = new DeferredReviews(this.store).current(taskId, sessionId)?.record
+    if (deferred?.card.id === id && deferred.status === 'pending' && Date.now() < deferred.expiresAt) return deferred.card
+    const pending = this.#pending.get(id)
+    if (!pending || pending.sessionId !== sessionId || pending.taskId !== taskId || !pending.valid()) return
+    const card = this.store.readDocument(revisionKey(taskId))?.value as ReviewCard | undefined
+    if (card?.sessionId === sessionId && card.taskId === taskId && card.id === id && card.revision === pending.revision
+      && card.digest === pending.digest && typeof card.text === 'string' && typeof card.goals === 'boolean') return card
   }
 
   status(sessionId: string, taskId: string, id: string): ReviewStatus {
@@ -134,11 +148,16 @@ export class ImplementationReviews {
       if (pending.sessionId !== sessionId || pending.taskId !== taskId) return expired
       return pending.valid() ? { status: 'pending' } : pending.finish(expired)
     }
+    const deferred = new DeferredReviews(this.store).current(taskId, sessionId)?.record
+    if (deferred?.card.id === id && deferred.status === 'pending') return Date.now() < deferred.expiresAt ? { status: 'pending' } : expired
     const record = this.store.readDocument(reviewKey(taskId, id))?.value as (Identity & Decision) | undefined
     return record?.sessionId === sessionId && record.taskId === taskId && record.id === id ? { status: record.status } : expired
   }
 
   decide(body: Record<string, unknown>): ReviewStatus {
+    if (this.#closed) return expired
+    const deferred = this.decideDeferred?.(body)
+    if (deferred) return deferred
     const pending = typeof body.id === 'string' && this.#pending.get(body.id)
     if (!pending || pending.sessionId !== body.sessionId || pending.taskId !== body.taskId
       || pending.revision !== body.revision || pending.digest !== body.digest) return expired

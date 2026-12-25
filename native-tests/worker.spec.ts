@@ -320,3 +320,118 @@ describe('native persistent Worker transport', () => {
     expect(store.artifacts(taskId)).toHaveLength(1)
   })
 })
+
+it('starts a scoped Fusion helper on the authorized route and returns its findings', async () => {
+  const { NativeTeam } = await import('../src/host/native-team.js')
+  const { ctx, root, parent } = await setup([textResponse('Independent source findings'), textResponse('Received')])
+  const store = new SqliteFusionStore(join(root, 'team.sqlite'))
+  const team = new NativeTeam(ctx, store)
+  const off = ctx.on('agent/created', async ({ agent }) => { team.attach(agent) })
+  try {
+    const task = TaskId('test-task')
+    const result = await team.run(parent, 'lead', task, { provider: 'test-native', model: 'lead' },
+      { prompt: 'Look for a reusable helper' }, freshSignal(), () => true)
+    expect(result.findings).toContain('Independent source findings')
+    expect(store.readDocument(`team:${task}:${result.childId}`)?.value).toMatchObject({ status: 'completed', parent: parent.id })
+  } finally { off(); store.close() }
+})
+
+it('resumes the same helper history but requires new grants and the same owner', async () => {
+  const { NativeTeam } = await import('../src/host/native-team.js')
+  const { ctx, root, parent } = await setup([textResponse('Received'), textResponse('Received')])
+  const adapter = new MockAdapter([textResponse('Module A milestone'), textResponse('Module A revision'), textResponse('Module A verified')])
+  ctx.llm.registerAdapter(['helper-test'], adapter)
+  parent.session.append('subagent/model-selection-policy', { allowedModels: [{ provider: 'helper-test', model: 'small' }] })
+  const store = new SqliteFusionStore(join(root, 'team.sqlite'))
+  const team = new NativeTeam(ctx, store)
+  const off = ctx.on('agent/created', async ({ agent }) => { team.attach(agent) })
+  try {
+    const task = TaskId('same-task'), route = { provider: 'test-native', model: 'lead' }
+    const first = await team.run(parent, 'worker', task, route, { prompt: 'Implement A', writes: ['a.ts'], provider: 'helper-test', model: 'small' }, freshSignal(), () => true,
+      undefined, { root, authorized: ['a.ts'], tools: ['write'] })
+    const follow = { prompt: 'Check previous findings', resume: first.childId }
+    await expect(team.run(parent, 'lead', task, route, follow, freshSignal(), () => true)).rejects.toThrow(/owned/)
+    await expect(team.run(parent, 'worker', TaskId('another'), route, follow, freshSignal(), () => true)).rejects.toThrow(/owned/)
+    const second = await team.run(parent, 'worker', task, route, follow, freshSignal(), () => true)
+    expect(second).toMatchObject({ childId: first.childId, findings: 'Module A revision' })
+    expect(JSON.stringify(adapter.requests.at(-1)?.messages)).toContain('Module A milestone')
+    expect(store.readDocument(`team:${task}:${first.childId}`)?.value).toMatchObject({ status: 'completed', activations: 2, writes: [] })
+    // A competing resume must not remove the winner's live guard or usage owner.
+    const attempts = await Promise.allSettled([1, 2].map(() =>
+      team.run(parent, 'worker', task, route, follow, freshSignal(), () => true)))
+    const successes = attempts.flatMap(r => r.status === 'fulfilled' ? [r.value.findings] : [])
+    expect(successes).toEqual(['Module A verified'])
+    expect(attempts.filter(r => r.status === 'rejected')).toHaveLength(1)
+    expect(adapter.requests).toHaveLength(3)
+    expect(store.readDocument(`team:${task}:${first.childId}`)?.value).toMatchObject({ status: 'completed', activations: 3 })
+  } finally { off(); store.close() }
+})
+
+it('requires explicit inspection of interrupted helper writes without replaying the assignment', async () => {
+  const { NativeTeam } = await import('../src/host/native-team.js')
+  const { ctx, root, adapter } = await setup([])
+  const store = new SqliteFusionStore(join(root, 'team.sqlite'))
+  const team = new NativeTeam(ctx, store), task = TaskId('orphan')
+  const id = `team:${task}:child`
+  try {
+    store.writeDocument(id, 0, { taskId: task, childId: 'child', status: 'running', writes: ['a.ts'] })
+    expect(() => team.inspect(task, false, 'proof')).toThrow(/Confirm interrupted/)
+    expect(team.unfinished(task)).toHaveLength(1)
+    team.inspect(task, true, 'proof')
+    expect(store.readDocument(id)?.value).toMatchObject({ status: 'interrupted', inspectionEvidence: 'proof' })
+    expect(team.unfinished(task)).toHaveLength(0)
+    expect(adapter.requests).toHaveLength(0)
+  } finally { store.close() }
+})
+
+it('cancels a running helper and its queued sibling without dispatching queued writes', async () => {
+  const { NativeTeam } = await import('../src/host/native-team.js')
+  const { ctx, root, parent } = await setup([textResponse('Received')])
+  const adapter = new MockAdapter(['hang-slow'])
+  ctx.llm.registerAdapter(['helper-test'], adapter)
+  parent.session.append('subagent/model-selection-policy', { allowedModels: [{ provider: 'helper-test', model: 'small' }] })
+  const store = new SqliteFusionStore(join(root, 'team.sqlite'))
+  const team = new NativeTeam(ctx, store, 1), task = TaskId('cancel-team')
+  const off = ctx.on('agent/created', async ({ agent }) => { team.attach(agent) })
+  const route = { provider: 'helper-test', model: 'small' }
+  const batch = Promise.allSettled(['one', 'two'].map(path => team.run(parent, 'worker', task, route,
+    { prompt: `Implement ${path}`, writes: [path] }, freshSignal(), () => true, undefined, { root, authorized: ['.'], tools: ['write'] })))
+  try {
+    await vi.waitFor(() => expect(adapter.requests).toHaveLength(1))
+    expect(team.busy(root)).toBe(true)
+    await team.stopTask(task)
+    expect((await batch).every(r => r.status === 'rejected')).toBe(true)
+    expect(team.busy(root)).toBe(false)
+    expect(team.unfinished(task)).toEqual([])
+    expect(adapter.requests).toHaveLength(1)
+    const records = store.listDocumentIds(`team:${task}:`)
+    expect(records).toHaveLength(1)
+    expect(store.readDocument(records[0]!)?.value).toMatchObject({ status: 'cancelled' })
+  } finally { await team.stopTask(task); off(); store.close() }
+})
+
+it('quarantines the write permit on uncertain helper teardown and releases it only after inspection', async () => {
+  const { NativeTeam } = await import('../src/host/native-team.js')
+  const { ctx, root, parent } = await setup([textResponse('Done'), textResponse('Received')])
+  const store = new SqliteFusionStore(join(root, 'team.sqlite'))
+  const team = new NativeTeam(ctx, store, 1), task = TaskId('teardown')
+  const off = ctx.on('agent/created', async ({ agent }) => { team.attach(agent) })
+  const release = NativeWorkerTransport.prototype.release
+  const failure = vi.spyOn(NativeWorkerTransport.prototype, 'release').mockImplementationOnce(async function (this: NativeWorkerTransport, owner, id) {
+    await release.call(this, owner, id)
+    throw new Error('Unconfirmed release')
+  })
+  try {
+    const batch = await Promise.allSettled(['one', 'two'].map(path => team.run(parent, 'worker', task,
+      { provider: 'test-native', model: 'lead' }, { prompt: 'Implement', writes: [path] }, freshSignal(), () => true,
+      undefined, { root, authorized: ['.'], tools: ['write'] })))
+    expect(batch.every(r => r.status === 'rejected')).toBe(true)
+    expect(team.needsInspection(task)).toBe(true)
+    expect(team.busy(root)).toBe(true)
+    expect(team.unfinished(task)).toHaveLength(1)
+    expect(() => team.inspect(task, false, 'evidence')).toThrow(/Confirm interrupted/)
+    team.inspect(task, true, 'evidence')
+    expect(team.needsInspection(task)).toBe(false)
+    expect(team.busy(root)).toBe(false)
+  } finally { failure.mockRestore(); off(); store.close() }
+})

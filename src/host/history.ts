@@ -4,10 +4,12 @@ import type { NativeUsageRecord } from './native-usage.js'
 import { projectLedger, restoreLedger, type Count } from '../usage/ledger.js'
 import { computeSavings, costOfRecord, sumCosts, type CostSum } from '../usage/cost.js'
 import { readPriceSettings } from './price-settings.js'
+import { latestDirectDimensions } from './direct-dimensions.js'
 
 export interface TaskSummary {
   id: string; sessionId: string; seq: number; createdAt: string; updatedAt: string
   title: string; phase: string; verification: string; mode: string
+  directAdjustment?: { checks: number; files: number }
 }
 export function taskSummary(state: TaskState, createdAt: string, updatedAt: string): TaskSummary {
   return { id: state.taskId, sessionId: state.parent, seq: state.seq, createdAt, updatedAt,
@@ -37,7 +39,7 @@ export function usageSummary(row: NativeUsageRecord): UsageSummary {
     }
   }
 
-  return { id: row.nativeInvocationId, taskId: row.taskId, role: row.role, provider: row.ledger.key.provider, model: row.ledger.key.model,
+  return { id: row.nativeInvocationId, taskId: row.taskId, role: row.helperParent ? 'helper' : row.role, provider: row.ledger.key.provider, model: row.ledger.key.model,
     purpose: row.purpose ?? 'conversation', startedAt: row.startedAt, outcome: row.outcome, authority: projection.authority,
     input, output, reasoning, totalOutput, cacheRead }
 }
@@ -125,7 +127,13 @@ export function readHistory(store: SqliteFusionStore, cursor = '', limit = 20): 
   takeovers.tasks = takeoversByTask.size
   const start = cursor ? tasks.findIndex(task => task.id === cursor) + 1 : 0
   if (cursor && start === 0) throw new Error('History cursor is no longer available')
-  const page = tasks.slice(start, start + limit)
+  const page = tasks.slice(start, start + limit).map(task => {
+    // The latest durable direct-dimension record decides: an interrupted or failed
+    // attempt never displays as an applied direct adjustment.
+    const direct = latestDirectDimensions(store, task.id)
+    return direct?.state === 'applied'
+      ? { ...task, directAdjustment: { files: (direct.edits ?? direct.applied ?? []).length, checks: direct.receipts?.length ?? 0 } } : task
+  })
   // Money is read per task from the same recorded rows the token totals come from,
   // so a historical task reports the same cost it would have reported live.
   const overrides = readPriceSettings(store)
@@ -134,7 +142,7 @@ export function readHistory(store: SqliteFusionStore, cursor = '', limit = 20): 
       .filter((row): row is NativeUsageRecord => Boolean(row?.ledger))
     const costs = records.map(row => costOfRecord(row, overrides))
     const sum: CostSum = sumCosts(costs)
-    const lead = records.find(row => row.role === 'lead')?.ledger.key
+    const lead = records.find(row => row.role === 'lead' && !row.helperParent)?.ledger.key
     const saving = lead ? computeSavings(records.map(row => ({ role: row.role, provider: row.ledger.key.provider,
       model: row.ledger.key.model, ledger: row.ledger })), lead, overrides) : undefined
     return { apiEquivalentUsd: sum.complete ? sum.totalUsd : '0', actualBilledUsd: null,

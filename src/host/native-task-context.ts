@@ -6,6 +6,7 @@ import type { ArtifactRef, Role, TaskId } from '../contracts.js'
 import { digestOf } from '../digest.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { SessionBinding } from './bindings.js'
+import { workMemory } from './task-memory.js'
 import { compactHandoffs, workerHandoffProjection } from './native-worker-brief.js'
 import { FUSION_SOURCE_KIND, isFusionSourceKind } from '../message-source.js'
 
@@ -116,7 +117,13 @@ export class NativeTaskContext {
         throw new Error('Fusion task context references missing or foreign evidence')
       }
     }
+    const handoffs = workerHandoffProjection(this.store, binding.taskId)
+    const memory = detail === 'full' ? workMemory(this.store, binding.taskId, order && state.acceptedChild ? {
+      taskId: binding.taskId, orderId: order.id, orderRevision: order.revision, briefRevision: handoffs.latestBriefRevision,
+      lead: binding.sessionId, worker: state.acceptedChild,
+    } : undefined) : undefined
     const facts = {
+      ...(memory && (memory.events.length || memory.shared.length || memory.helperCount || memory.correctionRequired) ? { memory } : {}),
       schemaVersion: 1, taskId: state.taskId, revision: state.revision, taskSeq: state.seq,
       role, profileDigest: state.profileDigest,
       inputScope: rawOrigin ? 'current-task-native-user-messages' : 'legacy-all-native-user-messages',
@@ -125,7 +132,7 @@ export class NativeTaskContext {
       pendingApprovals: state.pendingApprovals, writer: state.lease ?? null,
       workOrder: order && binding.profile.interactionMode === 'model-like' ? { ...order, policy: { mode: 'native', constraints: 'Native permissions, single writer, explicit check timeouts; no task request or rework cap' } } : order ?? null,
       exploration: state.exploration ?? null,
-      workerHandoffs: workerHandoffProjection(this.store, binding.taskId),
+      workerHandoffs: handoffs,
       nativeJobs: this.store.listDocumentIds(`native-effect:${binding.taskId}:`).flatMap(id => {
         const effect = this.store.readDocument(id)!.value as { agentId?: string; state?: string; nativeJob?: unknown }
         return effect.nativeJob ? [{ effectId: id, agentId: effect.agentId, state: effect.state, job: effect.nativeJob }] : []

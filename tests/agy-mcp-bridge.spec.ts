@@ -34,7 +34,7 @@ describe('authenticated Antigravity MCP tool-call context', () => {
     }, body: JSON.stringify({ dshName: 'fusion_review_result', arguments: { decision: 'accept' } }) })
     expect(response.status).toBe(200)
     expect(contexts).toHaveLength(1)
-    expect(contexts[0]).toMatchObject({ agent: { id: 'lead-session' }, callId: 'agy-mcp-1', name: 'fusion_review_result', arguments: { decision: 'accept' } })
+    expect(contexts[0]).toMatchObject({ agent: { id: 'lead-session' }, callId: expect.stringMatching(/^agy-mcp-[a-f0-9]{24}-1$/), name: 'fusion_review_result', arguments: { decision: 'accept' } })
     expect(calls).toHaveLength(1)
   })
 
@@ -47,4 +47,16 @@ describe('authenticated Antigravity MCP tool-call context', () => {
     expect(contexts).toEqual([])
     expect(calls).toEqual([])
   })
+})
+
+it('keeps concurrent consultation IDs distinct across bridge restarts', async () => {
+  const ids = new Set<string>()
+  for (let i = 0; i < 2; i++) {
+    const { bridge, contexts } = await setup()() as { bridge: McpBridge; contexts: { callId: string }[] }
+    await Promise.all(['proposal', 'blocked'].map(kind => fetch(`${bridge.url}/call`, { method: 'POST', headers: {
+      authorization: `Bearer ${bridge.token}`, 'content-type': 'application/json', 'x-dsh-session': 'lead-session',
+    }, body: JSON.stringify({ dshName: 'fusion_ask_lead', arguments: { kind } }) }).then(r => r.json())))
+    for (const ctx of contexts) ids.add(ctx.callId)
+  }
+  expect(ids.size).toBe(4)
 })

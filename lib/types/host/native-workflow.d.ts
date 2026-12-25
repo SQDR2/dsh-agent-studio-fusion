@@ -21,6 +21,30 @@ export interface ProgressObservation {
     tinyPath?: string;
     role: Role;
 }
+/**
+ * Task-local workflow diagnostics: cheap, persisted counters of the round trips
+ * that cost the Lead tokens. They are never a request ledger: a bridged
+ * `agy_tool` replay repeats output the model already saw and is not counted.
+ */
+export interface WorkflowDiagnostics {
+    schemaVersion: 1;
+    taskId: string;
+    /** Failed fusion_delegate validations that never produced a work order. */
+    delegateFailures: number;
+    /** Consecutive identical successful read results within one milestone. */
+    repeatedReads: number;
+    /** Effective checkpoint reviews: a reviewed verdict was recorded, not a stale refusal. */
+    checkpointReviews: number;
+    /** Lead tool replies by delivery kind, counted separately. */
+    waitSlices: number;
+    consultations: number;
+    userSteering: number;
+    /** Last successful read, to count identical consecutive reads in the same milestone. */
+    lastRead?: {
+        milestone: string;
+        fingerprint: string;
+    };
+}
 export type BridgeDelegateFailure = 'unknown-wrapper' | 'ambiguous' | 'timed-out' | 'worker-inactive';
 /**
  * Classifies a failed `agy_tool` replay that must pause the Lead instead of being retried:
@@ -41,6 +65,14 @@ export declare class NativeWorkflow {
     constructor(store: SqliteFusionStore);
     milestone(binding: SessionBinding): string;
     observe(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>, binding: SessionBinding, role: Role, read: boolean): boolean;
+    /**
+     * Count a fusion_delegate field-validation rejection at the site that rejects
+     * it (before any work order exists), not every pre-order failure: a dispatch
+     * failure after the order was persisted is an outcome, not a typo.
+     */
+    recordDelegateValidationFailure(binding: SessionBinding): void;
+    /** Persisted task-local diagnostics counters (never a request ledger). */
+    diagnostics(binding: SessionBinding): WorkflowDiagnostics;
     /** One local replanning opportunity, not an immediate request for user intervention. */
     repairProgress(agent: Agent, binding: SessionBinding, role: Role): boolean;
     denyEffect(binding: SessionBinding): string;
@@ -65,5 +97,5 @@ export declare class NativeWorkflow {
     clearBridgeBlock(binding: SessionBinding, workOrderId?: string): void;
     deniedEffect(binding: SessionBinding): boolean;
     /** At most one repair generation per role and durable milestone, surviving reloads. */
-    repairStop(agent: Agent, binding: SessionBinding, role: Role, instruction: string): boolean;
+    repairStop(agent: Agent, binding: SessionBinding, role: Role, instruction: string, consultationSeq?: number): boolean;
 }

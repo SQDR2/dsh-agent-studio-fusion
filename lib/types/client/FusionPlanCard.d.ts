@@ -17,7 +17,15 @@ declare module '@deepseek-ai/dsh-client-ui-chat/client' {
     }
 }
 export declare const planDefinition: ConversationNodeDefinition<ImplementationPlan>;
+export declare function usePlanAnchor(identity: ReviewIdentityWithoutDigest): {
+    current: HTMLDetailsElement | null;
+} | undefined;
 export declare function FusionPlanCard({ node }: {
     node: ChatNode<'fusion-implementation-plan'>;
 }): import("react").JSX.Element;
+/** On-demand fallback independent of chat replay. */
+export declare function PendingPlan({ sessionId, taskId, id, revision }: ReviewIdentityWithoutDigest): import("react").JSX.Element;
+type ReviewIdentityWithoutDigest = Omit<ReviewIdentity, 'digest'> & {
+    id: string;
+};
 export {};

@@ -6,6 +6,14 @@ import type { SqliteFusionStore } from '../task/sqlite-store.js';
 import type { SessionBinding } from './bindings.js';
 import { type NativeTaskContext } from './native-task-context.js';
 import type { NativeAuxiliaryRequests } from './native-auxiliary.js';
+/** Observe the live role's window, not cumulative usage. The native pre-step
+ * compactor remains the only automatic compaction owner in model-like mode. */
+export declare function contextLoad(ctx: Context, agent: Agent, route: PhysicalRoute): {
+    window: number;
+    estimatedTokens: number;
+    baseline: "none" | "usage" | "estimated";
+    highPressure: boolean;
+} | null;
 type Owner = {
     binding: SessionBinding;
     role: Role;

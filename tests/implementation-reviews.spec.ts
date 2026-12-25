@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ImplementationReviews, readImplementationPlan } from '../src/host/implementation-plan.js'
+import { readFusionStatus } from '../src/host/status.js'
 import { BindingRepository } from '../src/host/bindings.js'
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
 import { completeProfile } from '../src/profile/resolve.js'
@@ -111,4 +112,21 @@ describe('interactive implementation reviews', () => {
     expect(await next).toEqual({ status: 'expired' })
     expect(readImplementationPlan(store, work)).toBeUndefined()
   })
+})
+
+it('exposes the latest approval identity without a chat node, never a previous or settled revision', async () => {
+  const { review, card, reviews, store, approve } = setup()
+  const status = () => readFusionStatus(store, PARENT).task!
+  const first = review(), old = card()
+  expect(status()).toMatchObject({ attention: true, pendingPlan: { id: old.id, revision: 1 } })
+  expect(JSON.stringify(status())).not.toContain('Patch the bug')
+  reviews.decide({ ...old, decision: 'feedback', feedback: 'revise' })
+  await first
+  expect(status().pendingPlan).toBeUndefined()
+  const second = review()
+  expect(status().pendingPlan).toEqual({ id: card().id, revision: 2 })
+  expect(reviews.decide({ ...old, decision: 'approve' }).status).toBe('expired')
+  expect(approve()).toBe('approved')
+  expect(await second).toEqual({ status: 'approved' })
+  expect(status().pendingPlan).toBeUndefined()
 })

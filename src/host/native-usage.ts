@@ -11,7 +11,7 @@ import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import { nativeRequestAgent } from './native-request.js'
 import type { NativeAuxiliaryRequests } from './native-auxiliary.js'
 
-export interface UsageOwner { readonly taskId: TaskId; readonly role: Role }
+export interface UsageOwner { readonly taskId: TaskId; readonly role: Role; readonly helperParent?: string }
 
 /**
  * DSH counters are disjoint; missing provider fields retain unknown applicability.
@@ -40,6 +40,8 @@ export interface NativeUsageRecord {
   schemaVersion: 1
   taskId: TaskId
   sessionId: string
+  /** Present only on scoped helper streams. Role identifies the commissioning role. */
+  helperParent?: string
   role: Role
   purpose: 'conversation' | 'compaction' | 'session-title' | 'cache-keepalive'
   /** Effective request envelope; Host compaction markers can retain their pre-routing cap. */
@@ -77,6 +79,7 @@ export function observeNativeUsage(
     let lastUsage: TokenUsage | undefined
     const record: NativeUsageRecord = {
       schemaVersion: 1, taskId: owner.taskId, sessionId: agent.id, role: owner.role, purpose: extra?.purpose ?? options.purpose ?? 'conversation', nativeInvocationId: id,
+      ...(owner.helperParent ? { helperParent: owner.helperParent } : {}),
       maxOutputTokens: options.maxTokens ?? null,
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
       ...(extra ? { auxiliary: { seriesId: extra.seriesId, iteration: extra.iteration } } : {}),

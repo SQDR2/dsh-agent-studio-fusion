@@ -92,6 +92,15 @@ export function progressOnly(message: { readonly content?: readonly { readonly t
   return PROGRESS_ONLY.has(text)
 }
 
+/** Explicit resume phrases do not amend an already approved plan. */
+export function isRecoveryMessage(message: { readonly content?: readonly { readonly type?: string; readonly text?: string }[]; readonly source?: { readonly kind?: string } } | undefined): boolean {
+  if (message?.source?.kind && message.source.kind !== 'user') return false
+  const blocks = message?.content ?? []
+  if (!blocks.length || blocks.some(block => block.type !== 'text')) return false
+  const text = blocks.map(block => block.text ?? '').join('').trim().toLowerCase()
+  return /^(继续|请继续|继续执行|请你重新调用|重新调用|再试一次|继续处理|resume|continue|retry)([。.!！\s]*)$/.test(text)
+}
+
 /** Whether a message came from the human user rather than an automatic wake or plugin notice. */
 export function isHumanMessage(message: { readonly source?: { readonly kind?: string } } | undefined): boolean {
   return message?.source === undefined || message.source.kind === 'user'

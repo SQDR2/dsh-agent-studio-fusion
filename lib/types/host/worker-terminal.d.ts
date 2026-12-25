@@ -12,7 +12,7 @@ export declare function absentWorkerOutcome(input: {
     kind: 'incomplete';
 };
 /** Settlement notice text. It must match whether a report was persisted, and must not send the Lead back to a disposed Worker. */
-export declare function workerSettlementGuidance(submitted: boolean): string;
+export declare function workerSettlementGuidance(submitted: boolean, failureCode?: string): string;
 /**
  * Provider-declared transient failure classes (the dsh-llm retryable set): the
  * Worker's own request retries were already exhausted before this wait latched,

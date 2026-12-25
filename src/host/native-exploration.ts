@@ -112,3 +112,18 @@ export function citedEvidenceChanged(root: string, baseline: WorkspaceSnapshot, 
   }
   return undefined
 }
+
+/** The host proves which ranges it delivered, not the truth of a model's conclusion. */
+export function captureCrossCheck(store: SqliteFusionStore, taskId: WorkOrder['taskId'], baseline: WorkspaceSnapshot,
+  report: ExplorationReport | undefined, primary: ExplorationSource, counterexample: ExplorationSource) {
+  const overlap = (range: ExplorationSource) => range.path === counterexample.path
+    && range.startLine <= counterexample.endLine && range.endLine >= counterexample.startLine
+  if (overlap(primary) || report?.sources.some(overlap)) {
+    throw new Error('Choose a counterexample outside both the main range and all Sidekick excerpts')
+  }
+  const prepared = prepareSources(baseline, [primary, counterexample])
+  if (prepared.some(item => !item.text.trim())) throw new Error('Cross-check requires nonempty source evidence')
+  const refs = storeSources(store, taskId, prepared)
+  return { snapshot: baseline.id, primary: { ...refs[0]!, text: prepared[0]!.text },
+    counterexample: { ...refs[1]!, text: prepared[1]!.text } }
+}

@@ -55,7 +55,8 @@ import type { KeepaliveClock, KeepaliveRecord } from '../src/host/native-keepali
 import type { NativeUsageRecord } from '../src/host/native-usage.js'
 import { NativeRequestBudget, authorizeConfiguredPair } from '../src/host/native-budget.js'
 import { readFusionStatus } from '../src/host/status.js'
-import { readModelControl } from '../src/host/native-model-control.js'
+import { normalizeFailureCode, readModelControl, userContinuationWaits } from '../src/host/native-model-control.js'
+import { isRecoveryMessage } from '../src/host/native-plan.js'
 import { readHistory } from '../src/host/history.js'
 import { ManualKeepaliveClock } from './fixtures/keepalive-clock.js'
 import { NativeFusionActivity, readFusionActivity, readHistoricalFusionActivity } from '../src/host/native-activity.js'
@@ -105,6 +106,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   /** Register a sandbox-policy service that folds `sandbox/mode` events like the Host's. */
   sandbox?: boolean
   goals?: boolean
+  allowLocalAdjustments?: boolean
   manualReview?: boolean
   noCwd?: boolean
   /**
@@ -270,7 +272,7 @@ async function setup(script: Script, workerScript?: Script, options: {
     acknowledgeAccountUsage: true, acknowledgeUnknownCost: true, validHours: 1,
     maxNativeRequests: options.maxRequests ?? 100, maxReservedOutputTokens: 1_000_000,
   })
-  const coordinator = new FusionCoordinator(ctx, store, { profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
+  const coordinator = new FusionCoordinator(ctx, store, { allowLocalAdjustments: options.allowLocalAdjustments, profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
     workerTools: [...(options.jobs ? [shellTool, 'job_output', 'job_kill'] : [shellTool]), ...(options.files ? ['read', 'write', 'edit'] : [])], keepaliveClock: options.clock,
     commandMaxSeconds: options.commandMaxSeconds,
     maxWorkerSteps: options.maxWorkerSteps, maxReworkRounds: options.maxReworkRounds,
@@ -3960,8 +3962,40 @@ describe('model-like text delegation', () => {
 const providerQuota = (): StreamChunk[] => [{ type: 'finish', reason: { kind: 'error', failure: {
   code: 'QUOTA', message: 'Private account message must not enter the status UI', providerRetryAfterMs: 1000,
 } } }]
+const wrapped408 = (): StreamChunk[] => [{ type: 'finish', reason: { kind: 'error', failure: {
+  code: 'INVALID_REQUEST', message: '408: Timed out reading request body',
+} } }]
 
 describe('model-like local continuation', () => {
+  it('resumes a Worker after an edit and wrapped 408 on chat retry without replay or a second approval', async () => {
+    const { parent, coordinator, store, taskId } = await setup([
+      delegateV3(), textResponse('Interrupted.'), textResponse('Collected the failure.'), toolCallResponse('resume', 'fusion_wait', {}), acceptV3(), textResponse('Verified.'),
+    ], [edit(), wrapped408(), report()], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const child = coordinator.state(taskId).acceptedChild
+    expect(readFusionStatus(store, parent.id).task?.modelControl?.waits.worker?.code).toBe('TIMEOUT')
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请你重新调用' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent)).slice(-900)).toMatchObject({ acceptedChild: child, phase: 'COMPLETED', verification: 'verified' })
+    expect(parent.session.snapshotEvents().filter(event => event.type === 'plugin:dsh-agent-studio-fusion/plan')).toHaveLength(1)
+    expect(store.listDocumentIds(`workflow-worker-resume:${taskId}:`)).toHaveLength(1)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  })
+  it('recovers a wrapped HTTP 408 on an explicit pure retry without reapproval', async () => {
+    const { ctx, parent, coordinator, store, adapter, taskId } = await setup([wrapped408(), textResponse('Resumed the same task.')], undefined, { modelLike: true })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Do the task.' }] }))
+    await parent.whenIdle()
+    expect(readModelControl(store, coordinator.bindings.read(parent.id)!.binding)!.waits.lead?.code).toBe('TIMEOUT')
+    const before = adapter.requests.length
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请你重新调用' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests.length).toBe(before + 1)
+    expect(readModelControl(store, coordinator.bindings.read(parent.id)!.binding)!.waits).toEqual({})
+    expect(adapter.requests.at(-1)?.messages.some(message => message.content.some(part => part.type === 'text' && part.text.includes('请你重新调用')))).toBe(true)
+    expect(parent.session.snapshotEvents().filter(event => event.type === 'plugin:dsh-agent-studio-fusion/plan')).toHaveLength(0)
+    expect(coordinator.state(taskId).phase).toBe('COMPLETED')
+  })
   it('records canonical Lead QUOTA without a reset time and wakes once through the native inbox', async () => {
     const { parent, coordinator, store, adapter, taskId } = await setup([providerQuota(), textResponse('Continued')], undefined, { modelLike: true })
     parent.followup(createUserMessage({ content: [{ type: 'text', text: 'Continue this task' }], source: { kind: 'user' } }))
@@ -4710,6 +4744,160 @@ function parallelCalls(...responses: ReturnType<typeof toolCallResponse>[]) {
   return out
 }
 
+describe('P0-B recovery intent and failure normalization', () => {
+  it('recognizes plain-language recovery without treating scope changes as recovery', () => {
+    expect(isRecoveryMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))).toBe(true)
+    expect(isRecoveryMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请你重新调用' }] }))).toBe(true)
+    expect(isRecoveryMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续，但改成 28px' }] }))).toBe(false)
+    expect(isRecoveryMessage(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续并同步 Issue' }] }))).toBe(false)
+  })
+
+  it('normalizes a wrapped 408 invalid request as a transient timeout', () => {
+    expect(normalizeFailureCode({ code: 'INVALID_REQUEST', message: '408: Timed out reading request body' })).toBe('TIMEOUT')
+    expect(normalizeFailureCode({ code: 'INVALID_REQUEST', message: 'request parameter is invalid' })).toBe('INVALID_REQUEST')
+  })
+
+  it('clears recoverable waits for the current task without clearing quota stops', () => {
+    const waits = { lead: { taskId: 'task', code: 'TIMEOUT', at: '', quotaResetAt: null }, worker: { taskId: 'task', code: 'SERVER', at: '', quotaResetAt: null }, other: { taskId: 'other', code: 'TIMEOUT', at: '', quotaResetAt: null } } as never
+    expect(userContinuationWaits(waits, 'task')).toEqual({ worker: waits.worker, other: waits.other })
+    const quota = { worker: { taskId: 'task', code: 'QUOTA', at: '', quotaResetAt: null } } as never
+    expect(userContinuationWaits(quota, 'task')).toBeUndefined()
+  })
+
+  it('recovers a Worker after four distinct file edits and a wrapped 408 with one confirmation, no replay and one acceptance', async () => {
+    const edits = [
+      ['edit-1', "printf 'def add(a, b):\\n    return a + b\\n' > calc.py",
+        "[IO.File]::WriteAllText((Join-Path $PWD 'calc.py'), \"def add(a, b):`n    return a + b`n\")"],
+      ['edit-2', "mkdir -p notes && printf 'one\\n' > notes/note-1.txt", "New-Item -ItemType Directory -Force notes | Out-Null; [IO.File]::WriteAllText((Join-Path $PWD 'notes/note-1.txt'), \"one`n\")"],
+      ['edit-3', "printf 'two\\n' > notes/note-2.txt", "[IO.File]::WriteAllText((Join-Path $PWD 'notes/note-2.txt'), \"two`n\")"],
+      ['edit-4', "printf 'three\\n' > notes/note-3.txt", "[IO.File]::WriteAllText((Join-Path $PWD 'notes/note-3.txt'), \"three`n\")"],
+    ] as const
+    // Four distinct files under two frozen grants: `calc.py` and the `notes` directory.
+    const delegateFour = toolCallResponse('delegate', 'fusion_delegate', {
+      block: true, requirements: ['addition'], goal: 'Correct addition',
+      brief: 'Fix calc.py add, write the three notes and submit a report.', constraints: ['Do not change test_calc.py'],
+      allowedPaths: ['calc.py', 'notes'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes', command: py('python3 -B -m unittest -v test_calc'),
+        kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+    })
+    const { ctx, parent, coordinator, store, adapter, taskId, workspace } = await setup([
+      delegateFour, textResponse('Interrupted.'), textResponse('Collected the failure.'),
+      toolCallResponse('resume', 'fusion_wait', {}), acceptV3(), textResponse('Verified.'),
+    ], [...edits.map(([id, command, windows]) => toolCallResponse(id, shellTool, { command: shellCommand(command, windows), description: `Edit ${id}` })),
+      wrapped408(), report()], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+    const executed: string[] = []
+    ctx.on('tools/execute', async (exec, next) => {
+      if (exec.name === shellTool && !exec.callId.startsWith('fusion-check')) executed.push(exec.callId)
+      return next()
+    })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const child = coordinator.state(taskId).acceptedChild
+    // All four distinct allowed files were edited before the wrapped 408; the Worker is paused on TIMEOUT.
+    expect(executed).toEqual(['edit-1', 'edit-2', 'edit-3', 'edit-4'])
+    expect(readFusionStatus(store, parent.id).task?.modelControl?.waits.worker?.code).toBe('TIMEOUT')
+    // One explicit chat confirmation: no second synthetic turn, no replayed edit,
+    // one plan version and one acceptance.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请你重新调用' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent)).slice(-900))
+      .toMatchObject({ acceptedChild: child, phase: 'COMPLETED', verification: 'verified' })
+    expect(executed).toEqual(['edit-1', 'edit-2', 'edit-3', 'edit-4'])
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(6)
+    expect(parent.session.snapshotEvents().filter(event => event.type === 'plugin:dsh-agent-studio-fusion/plan')).toHaveLength(1)
+    expect(store.listDocumentIds(`workflow-worker-resume:${taskId}:`)).toHaveLength(1)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+    // Each allowed file holds the real edited bytes, not a replayed or stale one.
+    expect(readFileSync(join(workspace, 'calc.py'), 'utf8')).toContain('return a + b')
+    expect(readFileSync(join(workspace, 'notes/note-1.txt'), 'utf8')).toBe('one\n')
+    expect(readFileSync(join(workspace, 'notes/note-2.txt'), 'utf8')).toBe('two\n')
+    expect(readFileSync(join(workspace, 'notes/note-3.txt'), 'utf8')).toBe('three\n')
+  })
+
+  it('never clears a Worker wait or lifts a Lead wait on ordinary input or a scope change', async () => {
+    const { parent, coordinator, store, adapter, taskId } = await setup([
+      delegateV3(), textResponse('Interrupted.'), textResponse('Still waiting.'), acceptV3(), textResponse('Verified.'),
+    ], [edit(), wrapped408(), report()], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    expect(readModelControl(store, binding)!.waits.worker?.code).toBe('TIMEOUT')
+    const workerRequests = adapter.requests.filter(request => request.model === 'worker').length
+    // A scope change that mentions continuing is ordinary input: it must not lift
+    // the Worker wait, must not record a recovery intent, and must not resume work.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续，但改成 28px' }] }))
+    await parent.whenIdle()
+    expect(readModelControl(store, binding)!.waits.worker?.code).toBe('TIMEOUT')
+    expect(readModelControl(store, binding)!.operation).toBeUndefined()
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(workerRequests)
+    expect(coordinator.state(taskId).phase).not.toBe('COMPLETED')
+    expect(store.listDocumentIds(`workflow-worker-resume:${taskId}:`)).toHaveLength(0)
+  })
+
+  it('consumes a delivered continuation on a direct fusion_rework so a following wait never replays it', async () => {
+    const { parent, coordinator, store, adapter, taskId } = await setup([
+      delegateV3(), textResponse('Interrupted.'), textResponse('Collected the failure.'),
+      toolCallResponse('direct-rework', 'fusion_rework', { feedback: 'Continue the original assignment.', block: false, parallelWork: 'Read calc.py.' }),
+      toolCallResponse('resume', 'fusion_wait', {}), acceptV3(), textResponse('Verified.'),
+    ], [edit(), wrapped408(), report()], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const child = coordinator.state(taskId).acceptedChild
+    // One chat confirmation records the delivered intent for this child.
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请你重新调用' }] }))
+    await parent.whenIdle()
+    // The direct rework consumed the intent at dispatch; the following wait neither
+    // consumes it again nor re-sends feedback.
+    expect(coordinator.state(taskId), JSON.stringify(toolResults(parent)).slice(-900))
+      .toMatchObject({ acceptedChild: child, phase: 'COMPLETED', verification: 'verified' })
+    const markers = store.listDocumentIds(`workflow-worker-resume:${taskId}:`)
+    expect(markers).toHaveLength(1)
+    expect((store.readDocument(markers[0]!)!.value as { causeId?: string }).causeId).toBe('direct-rework')
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(3)
+    expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  })
+
+  it('does not replay a stale continuation intent after the child changed', async () => {
+    const { parent, coordinator, store, adapter, taskId } = await setup([
+      delegateV3(), textResponse('Interrupted.'), textResponse('Still waiting.'),
+      toolCallResponse('resume', 'fusion_wait', {}), textResponse('Gave up on the stale wait.'),
+    ], [edit(), wrapped408(), report()], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    const view = readModelControl(store, binding)!
+    // A delivered intent bound to another child must not resume this Worker.
+    coordinator.modelControl.write({ ...view, waits: {},
+      operation: { id: 'stale-op', taskId, state: 'delivered', childId: 'fusion-worker-other' } })
+    const workerRequests = adapter.requests.filter(request => request.model === 'worker').length
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+    await parent.whenIdle()
+    // The stale intent is not consumed for the current child, and no Worker step runs.
+    expect(store.listDocumentIds(`workflow-worker-resume:${taskId}:`)).toHaveLength(0)
+    expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(workerRequests)
+    expect(JSON.stringify(toolResults(parent))).toMatch(/No active Worker handoff/)
+  })
+
+  it('never continues while a retained runtime is still running', async () => {
+    const { parent, coordinator, store, taskId, workspace } = await setup([
+      delegateV3(), textResponse('Interrupted.'), textResponse('Still waiting.'), acceptV3(), textResponse('Verified.'),
+    ], [edit(), wrapped408(), report()], { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true })
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const binding = coordinator.bindings.read(parent.id)!.binding
+    const control = coordinator.modelControl
+    // The Worker is paused on TIMEOUT and the task is still running: admission is
+    // open. Stub the coordinator's own retained-runtime lookup so the first call
+    // reports a live process and the second reports none.
+    const retained = vi.spyOn(coordinator.effects, 'retained')
+      .mockReturnValueOnce([{ jobId: 'job-1', purpose: 'server', commandDigest: 'd', cwd: workspace, deadlineAt: null, startedAt: 0, status: 'running' }])
+      .mockReturnValue([])
+    expect(control.admission(binding, readModelControl(store, binding)!, taskId, { explicit: true }).ok).toBe(false)
+    expect(control.admission(binding, readModelControl(store, binding)!, taskId, { explicit: true }).ok).toBe(true)
+    retained.mockRestore()
+  })
+})
+
 describe('enforced-v3 delegation in the same step as Lead inspection', () => {
   const options = { modelLike: true, enforcedWorkflow: 'enforced-v3', files: true, sandbox: true } as const
   it('replaces an exploration that did not complete instead of dead-ending the task', async () => {
@@ -5024,6 +5212,20 @@ describe('enforced-v3 daily-driver safeguards (study 2026-09-26)', () => {
     expect(coordinator.state(taskId), results(parent)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
   })
 
+  it('freezes the referenced user line without inventing punctuation and reports both dispatch errors together', async () => {
+    const args = { goal: 'Correct addition', brief: 'Fix add.', allowedPaths: ['calc.py'], checks: [{ command: 'python3 -B -m unittest -v test_calc' }] }
+    const { parent, coordinator, taskId } = await setup([
+      toolCallResponse('bad', 'fusion_delegate', { ...args, requirements: ['如果不满足的地方你可以直接计划修改。'], checks: [{ command: 'flutter test', kind: 'test' }] }),
+      toolCallResponse('good', 'fusion_delegate', { ...args, requirementLines: [2] }), acceptV3(), textResponse('Done.'),
+    ], [edit(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.\n如果不满足的地方你可以直接计划修改' }] }))
+    await parent.whenIdle()
+    expect(results(parent)).toContain('must be exact quotes')
+    expect(results(parent)).toContain('count parser')
+    expect(coordinator.state(taskId).currentWorkOrder?.constraints.filter(c => c.provenance === 'user').map(c => c.text)).toEqual(['如果不满足的地方你可以直接计划修改'])
+    expect(coordinator.state(taskId).phase).toBe('COMPLETED')
+  })
+
   it('refuses a paraphrased requirement and a v3 handoff without requirements', async () => {
     const { parent } = await setup([delegateV3(true, ['Please repair the add function']), delegateV3(true, []), textResponse('Stopped.')], [edit(), report()], options)
     parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Correct addition.' }] }))
@@ -5048,6 +5250,65 @@ describe('enforced-v3 daily-driver safeguards (study 2026-09-26)', () => {
     await parent.whenIdle()
     expect(results(parent)).not.toContain('must be exact quotes')
     expect(coordinator.state(coordinator.bindings.read(parent.id)!.binding.taskId).phase).toBe('COMPLETED')
+  })
+
+  it('binds a quoted requirement to the latest human message that contains it and keeps the exact words numbered', async () => {
+    const { parent, coordinator, taskId, adapter } = await setup([
+      textResponse('Hello.'), delegateV3(true, ['Correct addition.']), acceptV3(), textResponse('Verified.'),
+    ], [edit(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.\nKeep it small.' }] }))
+    await parent.whenIdle()
+    // The second user message rolled over into a new task; read the live one.
+    const current = coordinator.bindings.read(parent.id)!.binding.taskId
+    const order = coordinator.state(current).currentWorkOrder!
+    const requirement = order.constraints.find(c => c.provenance === 'user')!
+    expect(requirement.text).toBe('Correct addition.')
+    // The source event is the later human message that actually contains the quote.
+    const human = parent.session.snapshotEvents().filter(e => e.type === 'user/message' && String(JSON.stringify(e.data.content)).includes('Keep it small'))
+    expect(requirement.source.eventSeq).toBe(human[0]!.seq)
+    expect(requirement.source.messageId).toBe(human[0]!.data.id)
+    // A partial quote (the request has more than the requirement) keeps its
+    // numbered exact words: the slot is never a vague pointer to the text above.
+    const worker = JSON.stringify(adapter.requests.find(request => request.model === 'worker')!.messages)
+    expect(worker).toContain('Hard requirements')
+    expect(worker).toContain('1. Correct addition.')
+    expect(worker).not.toContain('quoted verbatim above')
+  })
+
+  it('omits a duplicate only when the whole request is exactly the sole requirement', async () => {
+    const { parent, adapter } = await setup([
+      delegateV3(true, ['Correct addition.']), acceptV3(), textResponse('Verified.'),
+    ], [edit(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const worker = JSON.stringify(adapter.requests.find(request => request.model === 'worker')!.messages)
+    expect(worker).toContain('Hard requirements')
+    expect(worker).toContain('1. (the user\'s exact words are quoted verbatim above)')
+    expect(worker).toContain('Original user request (verbatim')
+  })
+
+  it('keeps numbered exact words for multiple and partial requirements', async () => {
+    const message = 'Correct addition.\nKeep it small.'
+    const two = (requirements: string[]) => toolCallResponse('delegate', 'fusion_delegate', {
+      block: true, requirements, goal: 'Correct addition', brief: 'Fix calc.py add and preserve the test.',
+      constraints: ['Do not change test_calc.py'], allowedPaths: ['calc.py'],
+      checks: [{ id: 'addition', description: 'Existing addition test passes', command: py('python3 -B -m unittest -v test_calc'),
+        kind: 'test', parser: 'unittest', definitionPaths: ['test_calc.py'] }],
+    })
+    const accept = (count: number) => toolCallResponse('review-accept', 'fusion_review_result', { decision: 'accept',
+      reason: 'The implementation adds both inputs and the frozen native test passed.',
+      requirements: Array.from({ length: count }, (_, i) => ({ index: i + 1, met: true, evidence: 'calc.py add returns a + b; test_calc passed natively' })) })
+    const { parent, adapter } = await setup([
+      two(['Correct addition.', 'Keep it small.']), accept(2), textResponse('Verified.'),
+    ], [edit(), report()], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: message }] }))
+    await parent.whenIdle()
+    const worker = JSON.stringify(adapter.requests.find(request => request.model === 'worker')!.messages)
+    expect(worker).toContain('1. Correct addition.')
+    expect(worker).toContain('2. Keep it small.')
+    expect(worker).not.toContain('quoted verbatim above')
   })
 
   it('accepts only with one met verdict per user requirement', async () => {
@@ -5500,5 +5761,233 @@ describe('manual implementation approval', () => {
     await f.parent.whenIdle()
     expect(f.coordinator.state(f.taskId).currentWorkOrder?.allowedPaths).toEqual(['calc.py'])
     expect(f.store.events(f.taskId).filter(e => e.type === 'child/accepted')).toHaveLength(1)
+  })
+})
+
+it('delivers AGY proposal and blocked decisions over the original tool calls before any final checks', async () => {
+  const ask = (step: number, kind: 'proposal' | 'blocked') => toolCallResponse(`ask-${step}`, 'agy_tool', {
+    run: 'issue-1163', step, tool: 'fusion_ask_lead', input: { kind, text: step === 1 ? 'Issue already created; should I reproduce?' : 'Reproduction failed as expected. Proceed with fix?' },
+  })
+  const { parent, coordinator, store, taskId, adapter } = await setup([
+    delegateV3(), toolCallResponse('a1', 'fusion_answer', { seq: 1, text: 'Reproduce without creating another issue.' }),
+    toolCallResponse('collect1', 'fusion_wait', {}), toolCallResponse('a2', 'fusion_answer', { seq: 3, text: 'Proceed with the fix.' }),
+    toolCallResponse('collect2', 'fusion_wait', {}), acceptV3(), textResponse('Verified.'),
+  ], [ask(1, 'proposal'), ask(2, 'blocked'), edit(), report()], { bridgeTransport: true, modelLike: true, enforcedWorkflow: 'enforced-v3', goals: true })
+  parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+  await parent.whenIdle()
+  const requests = adapter.requests.filter(r => r.model === 'worker')
+  expect(JSON.stringify(requests[1]?.messages)).not.toContain('Live consultation unavailable')
+  expect(coordinator.collaboration.history(taskId).map(e => e.kind)).toEqual(['proposal', 'answer', 'blocked', 'answer'])
+  expect(JSON.stringify(requests[1]?.messages)).toContain('Reproduce without creating another issue.')
+  expect(JSON.stringify(requests[2]?.messages)).toContain('Proceed with the fix.')
+  expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  expect(store.listDocumentIds(`worker-delivery:${taskId}:`)).toHaveLength(0)
+  expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', verification: 'verified' })
+})
+
+it('returns a bridged checkpoint without running final checks or counting a rework', async () => {
+  let atHandoff: { checks: number; lease: boolean; child?: string } | undefined
+  const { parent, coordinator, store, taskId } = await setup([
+    delegateV3(), () => {
+      const state = coordinator.state(taskId)
+      atHandoff = { checks: store.listDocumentIds(`check-invocation:${taskId}:`).length, lease: !!state.lease, child: state.acceptedChild }
+      return toolCallResponse('resume-stage', 'fusion_rework', { feedback: 'Issue exists. Do not create it again. Correct the addition now.' })
+    },
+    acceptV3(), textResponse('Verified.'),
+  ], [toolCallResponse('stage', 'agy_tool', { run: 'stage-1163', step: 1, tool: 'fusion_submit_result',
+    input: { status: 'checkpoint-ready', summary: 'Issue #1163 exists. Red test reproduced.', unresolved: ['Confirm next step.'] } }), edit(), report()],
+  { bridgeTransport: true, modelLike: true, enforcedWorkflow: 'enforced-v3', goals: true })
+  parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+  await parent.whenIdle()
+  expect(JSON.stringify(toolResults(parent))).toContain('checkpoint-ready')
+  expect(atHandoff).toMatchObject({ checks: 0, lease: false })
+  const child = atHandoff?.child
+  expect(child).toBeTruthy()
+  expect(coordinator.state(taskId)).toMatchObject({ phase: 'COMPLETED', acceptedChild: child, verification: 'verified' })
+  expect(store.readDocument(`runtime:${taskId}`)?.value).toMatchObject({ reworkRounds: 0, continuationRounds: 1 })
+  expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+})
+
+it('executes reviewed matching UI dimensions under one transient Lead lease without starting a Sidekick', async () => {
+  const paths = ['a.css', 'b.css', 'c.css', 'd.css']
+  const text = '统一将行高从36px改为32px'
+  const { parent, workspace, coordinator, taskId, adapter, store } = await setup([
+    ...paths.map((file_path, i) => toolCallResponse(`read-${i}`, 'read', { file_path })),
+    toolCallResponse('small', 'fusion_delegate', { goal: text, brief: text, requirements: [text], allowedPaths: paths,
+      dimensions: { property: 'line-height', from: '36', to: '32' }, checks: [{ command: 'git diff --check' }] }), textResponse('Finished.'),
+  ], [], { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' })
+  execFileSync('git', ['init', '-q'], { cwd: workspace })
+  for (const path of paths) writeFileSync(join(workspace, path), '.row {\n  line-height: 36px;\n}\n')
+  execFileSync('git', ['add', ...paths], { cwd: workspace })
+  parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+  await parent.whenIdle()
+  expect(JSON.stringify(toolResults(parent))).toContain('direct-applied')
+  for (const path of paths) expect(readFileSync(join(workspace, path), 'utf8')).toContain('32px')
+  expect(adapter.requests.some(r => r.model === 'worker')).toBe(false)
+  expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
+  expect(coordinator.state(taskId).lease).toBeUndefined()
+  expect(coordinator.state(taskId).phase).toBe('COMPLETED')
+})
+
+it('applies opted-in exact local adjustments on consecutive tasks without arbitrary writes or shell', async () => {
+  const path = 'resource_tree.dart'
+  const request = (from: string, to: string, text: string) => toolCallResponse(`adjust-${to}`, 'fusion_delegate', {
+    goal: text, brief: text, requirements: [text], allowedPaths: [path], checks: [], adjustment: { path, property: 'rowHeight', from, to },
+  })
+  const first = `${path} 行高从40px改为36px`, next = '行高从36px改为32px'
+  const change = (from: string, to: string) => [
+    toolCallResponse(`read-${to}`, 'read', { file_path: path }),
+    toolCallResponse(`edit-${to}`, 'edit', { file_path: path, old_string: `static const double rowHeight = ${from}.0;`, new_string: `static const double rowHeight = ${to}.0;` }),
+    toolCallResponse(`report-${to}`, 'fusion_submit_result', { status: 'completed', summary: `Changed rowHeight to ${to}`, unresolved: [] }),
+  ]
+  const { parent, coordinator, workspace, store, taskId } = await setup([
+    request('40', '36', first), acceptV3('accept-36'), textResponse('36px'), textResponse('Current value is 36px.'),
+    request('36', '32', next), acceptV3('accept-32'), textResponse('32px'),
+  ], [edit('disallowed-shell'), ...change('40', '36'), ...change('36', '32')],
+  { files: true, modelLike: true, enforcedWorkflow: 'enforced-v3', allowLocalAdjustments: true })
+  writeFileSync(join(workspace, path), 'static const double rowHeight = 40.0;\n')
+  for (const text of [first, 'What is the current size?', next]) {
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await parent.whenIdle()
+  }
+  expect(readFileSync(join(workspace, path), 'utf8'), JSON.stringify(toolResults(parent)).slice(0, 900)).toContain('32.0')
+  expect(readFileSync(join(workspace, 'calc.py'), 'utf8')).toContain('return a - b')
+  expect(parent.session.snapshotEvents().filter(e => String(e.type) === 'plugin:dsh-agent-studio-fusion/plan')).toHaveLength(0)
+  const latest = coordinator.bindings.read(parent.id)!.binding.taskId
+  expect(store.readDocument(`adjustment-origin:${latest}`)?.value).toMatchObject({ verifiedTask: taskId })
+  expect(coordinator.state(latest).phase).toBe('COMPLETED')
+})
+
+describe('direct literal UI dimensions', () => {
+  const options = { files: true, sandbox: true, modelLike: true, enforcedWorkflow: 'enforced-v3' } as const
+  const text = '统一将行高从36px改为32px'
+  const dims = { property: 'line-height', from: '36', to: '32' }
+  const delegateDims = (paths: string[], extra: Record<string, unknown> = {}) => toolCallResponse('small', 'fusion_delegate', {
+    goal: text, brief: text, requirements: [text], allowedPaths: paths, dimensions: dims, checks: [{ command: 'git diff --check' }], ...extra })
+
+  /** Seed a git workspace with CSS rows already committed. */
+  function seed(workspace: string, files: string[], body = '.row {\n  line-height: 36px;\n}\n') {
+    execFileSync('git', ['init', '-q'], { cwd: workspace })
+    for (const path of files) {
+      mkdirSync(dirname(join(workspace, path)), { recursive: true })
+      writeFileSync(join(workspace, path), body)
+    }
+    execFileSync('git', ['add', ...files], { cwd: workspace })
+  }
+
+  it('records partial evidence on a failed direct check, releases the lease and never replays the same message', async () => {
+    const { parent, workspace, coordinator, store, taskId, adapter } = await setup([
+      delegateDims(['a.css']), textResponse('Inspect.'), delegateDims(['a.css']), textResponse('Needs approval.'),
+    ], [], options)
+    // A trailing space in the changed line makes `git diff --check` fail after the edit applied.
+    seed(workspace, ['a.css'], '.row {\n  line-height: 36px; \n}\n')
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await parent.whenIdle()
+    // The edit landed, but the check failed: the record keeps the applied proof and the error.
+    const [recordId] = store.listDocumentIds(`direct-dimensions:${taskId}:`)
+    expect(recordId, JSON.stringify(toolResults(parent))).toBeTruthy()
+    const record = store.readDocument(recordId!)!.value as { state: string; applied?: { path: string }[]; error?: string }
+    expect(record.state).toBe('failed')
+    expect(record.applied?.map(proof => proof.path)).toEqual(['a.css'])
+    expect(record.error).toContain('Direct check failed')
+    expect(readFileSync(join(workspace, 'a.css'), 'utf8')).toContain('32px')
+    // No false completion and no leaked lease.
+    expect(coordinator.state(taskId).phase).not.toBe('COMPLETED')
+    expect(coordinator.state(taskId).lease).toBeUndefined()
+    // The same message cannot replay the direct lane: the next delegate goes to a
+    // fresh review card instead of re-running the edits.
+    const second = toolResults(parent).map(result => JSON.stringify(result.message.content)).join('\n')
+    expect(second).not.toContain('direct-applied')
+    expect(parent.session.snapshotEvents().filter(e => String(e.type) === 'plugin:dsh-agent-studio-fusion/plan').length).toBeGreaterThan(0)
+    expect(store.listDocumentIds(`direct-dimensions:${taskId}:`)).toHaveLength(1)
+    expect(readFileSync(join(workspace, 'a.css'), 'utf8')).toContain('32px')
+  })
+
+  it('falls back to normal reviewed dispatch for a mixed request, a mismatch and a protected path', async () => {
+    for (const [label, paths, message, extra] of [
+      ['mixed', ['a.css'], '统一将行高从36px改为32px，并同步 Issue', {}],
+      ['mismatch', ['a.css'], '统一将行高从36px改为28px', {}],
+      ['protected', ['src/shared/a.css'], text, {}],
+      ['authority', ['a.css'], text, { authority: ['commit'] }],
+    ] as const) {
+      const { parent, workspace, coordinator, store, taskId } = await setup([delegateDims([...paths], extra), textResponse('Plan.')], [], options)
+      seed(workspace, [...paths])
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: message }] }))
+      await parent.whenIdle()
+      expect(JSON.stringify(toolResults(parent)), label).not.toContain('direct-applied')
+      // Nothing was applied; the plan went to the user's approval card instead.
+      expect(readFileSync(join(workspace, paths[0]!), 'utf8'), label).toContain('36px')
+      expect(coordinator.state(taskId).lease, label).toBeUndefined()
+      expect(store.listDocumentIds(`direct-dimensions:${taskId}:`), label).toHaveLength(0)
+    }
+  })
+
+  it('records partial evidence and keeps the lease released when a direct edit fails', async () => {
+    // `b.css` is missing the literal value, so the batch never starts: nothing is applied.
+    const { parent, workspace, coordinator, store, taskId } = await setup([delegateDims(['a.css', 'b.css']), textResponse('Fallback.')], [], options)
+    seed(workspace, ['a.css'])
+    writeFileSync(join(workspace, 'b.css'), '.row {\n  height: 10px;\n}\n')
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await parent.whenIdle()
+    expect(JSON.stringify(toolResults(parent))).not.toContain('direct-applied')
+    expect(readFileSync(join(workspace, 'a.css'), 'utf8')).toContain('36px')
+    expect(store.listDocumentIds(`direct-dimensions:${taskId}:`)).toHaveLength(0)
+    expect(coordinator.state(taskId).lease).toBeUndefined()
+  })
+
+  it('requires a first slice for an ordinary v3 high-risk single path but not for canvasapi or a test path', async () => {
+    for (const [label, path, expected] of [
+      ['auth', 'src/auth/login.ts', true], ['payment', 'app/payment/checkout.ts', true], ['security', 'security/policy.py', true],
+      ['migration', 'db/migration/001.sql', true], ['permissions', 'routes/permissions/index.ts', true],
+      ['canvasapi', 'src/canvasapi/client.ts', false], ['test', 'test/auth_test.py', false],
+    ] as const) {
+      const fixture = await setup([toolCallResponse('delegate', 'fusion_delegate', {
+        requirements: ['addition'], goal: 'Correct addition', brief: 'Fix add.',
+        constraints: [], allowedPaths: [path], checks: [],
+      }), textResponse('Plan.')], [], options)
+      mkdirSync(dirname(join(fixture.workspace, path)), { recursive: true })
+      writeFileSync(join(fixture.workspace, path), 'export const x = 1\n')
+      fixture.parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+      await fixture.parent.whenIdle()
+      const slice = (fixture.store.readDocument(`runtime:${fixture.taskId}`)?.value as { firstSlice?: string } | undefined)?.firstSlice
+      expect(slice, label).toBe(expected ? 'Check the first representative change before extending the implementation' : undefined)
+    }
+  })
+
+  it('adds a first-slice checkpoint for a high-risk single path but not for a low-risk consistent dimension', async () => {
+    for (const [label, paths, extra] of [['protected', ['src/shared/a.css'], {}], ['authority', ['a.css'], { authority: ['commit'] }]] as const) {
+      const high = await setup([delegateDims([...paths], extra), textResponse('Plan.')], [], options)
+      seed(high.workspace, [...paths])
+      high.parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+      await high.parent.whenIdle()
+      // A high-risk single path is held behind an approval card carrying the checkpoint.
+      const highCard = high.parent.session.snapshotEvents().find(e => String(e.type) === 'plugin:dsh-agent-studio-fusion/plan')
+      expect(highCard, label).toBeTruthy()
+      expect(high.store.readDocument(`runtime:${high.taskId}`)?.value, label)
+        .toMatchObject({ firstSlice: 'Check the first representative change before extending the implementation' })
+      expect(readFileSync(join(high.workspace, paths[0]!), 'utf8'), label).toContain('36px')
+    }
+    // A batch the direct lane refuses (here: the Lead's brief adds other work) falls
+    // back to normal dispatch and still gets the file-count default checkpoint:
+    // `dimensions` in the arguments alone never skips it.
+    const five = await setup([toolCallResponse('small', 'fusion_delegate', {
+      goal: text, brief: `${text}，并同步更新文档`, requirements: [text], allowedPaths: ['a.css', 'b.css', 'c.css'],
+      dimensions: dims, checks: [{ command: 'git diff --check' }] }), textResponse('Plan.')], [], options)
+    seed(five.workspace, ['a.css', 'b.css', 'c.css'])
+    five.parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await five.parent.whenIdle()
+    expect(JSON.stringify(toolResults(five.parent))).not.toContain('direct-applied')
+    expect(five.store.readDocument(`runtime:${five.taskId}`)?.value)
+      .toMatchObject({ firstSlice: 'Check the first representative change before extending the implementation' })
+    const low = await setup([delegateDims(['a.css'])], [], options)
+    seed(low.workspace, ['a.css'])
+    low.parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+    await low.parent.whenIdle()
+    expect(JSON.stringify(toolResults(low.parent))).toContain('direct-applied')
+    expect(low.coordinator.state(low.taskId).lease).toBeUndefined()
+    // The proven direct run still went through the approval card, but recorded no
+    // first-slice checkpoint: the Host applies the edits itself, so there is no slice to review.
+    expect(low.parent.session.snapshotEvents().filter(e => String(e.type) === 'plugin:dsh-agent-studio-fusion/plan')).toHaveLength(1)
+    expect((low.store.readDocument(`runtime:${low.taskId}`)?.value as { firstSlice?: string } | undefined)?.firstSlice).toBeUndefined()
   })
 })

@@ -1,3 +1,5 @@
+import { supervisionClock } from './supervision.js'
+import { collaborationView } from './collaboration-view.js'
 import { readModelControl } from './native-model-control.js'
 import { readSandboxIntent, roleSeparated } from './native-role-sandbox.js'
 import type { Phase, Role } from '../contracts.js'
@@ -102,7 +104,8 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
   const runtime = store.readDocument(`runtime:${taskId}`)?.value as { schemaVersion?: number; taskId?: string;
     workerStepStop?: { workOrderId?: string; requests: number; limit: number };
     workerFailure?: { workOrderId?: string; childId?: string; category?: string };
-    takeover?: boolean } | undefined
+    takeover?: boolean; reviewHold?: { verdict: string }; briefRevision?: number } | undefined
+  const collaboration = collaborationView(store, taskId)
   const stop = runtime?.workerStepStop
   const workerStepLimitReached = runtime?.schemaVersion === 1 && runtime.taskId === taskId && Boolean(stop
     && state.currentWorkOrder && stop.workOrderId === state.currentWorkOrder.id && stop.limit > 0 && stop.requests >= stop.limit)
@@ -120,8 +123,21 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
     ? { stage: '等待检查', detail: '继续消息的投递结果尚未确认。检查会话后使用 /fusion recover 提交检查记录。', attention: true } : {}
   const stage = { ...taskStage(state, checking, workerStepLimitReached, workerQuotaExhausted), ...modelStage, ...pendingDelivery }
   if (stage.stage === '执行' && state.phase === 'WORKER_RUNNING' && roleSeparated(binding) && !runtime?.takeover) {
-    stage.detail = 'Lead 正在等待 Sidekick 执行完毕。'
-    stage.attention = false
+    const recent = collaboration?.events.at(-1)
+    if (runtime?.reviewHold) {
+      stage.detail = '中途审查已暂停开发，等待处理。'
+      Object.assign(stage, { detailEn: 'Development paused at a review checkpoint.' })
+      stage.attention = true
+    } else if (recent?.kind === 'checkpoint.due' || recent?.kind === 'progress.due') {
+      stage.detail = '等待 Lead 审查当前进展。'
+      Object.assign(stage, { detailEn: 'Waiting for Lead review.' })
+    } else if (recent && ['question', 'proposal', 'blocked'].includes(recent.kind)) {
+      stage.detail = 'Sidekick 已提出咨询，等待 Lead 答复。'
+      Object.assign(stage, { detailEn: 'Sidekick is waiting for a Lead decision.' })
+    } else {
+      stage.detail = 'Lead 正在等待 Sidekick 执行完毕。'
+      stage.attention = false
+    }
   }
   // The composer's own permission control follows the conversation (Lead) session,
   // where Fusion's read-only confinement matches no configured preset. Report the
@@ -130,9 +146,23 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
   const takeover = runtime?.schemaVersion === 1 && runtime.taskId === taskId && runtime.takeover === true
   const permissions = intent && { lead: takeover ? intent.mode : 'read-only' as const,
     worker: intent.mode, active: activeRole(facts.requests, state.phase) }
+  const supervision = roleSeparated(binding) && state.phase === 'WORKER_RUNNING' && state.control.mode === 'running'
+    && !stage.attention && state.currentWorkOrder?.mode === 'implement' && state.lease?.holder === state.acceptedChild
+    && state.acceptedChild && runtime && !runtime.takeover && !runtime.reviewHold && !('submitted' in runtime && runtime.submitted)
+    ? { orderId: state.currentWorkOrder.id, briefRevision: runtime.briefRevision ?? 0,
+      queued: Boolean(supervisionClock(store, taskId, state.currentWorkOrder.id).value.manual) } : undefined
+  // Never put the plan body or the approval digest into the polling response.
+  const head = store.readDocument(`implementation-revision:${taskId}`)
+  const plan = head?.value as { sessionId?: string; taskId?: string; id?: string; revision?: number; text?: string; expiresAt?: number } | undefined
+  const pendingPlan = state.control.mode === 'running' && !state.control.recovering && !state.control.outcomeUnknown
+    && (plan?.expiresAt === undefined || plan.expiresAt > Date.now())
+    && plan?.sessionId === sessionId && plan.taskId === taskId && plan.id && plan.text && plan.revision && plan.revision === head?.revision
+    && !store.readDocument(`implementation-review:${taskId}:${plan.id}`) ? { id: plan.id, revision: plan.revision } : undefined
   const costs = taskCosts(store, taskId, modelControl?.routes.lead ?? binding.profile.lead)
   return { ...base, task: { id: taskId, revision: state.revision, ...stage, stageEn: english(stage.stage)!,
     detailEn: 'detailEn' in stage && stage.detailEn ? stage.detailEn : english(stage.detail) ?? null, ...(modelControl ? { modelControl } : {}), verification: state.verification,
+    ...(pendingPlan ? { pendingPlan, attention: true } : {}),
+    ...(collaboration ? { collaboration } : {}), ...(supervision ? { supervision } : {}),
     workerId: state.acceptedChild ?? binding.workerId ?? null,
     models: { lead: modelControl?.routes.lead ?? binding.profile.lead, worker: modelControl?.routes.worker ?? binding.profile.worker, compactor: binding.profile.compactor?.route ?? null },
     ...(permissions ? { permissions } : {}),

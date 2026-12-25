@@ -6,6 +6,11 @@ describe('actual plugin configuration normalization', () => {
   it('retains the default native Worker tools when the loader normalizes empty configuration', () => {
     expect(Config({}).workerTools).toEqual([nativeShellTool, 'read', 'write', 'edit', 'glob', 'grep', 'job_output', 'job_kill'])
   })
+  it('defaults to four helpers and accepts a smaller shared pool', () => {
+    expect(Config({}).maxActiveHelpers).toBe(4)
+    expect(Config({ maxActiveHelpers: 2 }).maxActiveHelpers).toBe(2)
+    expect(() => Config({ maxActiveHelpers: 0 })).toThrow()
+  })
   it.each([{ tools: [] }, { tools: ['read'] }])('preserves an explicit tool restriction: $tools', ({ tools }) => {
     expect(Config({ workerTools: tools }).workerTools).toEqual(tools)
   })

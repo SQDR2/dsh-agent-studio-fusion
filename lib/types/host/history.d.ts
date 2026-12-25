@@ -12,6 +12,10 @@ export interface TaskSummary {
     phase: string;
     verification: string;
     mode: string;
+    directAdjustment?: {
+        checks: number;
+        files: number;
+    };
 }
 export declare function taskSummary(state: TaskState, createdAt: string, updatedAt: string): TaskSummary;
 export interface UsageSummary {

@@ -1,7 +1,10 @@
+import { FusionNote } from './FusionNote.js'
+import { CollaborationPages } from './FusionCollaboration.js'
 import { FusionRecovery } from './FusionRecovery.js'
+import { FUSION_API_PATH } from '../identity.js'
 import { Fragment, useState } from 'react'
 import { useFusionStatus } from './status-polling.js'
-import type { TaskCost, UsageSubtotal } from '../status.js'
+import type { FusionStatus as Status, TaskCost, UsageSubtotal } from '../status.js'
 import { tr, useLang, type Lang } from './i18n.js'
 
 const styles = `
@@ -32,6 +35,31 @@ const countOf = (lang: Lang, value: UsageSubtotal) => value.totalRequests === 0 
   : `${value.knownTokens.toLocaleString()}${value.reportedRequests < value.totalRequests ? tr(lang, `（${value.reportedRequests}/${value.totalRequests} 次有报告）`, ` (${value.reportedRequests}/${value.totalRequests} reported)`) : ''}`
 const noteStyle = { margin: '8px 12px', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: 1.5 }
 
+export function CheckpointButton({ sessionId, task, lang }: { sessionId: string; task: NonNullable<Status['task']>; lang: Lang }) {
+  const [state, setState] = useState<'idle' | 'sending' | 'queued' | 'merged' | 'error'>('idle')
+  const control = task.supervision
+  if (!control) return null
+  const submit = async () => {
+    setState('sending')
+    try {
+      const response = await fetch(FUSION_API_PATH, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'request-checkpoint', sessionId, taskId: task.id, orderId: control.orderId, briefRevision: control.briefRevision }) })
+      if (!response.ok) throw new Error('Unavailable')
+      const result = await response.json()
+      setState(result.status === 'merged' ? 'merged' : result.status === 'queued' ? 'queued' : 'error')
+    } catch { setState('error') }
+  }
+  return <div className="fusion-recovery">
+    <button type="button" disabled={state === 'sending' || control.queued} onClick={() => void submit()}>
+      {tr(lang, '请求 Lead 巡检', 'Request Lead review')}
+    </button>
+    <small role="status">{state === 'error' ? tr(lang, '请求未确认，请刷新任务状态。', 'Request unconfirmed. Refresh task status.')
+      : state === 'merged' ? tr(lang, '已合并到当前巡检。', 'Merged into the current review.')
+      : state === 'queued' || control.queued ? tr(lang, '已请求，将在安全步骤边界检查。', 'Requested at the next safe step.')
+      : tr(lang, '检查当前变更，不中断运行中的工具。', 'Inspect changes without interrupting active tools.')}</small>
+  </div>
+}
+
 /** Visible-session polling reads the plugin ledger; it never sends a chat message. */
 export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: string; attentionOnly?: boolean }) {
   const lang = useLang()
@@ -50,7 +78,7 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
     : ({ verified: tr(lang, '验证通过', 'verified'), partial: tr(lang, '部分验证', 'partly verified'), unverified: tr(lang, '尚未验证', 'unverified') })[task.verification]
   const stage = lang === 'en' ? task.stageEn ?? task.stage : task.stage, detail = lang === 'en' && task.detailEn !== undefined ? task.detailEn : task.detail
   const share = (role: 'lead' | 'worker') => {
-    const total = usage.byRole.lead.output.knownTokens + usage.byRole.worker.output.knownTokens
+    const total = usage.output.knownTokens
     return total ? tr(lang, ` · 输出占 ${Math.round(usage.byRole[role].output.knownTokens / total * 100)}%`, ` · ${Math.round(usage.byRole[role].output.knownTokens / total * 100)}% of output`) : ''
   }
   if (compactAttention) return <details className="fusion-status fusion-status-attention" key={task.id}
@@ -74,6 +102,9 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
     <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 任务详情', 'Fusion task details')} data-ud-check="fusion-status-detail">
       <p>{detail ?? (task.stage === '完成' ? tr(lang, `本轮任务已结束 · ${verification}`, `This task has finished · ${verification}`) : tr(lang, `本轮任务 · ${verification}`, `This task · ${verification}`))}</p>
       {task.modelControl && task.stage !== '完成' && <FusionRecovery sessionId={sessionId} task={task} />}
+      {task.supervision && <CheckpointButton key={`${task.id}:${task.supervision.briefRevision}:${task.collaboration?.events.at(-1)?.seq}`} sessionId={sessionId} task={task} lang={lang} />}
+      {task.supervision && <FusionNote key={`${task.id}:${task.supervision.orderId}:${task.supervision.briefRevision}`} sessionId={sessionId} task={task} lang={lang} />}
+      {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration, helpers: usage.helpers }} />}
       <dl>
         <dt>Lead</dt><dd>{task.models.lead.model}<small>{task.models.lead.provider}</small></dd>
         <dt>Sidekick</dt><dd>{task.models.worker.model}<small>{task.models.worker.provider}{task.workerId ? tr(lang, ' · 已建立持续会话', ' · persistent session') : tr(lang, ' · 尚未委派', ' · not delegated yet')}</small></dd>
@@ -104,7 +135,7 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
         <small>{context.inputTokens.toLocaleString()} / {context.budget.toLocaleString()} Token · {context.quality === 'exact' ? tr(lang, '精确计数', 'exact') : tr(lang, '估算', 'estimated')}</small>
       </li>)}</ul> : <small>{tr(lang, '尚无上下文检查记录。', 'No context checks yet.')}</small>}
       <h3>{tr(lang, '最近模型请求', 'Recent model requests')}</h3>
-      {task.requests.length ? <ul>{task.requests.map(request => <li key={request.id}>{role(request.role)} · {purpose(request.purpose)} · {outcome(request.outcome)}
+      {task.requests.length ? <ul>{task.requests.map(request => <li key={request.id}>{role(request.role)}{request.helperId && ` / ${request.helperId.slice(-6)}`} · {purpose(request.purpose)} · {outcome(request.outcome)}
         <small>{request.model} · {request.provider} · {request.authority === 'final' ? tr(lang, '用量已定稿', 'usage final') : request.authority === 'provisional' ? tr(lang, '用量暂报', 'usage provisional') : tr(lang, '用量未提供', 'usage not reported')}</small>
       </li>)}</ul> : <small>{tr(lang, '尚未发出模型请求。', 'No model requests yet.')}</small>}
       <h3>{tr(lang, '最近命令与写入', 'Recent commands and writes')}</h3>

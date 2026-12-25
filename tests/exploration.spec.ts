@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { captureExploration } from '../src/host/native-exploration.js'
+import { captureExploration, captureCrossCheck } from '../src/host/native-exploration.js'
 import { snapshotWorkspace } from '../src/host/workspace.js'
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
 import { reduceAll } from '../src/task/reducer.js'
@@ -134,4 +134,21 @@ describe('source-backed exploration evidence', () => {
     expect(report.unresolved.join('\n')).toContain('unrelated.pipe')
     expect(report.snapshot).toBe(snapshot.id)
   })
+})
+
+it('requires independent evidence beyond a true but incomplete controller-only report', () => {
+  const { root, store, work, submitted } = fixture()
+  writeFileSync(join(root, 'status.ts'), `const green = controller.online\nconst fallback = health == null ? green : health.ready\nconst label = i18n.status(fallback)\n`)
+  const base = snapshotWorkspace(root)
+  const report = captureExploration(store, { ...work, baseSnapshot: base.id }, base, base,
+    { ...submitted, summary: 'The controller is online.' }, [{ path: 'status.ts', startLine: 1, endLine: 1 }])
+  const primary = { path: 'status.ts', startLine: 1, endLine: 1 }
+  expect(() => captureCrossCheck(store, TASK, base, report, primary, primary)).toThrow(/outside/)
+  expect(() => captureCrossCheck(store, TASK, base, report, primary, { ...primary, endLine: 3 })).toThrow(/outside/)
+  const result = captureCrossCheck(store, TASK, base, report, primary, { ...primary, startLine: 2, endLine: 3 })
+  expect(result.counterexample.text).toContain('health == null')
+  expect(result.counterexample.text).toContain('i18n.status')
+  expect(result.snapshot).toBe(base.id)
+  writeFileSync(join(root, 'status.ts'), 'modified')
+  expect(() => captureCrossCheck(store, TASK, base, report, primary, { ...primary, startLine: 2, endLine: 3 })).toThrow(/changed/)
 })

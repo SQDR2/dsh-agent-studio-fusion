@@ -8,6 +8,7 @@ import type { NativeAuxiliaryRequests } from './native-auxiliary.js';
 export interface UsageOwner {
     readonly taskId: TaskId;
     readonly role: Role;
+    readonly helperParent?: string;
 }
 /**
  * DSH counters are disjoint; missing provider fields retain unknown applicability.
@@ -22,6 +23,8 @@ export interface NativeUsageRecord {
     schemaVersion: 1;
     taskId: TaskId;
     sessionId: string;
+    /** Present only on scoped helper streams. Role identifies the commissioning role. */
+    helperParent?: string;
     role: Role;
     purpose: 'conversation' | 'compaction' | 'session-title' | 'cache-keepalive';
     /** Effective request envelope; Host compaction markers can retain their pre-routing cap. */

@@ -90,3 +90,23 @@ describe('brief-shape rule scope', () => {
     }
   })
 })
+
+it('distinguishes live consultations from final reports in both role variants', () => {
+  for (const variant of ['model', 'plain'] as const) {
+    expect(LEAD[variant]).toContain('delivery=consultation')
+    expect(LEAD[variant]).toContain('fusion_answer')
+    expect(WORKER[variant]).toContain('fusion_ask_lead')
+    expect(WORKER[variant]).toContain('proposal')
+    expect(WORKER[variant]).toMatch(/independent work|无依赖工作/)
+  }
+})
+
+it('requires the Lead to choose evidence independently, not outsource broad judgment', () => {
+  for (const text of Object.values(LEAD)) {
+    expect(text).toContain('fusion_cross_check')
+    expect(text).toContain('crossCheck')
+    expect(text).toMatch(/counterexample|反例/)
+    expect(text).toMatch(/i18n|国际化/)
+    expect(text).not.toMatch(/fusion_explore when the survey is broad|范围广就用 fusion_explore/)
+  }
+})

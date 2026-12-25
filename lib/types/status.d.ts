@@ -15,8 +15,18 @@ export interface FusionStatus {
         stageEn?: string;
         detailEn?: string | null;
         attention: boolean;
+        pendingPlan?: {
+            id: string;
+            revision: number;
+        };
         verification: VerificationLevel;
         workerId: string | null;
+        collaboration?: CollaborationView;
+        supervision?: {
+            orderId: string;
+            briefRevision: number;
+            queued: boolean;
+        };
         modelControl?: ControlView;
         models: {
             lead: PhysicalRoute;
@@ -54,6 +64,8 @@ export interface FusionStatus {
             upstreamHttpCalls: null;
             /** Where the tokens went: the point of Fusion is that most land on the cheaper Worker. */
             byRole: Record<Role, RoleUsage>;
+            /** Separate from byRole; already included once in the overall total. */
+            helpers?: Record<string, RoleUsage>;
         };
         /** Checks frozen on the current work order; 0 means the Lead review was the only verification. */
         automatedChecks: number | null;
@@ -69,6 +81,7 @@ export interface FusionStatus {
         requests: {
             id: string;
             role: Role;
+            helperId?: string;
             purpose: string;
             provider: string;
             model: string;
@@ -142,4 +155,47 @@ export interface TaskCost {
     unpricedModels: readonly string[];
     /** When the seeded rates were last checked. */
     checked: string;
+}
+export interface CollaborationView {
+    nextBefore: number | null;
+    helperCount: number;
+    helpers: {
+        childId: string;
+        role: Role;
+        route: PhysicalRoute;
+        status: string;
+        startedAt: string;
+        endedAt?: string;
+        activations?: number;
+        summary?: string;
+    }[];
+    /** Real task verification level, so "verified" is never inferred from text. */
+    verification?: VerificationLevel;
+    /** Task reached a terminal phase; the live overlay collapses to history. */
+    terminal?: boolean;
+    events: {
+        seq: number;
+        kind: string;
+        at: string;
+        text: string;
+        replyTo?: number;
+        target?: string;
+        verdict?: string;
+        snapshot?: string;
+        evidence?: string;
+        files?: number;
+        path?: string;
+        /** Sanitized counterpart on either side of a real replyTo link, including across pages. */
+        paired?: {
+            seq: number;
+            kind: string;
+            at: string;
+            text: string;
+            verdict?: string;
+        };
+        /** Count of consecutive "continue" reviews collapsed into this row. */
+        passes?: number;
+        /** A redirect followed by real change evidence (later changed checkpoint or review). */
+        modified?: boolean;
+    }[];
 }

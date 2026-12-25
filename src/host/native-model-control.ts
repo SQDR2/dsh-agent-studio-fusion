@@ -5,13 +5,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { PhysicalRoute, Role } from '../contracts.js'
+import { TaskId, type PhysicalRoute, type Role } from '../contracts.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import { BindingRepository, type SessionBinding } from './bindings.js'
 import { adaptiveWorkflow, enforcedWorkflow } from './native-workflow.js'
 import { isShellTool } from './shell.js'
 import { unsettledContinuationError, TRANSIENT_WORKER_WAIT_CODES } from './worker-terminal.js'
 import { FUSION_SOURCE_KIND } from '../message-source.js'
+import { isRecoveryMessage } from './native-plan.js'
 
 const LEAD_RECOVERABLE = ['WORKFLOW_INCOMPLETE', 'NO_PROGRESS', 'UNKNOWN', ...TRANSIENT_WORKER_WAIT_CODES]
 const LEAD_RECOVERIES = 2
@@ -34,31 +35,161 @@ export function hardWait(code: string): boolean {
   return HARD_WAIT.test(code)
 }
 
+export interface FailureDetail {
+  code: string
+  /** Sanitized provider code before normalization, kept for diagnosis. */
+  originalCode?: string
+  /** HTTP status parsed from the failure or its wrapper text. */
+  status?: number
+}
+
+const SAFE_CODE = /^[A-Z0-9_]{1,40}$/
+/** Explicit HTTP wording anywhere in the wrapper (`HTTP 408`, `http status 502`). */
+const INLINE_HTTP_STATUS = /\bhttp(?:\s+status)?\s*(\d{3})\b/i
+/** A provider wrapper that names the status in parentheses: `request failed (408)`. */
+const WRAPPED_STATUS = /\b(?:failed|status|error)\s*\((\d{3})\)/i
+/** A bare leading status is only trusted when its wrapper text names a timeout. */
+const LEADING_TIMEOUT_STATUS = /^(?:error:\s*)?(\d{3})\s*[:\-–—]\s*(?:timed?\s+out|timeout)\b/i
+
+/** Statuses a provider wrapper may flatten into a generic code. */
+function statusCode(status: number, text: string): string | undefined {
+  if (status === 408) return 'TIMEOUT'
+  if (status === 504) return 'TIMEOUT'
+  if (status === 429) return 'RATE_LIMIT'
+  if (status === 502 || status === 503) return 'SERVER'
+  if (status === 400 || status === 413) return 'INVALID_REQUEST'
+  // A bare status without wrapper text is only trusted for explicit HTTP wording.
+  return /\bhttp\b/i.test(text) ? `HTTP_${status}` : undefined
+}
+
+/**
+ * Normalize transport/provider wrappers that hide an HTTP failure behind another
+ * code (the incident's `408: Timed out reading request body` arrived as
+ * INVALID_REQUEST). Only a real HTTP status or explicit timeout wording matches;
+ * incidental digits such as `request parameter 408` never do.
+ * @param failure - Provider failure with its optional status and wrapper message.
+ * @returns The normalized code plus the sanitized original code and HTTP status.
+ */
+export function normalizeFailure(failure: { code?: string; message?: string; status?: number }): FailureDetail {
+  const code = failure.code ?? 'UNKNOWN'
+  const originalCode = SAFE_CODE.test(code) ? code : undefined
+  const message = failure.message ?? ''
+  const match = INLINE_HTTP_STATUS.exec(message) ?? WRAPPED_STATUS.exec(message) ?? LEADING_TIMEOUT_STATUS.exec(message.trim())
+  const status = failure.status ?? (match ? Number(match[1]) : undefined)
+  const keep = (next: string): FailureDetail => ({
+    code: next,
+    ...(originalCode && originalCode !== next ? { originalCode } : {}),
+    ...(status !== undefined ? { status } : {}),
+  })
+  if (hardWait(code)) return keep(code)
+  if (status !== undefined) {
+    const wrapped = statusCode(status, message)
+    if (wrapped) return keep(wrapped)
+  }
+  // A statusless INVALID_REQUEST keeps its real code: incidental timeout wording
+  // in an argument error must not turn it into a retryable TIMEOUT.
+  return { code, ...(originalCode && originalCode !== code ? { originalCode } : {}), ...(status !== undefined ? { status } : {}) }
+}
+
+/** Normalized failure code only; see `normalizeFailure` for the retained original code/status. */
+export function normalizeFailureCode(failure: { code?: string; message?: string; status?: number }): string {
+  return normalizeFailure(failure).code
+}
+
 /**
  * The waits left after the user explicitly continues this task.
  *
- * Only the Lead is lifted: the user speaks to the Lead, while a paused
- * Sidekick stays behind the bounded `leadRecover` path so a delegation cannot
- * silently retry a failing model. Another task's wait is never touched.
+ * Only recoverable waits for this task are lifted; hard stops, provider retry
+ * windows and waits belonging to another task remain untouched. A paused
+ * Sidekick still stays behind the bounded `leadRecover` path.
  * @param waits - Durable per-role waits of the current control record.
  * @param taskId - The task the user is continuing.
  * @returns The next waits, or undefined when nothing is clearable.
  */
-export function userContinuationWaits(waits: ModelControl['waits'], taskId: string): ModelControl['waits'] | undefined {
+export function userContinuationWaits(waits: ModelControl['waits'], taskId: string, now = Date.now()): ModelControl['waits'] | undefined {
   const lead = waits.lead
-  if (lead?.taskId !== taskId || hardWait(lead.code)) return undefined
+  if (lead?.taskId !== taskId || hardWait(lead.code) || beforeRetry(lead, now)) return undefined
   const { lead: _lifted, ...rest } = waits
   return rest
 }
 
 /**
- * Whether an inbox message is an explicit human continuation rather than an
- * automatic wake. An empty message carries no instruction, so it can only mean
- * "continue"; every synthetic wake (a Sidekick settlement, a goal round) has
- * content.
+ * The waits left after an explicit recovery message on this task.
+ *
+ * Both roles' recoverable waits for the current task are lifted; hard stops,
+ * provider retry windows, non-recoverable codes and other tasks' waits stay.
+ * @param waits - Durable per-role waits of the current control record.
+ * @param taskId - The task the user is recovering.
+ * @param now - Clock for provider retry windows.
+ * @returns The next waits, or undefined when nothing is clearable.
  */
-export function explicitContinuation(message: { source?: { kind?: string }; content?: readonly unknown[] }): boolean {
-  return message.source === undefined || message.source.kind === 'user' || (message.content?.length ?? 0) === 0
+export function recoveryContinuationWaits(waits: ModelControl['waits'], taskId: string, now = Date.now()): ModelControl['waits'] | undefined {
+  let changed = false
+  const next: ModelControl['waits'] = {}
+  for (const [role, wait] of Object.entries(waits) as [Role, ModelControl['waits'][Role]][]) {
+    if (!wait) continue
+    const lift = wait.taskId === taskId && !hardWait(wait.code) && !beforeRetry(wait, now)
+      && (role === 'lead' || LEAD_RECOVERABLE.includes(wait.code))
+    if (lift) { changed = true; continue }
+    next[role] = wait
+  }
+  return changed ? next : undefined
+}
+
+/**
+ * Whether an inbox message is an explicit human continuation rather than an
+ * automatic wake. A real user source or a local continue control counts; a
+ * message without a source counts only when it carries nonempty text (legacy
+ * native messages), and an empty or synthetic source is never human.
+ */
+export function explicitContinuation(message: { source?: { kind?: string }; content?: readonly { type?: string; text?: string }[] }): boolean {
+  if (message.source === undefined) return (message.content ?? []).some(block => block.type === 'text' && Boolean(block.text?.trim()))
+  return message.source.kind === 'user' || buttonContinuation(message)
+}
+
+/** Where a continuation intent came from: a local button, plain chat text, or a native notice. */
+export type ContinuationKind = 'button' | 'chat'
+
+/** Whether a message is a Fusion control continuation (button) rather than chat text. */
+function buttonContinuation(message: { source?: { kind?: string } }): boolean {
+  return message.source?.kind === 'composer-plus-continue' || message.source?.kind === 'plugin:composer-plus-continue'
+}
+
+/**
+ * Whether a human message is a pure recovery intent: an explicit button or an
+ * empty message, or plain text that asks to continue without changing scope.
+ * Scope changes ("继续，但改成 28px"), attachments and other human instructions
+ * are ordinary input and never clear a Worker wait.
+ */
+export function recoveryIntent(message: { source?: { kind?: string }; content?: readonly { type?: string; text?: string }[] }): ContinuationKind | undefined {
+  if (!explicitContinuation(message)) return undefined
+  const blocks = message.content ?? []
+  // An attachment makes the message ordinary input even from the continue control.
+  if (blocks.some(block => block.type !== 'text')) return undefined
+  if (buttonContinuation(message) || !blocks.length) return 'button'
+  return isRecoveryMessage(message) ? 'chat' : undefined
+}
+
+/** Durable marker that one delivered intent already consumed a resume. */
+export const resumeConsumed = (store: SqliteFusionStore, taskId: string, operationId: string): boolean =>
+  Boolean(store.readDocument(`workflow-worker-resume:${taskId}:${operationId}`))
+
+/** Consume the durable one-shot marker for a delivered intent; false when already consumed. */
+export function consumeResume(store: SqliteFusionStore, taskId: string, operationId: string, causeId: string, childId?: string): boolean {
+  if (resumeConsumed(store, taskId, operationId)) return false
+  store.writeDocument(`workflow-worker-resume:${taskId}:${operationId}`, 0, { schemaVersion: 1, operationId,
+    ...(childId ? { childId } : {}), causeId, at: new Date().toISOString() })
+  return true
+}
+/** Highest seq of a pause or stop request, so a schedule cannot outlive a later pause. */
+function pauseSeq(store: SqliteFusionStore, taskId: string): number {
+  return store.events(TaskId(taskId)).reduce((max, event) => event.type === 'task/paused' || event.type === 'task/stop-requested'
+    ? Math.max(max, event.seq) : max, 0)
+}
+
+/** A continuation whose delivery outcome is not yet confirmed is a barrier for every entry point. */
+export function pendingDelivery(view: { operation?: ModelControl['operation'] } | undefined): boolean {
+  return Boolean(view?.operation && ['prepared', 'dispatching'].includes(view.operation.state))
 }
 
 export interface ModelControl {
@@ -70,9 +201,17 @@ export interface ModelControl {
   /** Lead-cleared recoverable Worker waits for the current task (bounded). */
   leadRecoveries?: { taskId: string; count: number }
   routes: Record<Role, PhysicalRoute>
-  waits: Partial<Record<Role, { taskId: string; code: string; at: string; retryNotBefore?: string; quotaResetAt: null }>>
-  operation?: { id: string; taskId: string; state: 'prepared' | 'dispatching' | 'delivered' | 'failed'; message?: UserMessage; error?: string }
-  schedule?: { id: string; taskId: string; epoch: number; dueAt: string; userSeq: number; state: 'scheduled' | 'cancelled' | 'fired' | 'failed'; reason?: string }
+  waits: Partial<Record<Role, { taskId: string; code: string; at: string; retryNotBefore?: string; quotaResetAt: null;
+    /** Sanitized provider code before normalization, for diagnosis. */
+    originalCode?: string
+    /** HTTP status parsed from the failure or its wrapper text. */
+    status?: number }>>
+  operation?: { id: string; taskId: string; state: 'prepared' | 'dispatching' | 'delivered' | 'failed'; message?: UserMessage; error?: string
+    /** Child the delivered intent was bound to, so a stale intent cannot resume a different child. */
+    childId?: string }
+  schedule?: { id: string; taskId: string; epoch: number; dueAt: string; userSeq: number; state: 'scheduled' | 'cancelled' | 'fired' | 'failed'; reason?: string
+    /** Control mode and pause/stop epoch when the user created the schedule. */
+    mode?: string; pauseSeq?: number }
 }
 export interface ControlView extends ModelControl { revision: number }
 export function readModelControl(store: SqliteFusionStore, binding: SessionBinding): ControlView | undefined {
@@ -110,36 +249,69 @@ export class NativeModelControl {
     this.#dispose.push(ctx.on('agent/request-error', async (payload, next) => {
       const owner = callbacks.owner(payload.agent)
       if (owner?.binding.profile.interactionMode !== 'model-like') return next()
-      const quota = ['QUOTA', 'QUOTA_EXHAUSTED', 'INSUFFICIENT_QUOTA', 'USAGE_LIMIT_REACHED'].includes(payload.failure.code)
+      const normalized = normalizeFailure(payload.failure)
+      const failure = normalized.code === payload.failure.code ? payload.failure : { ...payload.failure, code: normalized.code }
+      const quota = ['QUOTA', 'QUOTA_EXHAUSTED', 'INSUFFICIENT_QUOTA', 'USAGE_LIMIT_REACHED'].includes(normalized.code)
       if (!quota) {
         const action = await next()
-        if (!action && !payload.signal.aborted) this.failure(owner.binding, owner.role, payload.failure)
+        if (!action && !payload.signal.aborted) this.failure(owner.binding, owner.role, failure, normalized)
         return action
       }
-      this.failure(owner.binding, owner.role, payload.failure)
+      this.failure(owner.binding, owner.role, failure, normalized)
       payload.agent.cancel({ kind: 'hook', reason: 'Fusion provider quota requires local continuation' }, { keepInbox: true })
       return undefined
     }, { prepend: true }))
     this.#dispose.push(ctx.on('session/event', (session, event) => {
-      const user = event.type === 'user/message' ? explicitContinuation(event.data)
-        : event.type === 'agent/inbox/spliced' && event.data.inserted.some(explicitContinuation)
-      if (!user) return
+      const messages = event.type === 'user/message' ? [event.data]
+        : event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+      const humans = messages.filter(explicitContinuation)
+      if (!humans.length) return
       const binding = this.#bindings.read(session.id)?.binding
       if (!binding?.selected || binding.profile.interactionMode !== 'model-like') return
       let view = readModelControl(store, binding)!
+      // Any new human message, not only a continuation, supersedes a schedule.
       if (view.schedule?.state === 'scheduled' && event.seq > view.schedule.userSeq) this.cancel(binding, bi('新的用户消息已取消定时继续', 'A new user message cancelled the scheduled continuation'))
       view = readModelControl(store, binding)!
-      if (adaptiveWorkflow(binding) && Object.values(view.waits).some(wait => wait?.taskId === binding.taskId
-        && ['NO_PROGRESS', 'WORKFLOW_INCOMPLETE'].includes(wait.code))) {
-        this.write({ ...view, recoveryEpoch: (view.recoveryEpoch ?? 0) + 1,
-          waits: Object.fromEntries(Object.entries(view.waits).filter(([, wait]) => wait?.taskId !== binding.taskId
-            || !['NO_PROGRESS', 'WORKFLOW_INCOMPLETE'].includes(wait.code))) })
+      // A delivery whose outcome is still unconfirmed is a barrier: never clear a
+      // wait, record a new intent, or let an ordinary message bypass the check.
+      if (this.#locks.has(session.id) || pendingDelivery(view)) return
+      const { taskId } = binding, worker = view.waits.worker
+      // Approval, recovery, budget, stop and unsettled effects gate every intent;
+      // an ordinary message never bypasses them or clears a Worker wait.
+      if (!this.admission(binding, view, taskId, { explicit: true }).ok) return
+      const kinds = humans.map(message => recoveryIntent(message))
+      const retry = kinds.every(kind => kind !== undefined)
+      // A hard Lead wait (quota/credential) blocks the whole task: a chat message
+      // must not record a Worker retry intent or lift anything until the Lead's
+      // account is fixed or the route changes.
+      const leadHard = view.waits.lead?.taskId === taskId && hardWait(view.waits.lead.code)
+      if (leadHard) return
+      // The Lead's provider retry window also blocks a chat retry; only the
+      // explicit continue button (runContinue with a route change) may bypass it.
+      const leadRetry = view.waits.lead?.taskId === taskId && beforeRetry(view.waits.lead)
+      if (leadRetry) return
+      // A plain chat retry records the already-delivered human message as the one
+      // continuation intent, instead of sending a synthetic second turn. A button
+      // intent has no chat message, so it stays behind `runContinue`'s single
+      // delivery. Duplicate or parallel intents reuse the same recorded id.
+      if (retry && adaptiveWorkflow(binding) && worker?.taskId === taskId && LEAD_RECOVERABLE.includes(worker.code)) {
+        const state = store.load(taskId)
+        if (state?.control.mode === 'running' && state.acceptedChild && !state.lease && state.phase === 'WORKER_RUNNING') {
+          // Both a native continue button and chat text are already in the inbox;
+          // record that message as the one delivered intent, never a synthetic second turn.
+          const id = `chat:${humans[0]!.id}`
+          if (view.operation?.id === id) return
+          this.write({ ...view, waits: recoveryContinuationWaits(view.waits, taskId) ?? {},
+            recoveryEpoch: (view.recoveryEpoch ?? 0) + 1,
+            operation: { id, taskId, state: 'delivered', childId: state.acceptedChild } })
+          this.resetProgress(taskId)
+          return
+        }
       }
-      // A user message is the local continuation control: it lifts the Lead's
-      // model-error pause so the same conversation continues instead of every
-      // later turn being rejected as `blocked`. Quota and credential stops stay.
-      view = readModelControl(store, binding)!
-      const lifted = userContinuationWaits(view.waits, binding.taskId)
+      // A chat message only lifts this task's recoverable Lead wait; the Worker wait
+      // is never cleared here unless the delivered intent above was recorded. A hard
+      // Lead wait (quota/credential) stays put: only a route change clears it.
+      const lifted = userContinuationWaits(view.waits, taskId)
       if (lifted) this.write({ ...view, waits: lifted, recoveryEpoch: (view.recoveryEpoch ?? 0) + 1 })
     }))
     this.#dispose.push(ctx.on('tools/result', (exec, result) => {
@@ -184,6 +356,11 @@ export class NativeModelControl {
     const view = readModelControl(this.store, binding)
     const wait = view?.waits[role]
     if (!view || !wait || wait.taskId !== binding.taskId || !LEAD_RECOVERABLE.includes(wait.code)) return false
+    // An unconfirmed delivery is a barrier: the Lead must reconcile it before clearing anything.
+    if (pendingDelivery(view)) return false
+    // The same safety gates as every other intent: never clear a wait while an effect,
+    // an inspection, or an approval still holds the task.
+    if (!this.callbacks.settled(binding)) return false
     // A provider retry hint is respected: recovering before it would spend the bound and retry too early.
     if (beforeRetry(wait)) return false
     const used = view.leadRecoveries?.taskId === binding.taskId ? view.leadRecoveries.count : 0
@@ -200,7 +377,7 @@ export class NativeModelControl {
   }
   blocked(binding: SessionBinding, role: Role): string | undefined {
     const view = readModelControl(this.store, binding)
-    if (view?.operation && ['prepared', 'dispatching'].includes(view.operation.state)) return 'Fusion continuation is pending local delivery confirmation'
+    if (pendingDelivery(view)) return 'Fusion continuation is pending local delivery confirmation'
     return view?.waits[role]?.taskId === binding.taskId ? `${role} is paused (${view.waits[role]!.code}); use local Fusion controls to continue` : undefined
   }
   reconcileDelivery(agent: Agent, binding: SessionBinding, evidenceId: string) {
@@ -211,11 +388,13 @@ export class NativeModelControl {
     this.write({ ...view, operation: { ...operation, state: delivered ? 'delivered' : 'failed',
       error: `Delivery inspected; evidence ${evidenceId}. No automatic replay.` } })
   }
-  failure(binding: SessionBinding, role: Role, failure: LlmFailure) {
+  failure(binding: SessionBinding, role: Role, failure: LlmFailure, detail: FailureDetail = normalizeFailure(failure)) {
     const view = readModelControl(this.store, binding)!
     const ms = failure.providerRetryAfterMs
-    this.write({ ...view, waits: { ...view.waits, [role]: { taskId: binding.taskId, code: failure.code,
+    this.write({ ...view, waits: { ...view.waits, [role]: { taskId: binding.taskId, code: detail.code,
       at: new Date().toISOString(), quotaResetAt: null,
+      ...(detail.originalCode ? { originalCode: detail.originalCode } : {}),
+      ...(detail.status !== undefined ? { status: detail.status } : {}),
       ...(ms !== undefined && Number.isFinite(ms) && ms >= 0 && ms < 8.64e15 - Date.now()
         ? { retryNotBefore: new Date(Date.now() + ms).toISOString() } : {}) } },
       ...(view.schedule ? { schedule: { ...view.schedule, state: 'cancelled', reason: bi('模型仍不可用；不会重复自动请求', 'The model is still unavailable; no further automatic request') } } : {}) })
@@ -252,7 +431,8 @@ export class NativeModelControl {
       throw new Error(bi('该时间早于服务商建议的重试时间', 'That time is earlier than the provider retry hint'))
     }
     this.write({ ...view, schedule: { id: randomUUID(), taskId, epoch: view.epoch, dueAt: new Date(time).toISOString(),
-      userSeq: this.userSeq(agent), state: 'scheduled' } })
+      userSeq: this.userSeq(agent), state: 'scheduled', mode: this.store.load(TaskId(taskId))?.control.mode,
+      pauseSeq: pauseSeq(this.store, taskId) } })
     this.arm(binding)
   }
   continue(sessionId: string, taskId: string, revision: number, change?: { role: Role; route: PhysicalRoute }, scheduledId?: string): Promise<void> {
@@ -262,6 +442,44 @@ export class NativeModelControl {
     void pending.finally(() => this.#pending.delete(pending)).catch(() => undefined)
     return pending
   }
+  /**
+   * Shared admission for the button, switch-role, schedule and auto paths.
+   * `explicit` intents (a local button, switch-role, chat) may clear a hard or
+   * backing-off wait for this task and start from a paused task; `auto` intents
+   * (scheduled fire) must find the task still running, no hard stop and no
+   * active provider retry window. Returns the reason a new intent cannot be
+   * admitted, or ok when the caller may prepare one.
+   */
+  admission(binding: SessionBinding, view: ControlView, taskId: string, opts: { explicit: boolean; change?: { role: Role }; now?: number }):
+    { ok: false; reason: string } | { ok: true } {
+    if (pendingDelivery(view)) return { ok: false, reason: bi('上次继续操作的投递结果未知；请检查会话，不会自动重复发送', 'Delivery of the last continuation is unknown; check the conversation. Nothing is resent automatically') }
+    const now = opts.now ?? Date.now()
+    for (const [role, wait] of Object.entries(view.waits) as [Role, ModelControl['waits'][Role]][]) {
+      if (!wait || wait.taskId !== taskId) continue
+      // Only an explicit local intent may clear a hard stop; a quota or credential
+      // limit is never resumed automatically.
+      if (hardWait(wait.code)) {
+        if (!opts.explicit) return { ok: false, reason: bi('额度或凭据限制不会自动恢复', 'A quota or credential stop is not resumed automatically') }
+        continue
+      }
+      // A transient wait keeps its provider retry window even for a local retry: only a
+      // route change for that same role starts over with a different account.
+      if (beforeRetry(wait, now) && opts.change?.role !== role) return { ok: false, reason: bi('服务商建议的重试时间尚未到达', 'The provider retry time has not arrived yet') }
+    }
+    const state = this.store.load(binding.taskId)
+    // A task record may not exist yet (a bare control fixture); then only the waits gate.
+    if (state) {
+      if (state.control.mode === 'completed' || state.control.mode === 'cancelled') return { ok: false, reason: bi('任务已结束', 'The task has ended') }
+      if (state.control.mode === 'stop-requested') return { ok: false, reason: bi('用户已请求停止该任务', 'The user requested that this task stop') }
+      if (state.control.recovering || state.control.outcomeUnknown) return { ok: false, reason: bi('中断的操作尚未核对，请先使用 /fusion recover', 'Interrupted operations are not inspected; use /fusion recover first') }
+      if (state.control.pendingApprovalIds.length) return { ok: false, reason: bi('还有待处理的原生审批，继续不会代替批准', 'A native approval is pending; continuing does not approve it') }
+      if (state.control.budgetBlocked) return { ok: false, reason: bi('预算已阻止继续', 'The budget blocks continuing') }
+      if (!opts.explicit && state.control.mode !== 'running') return { ok: false, reason: bi('用户主动暂停或停止了任务，自动继续不会恢复它', 'The user paused or stopped the task; an automatic continuation does not resume it') }
+    }
+    // An explicit local intent may lift a pause; it must still find the writer quiescent.
+    if (!this.callbacks.settled(binding)) return { ok: false, reason: bi('当前操作尚未静止，请先核对结果', 'The current operation has not settled; check its result first') }
+    return { ok: true }
+  }
   private async runContinue(sessionId: string, taskId: string, revision: number, change?: { role: Role; route: PhysicalRoute }, scheduledId?: string) {
     if (this.#locks.has(sessionId)) throw new Error(bi('当前会话正在恢复，请稍候', 'This conversation is recovering; please wait'))
     this.#locks.add(sessionId)
@@ -270,18 +488,31 @@ export class NativeModelControl {
       const agent = await this.callbacks.resolve(sessionId)
       const userSeq = this.userSeq(agent)
       let { view, binding } = this.require(sessionId, taskId, revision)
-      if (view.operation && ['prepared', 'dispatching'].includes(view.operation.state)) {
-        const messageId = view.operation.message?.id
+      if (pendingDelivery(view)) {
+        const messageId = view.operation!.message?.id
         const delivered = messageId && agent.session.snapshotEvents().some(event => event.type === 'agent/inbox/spliced'
           && event.data.inserted.some(message => message.id === messageId))
-        if (delivered) { this.write({ ...view, operation: { ...view.operation, state: 'delivered' } }); return }
+        if (delivered) { this.write({ ...view, operation: { ...view.operation!, state: 'delivered' } }); return }
         throw new Error(bi('上次继续操作的投递结果未知；请检查会话，不会自动重复发送', 'Delivery of the last continuation is unknown; check the conversation. Nothing is resent automatically'))
       }
-      if (scheduledId && (view.schedule?.id !== scheduledId || view.schedule.state !== 'scheduled'
-        || view.schedule.epoch !== view.epoch || view.schedule.userSeq !== userSeq || agent.status !== 'idle'
+      const scheduled = Boolean(scheduledId)
+      const schedule = view.schedule
+      // A schedule is bound to the control mode and pause epoch it was created in:
+      // a task paused or stopped after scheduling never resumes from the timer, while
+      // a running task retrying a quota wait once still does.
+      const scheduledState = this.store.load(TaskId(taskId))
+      const pausedAfterSchedule = Boolean(scheduledState && scheduledState.control.mode !== 'running')
+        || schedule?.mode !== scheduledState?.control.mode || schedule?.pauseSeq !== pauseSeq(this.store, taskId)
+      if (scheduled && (!schedule || schedule.id !== scheduledId || schedule.state !== 'scheduled'
+        || schedule.epoch !== view.epoch || schedule.userSeq !== userSeq || agent.status !== 'idle'
+        || pausedAfterSchedule
         || Object.values(view.waits).some(wait => wait?.taskId === taskId && beforeRetry(wait)))) {
         this.cancel(binding, bi('任务状态已变化，定时继续已取消', 'The task changed; the scheduled continuation was cancelled')); return
       }
+      // Every `runContinue` intent is user-initiated (button, role switch or a user-created schedule);
+      // a schedule already passed its own epoch/retry guards above and may retry a hard wait once.
+      const admitted = this.admission(binding, view, taskId, { explicit: true, change })
+      if (!admitted.ok) throw new Error(admitted.reason)
       // Native pause drains both agents and native effects before committing a route.
       await this.callbacks.pause(agent)
       const current = this.#bindings.read(sessionId)
@@ -291,22 +522,17 @@ export class NativeModelControl {
         const text = unsettledContinuationError(Boolean(change))
         throw new Error(bi(text.zh, text.en))
       }
-      const operation = { id: randomUUID(), taskId, state: 'prepared' as const }
+      const state = this.store.load(binding.taskId)
+      const operation = { id: randomUUID(), taskId, state: 'prepared' as const, ...(state?.acceptedChild ? { childId: state.acceptedChild } : {}) }
       const message = createUserMessage({ content: [{ type: 'text', text: `Continue the existing Fusion task ${taskId} from its saved state. Read fusion_read_state if needed. Preserve accepted constraints and inspect uncertain effects before replay. Local continuation operation: ${operation.id}.` }],
         source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: bi('用户通过 Fusion 控件继续当前任务', 'The user continued the task from the Fusion controls') } })
       view = { ...view, epoch: view.epoch + (change ? 1 : 0), recoveryEpoch: (view.recoveryEpoch ?? 0) + 1,
         routes: change ? { ...view.routes, [change.role]: change.route } : view.routes,
-        waits: change ? Object.fromEntries(Object.entries(view.waits).filter(([role]) => role !== change.role)) : {}, operation: { ...operation, message },
-        ...(view.schedule ? { schedule: { ...view.schedule, state: scheduledId ? 'fired' : 'cancelled' } } : {}) }
+        waits: change ? Object.fromEntries(Object.entries(view.waits).filter(([role]) => role !== change.role)) : {},
+        operation: { ...operation, message },
+        ...(view.schedule ? { schedule: { ...view.schedule, state: scheduled ? 'fired' : 'cancelled' } } : {}) }
       view.revision = this.write(view)
-      for (const id of this.store.listDocumentIds(`progress:${taskId}:`)) {
-        const row = this.store.readDocument(id)!
-        this.store.writeDocument(id, row.revision, { count: 0 })
-      }
-      for (const id of this.store.listDocumentIds(`workflow-progress:${taskId}:`)) {
-        const row = this.store.readDocument(id)!
-        this.store.writeDocument(id, row.revision, { schemaVersion: 1, milestone: '', recent: [] })
-      }
+      this.resetProgress(taskId)
       this.clearTimer(sessionId)
       try {
         await this.callbacks.resume(agent)
@@ -323,6 +549,16 @@ export class NativeModelControl {
         throw error
       }
     } finally { this.#locks.delete(sessionId) }
+  }
+  private resetProgress(taskId: string) {
+    for (const id of this.store.listDocumentIds(`progress:${taskId}:`)) {
+      const row = this.store.readDocument(id)!
+      this.store.writeDocument(id, row.revision, { count: 0 })
+    }
+    for (const id of this.store.listDocumentIds(`workflow-progress:${taskId}:`)) {
+      const row = this.store.readDocument(id)!
+      this.store.writeDocument(id, row.revision, { schemaVersion: 1, milestone: '', recent: [] })
+    }
   }
   private clearTimer(sessionId: string) { clearTimeout(this.#timers.get(sessionId)); this.#timers.delete(sessionId) }
   private arm(binding: SessionBinding) {

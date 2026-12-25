@@ -36,7 +36,7 @@ export declare class NativeWorkerTransport {
     /** Interrupt acceptance is insufficient: wait for the exact native Agent to settle and flush. */
     settle(parent: Agent, childId: string, signal: AbortSignal): Promise<Agent>;
     /** Yield a blocking tool to native user steering without canceling or releasing the Worker. */
-    settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering: true): Promise<Agent | undefined>;
+    settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering: true, watch?: (wake: () => void) => () => void): Promise<Agent | undefined>;
     stop(parent: Agent, childId: string): Promise<Agent>;
     /**
      * Native release owns quiescence, persistence and handle disposal across HMR.

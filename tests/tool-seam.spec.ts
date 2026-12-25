@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   executeSingleTool,
   installNativePresentation,
+  prepareToolSeam,
   rootCallIdOf,
   toolSchemas,
   usesToolExecutors,
@@ -72,10 +73,12 @@ describe('tool seam', () => {
     expect(toolSchemas(legacy.service, {})).toEqual([schema('read')])
   })
 
-  it('selects a narrowed root once per Agent and stacks the ceiling', () => {
+  it('selects a narrowed root once per Agent and stacks the ceiling', async () => {
     const { service, setRoot } = rootTools()
     const agent = {}
     const scope = { tools: service, logger: { warn: vi.fn() } } as unknown as Context
+    // Match plugin startup: registry resolution uses a dynamic import.
+    await prepareToolSeam(scope)
     const dispose = installNativePresentation(agent, scope, () => ['read'], () => true)
     expect(setRoot).toHaveBeenCalledTimes(1)
     // The registry Fusion selects is a full `ToolRegistry`, not an executor shape.

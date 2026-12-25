@@ -10,10 +10,11 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
 
 import { apply, FUSION_PANEL_ID, FusionPanelIcon, inject, name } from '../src/client/index.js'
 import { FusionSettings } from '../src/client/FusionSettings.js'
+import { FusionOverlay } from '../src/client/FusionOverlay.js'
 
 describe('Fusion sidebar entry client registration', () => {
   it('exports valid client plugin metadata', () => {
-    expect(name).toBe('dsh-fusion/client')
+    expect(name).toBe('dsh-agent-studio-fusion/client')
     expect(inject).toContain('slots')
     expect(FUSION_PANEL_ID).toBe('fusion')
   })
@@ -85,6 +86,38 @@ describe('Fusion sidebar entry client registration', () => {
     // Verification 6: absolutely no settings.section entries registered
     const settingsEntry = registeredEntries.find(e => e.slotName === 'settings.section')
     expect(settingsEntry).toBeUndefined()
+  })
+
+  it('declares the conversation header utilities entry for the collaboration overlay when chat is available', async () => {
+    const ctx = new Context()
+    const injectedSlots = new Map<string, Array<() => unknown>>()
+    const registeredEntries: Array<{ slotName: string; options: Record<string, unknown>; component: unknown }> = []
+    ctx.provide('slots', {
+      inject: vi.fn((slotName: string, cb: () => unknown) => {
+        injectedSlots.set(slotName, [...injectedSlots.get(slotName) ?? [], cb])
+        return () => {}
+      }),
+      register: vi.fn((options: Record<string, unknown>, component: unknown) => {
+        registeredEntries.push({ slotName: options.name as string, options, component })
+        return () => {}
+      }),
+    } as never)
+    const store = { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'dsh-fusion', model: 'auto' } }) }
+    const directories = { directoryFor: (sessionId: string) => ({ store, load: async () => { void sessionId } }) }
+    // A real cordis Context only runs `ctx.inject([...])` callbacks for services that exist.
+    ctx.provide('uiConversation', { events: { register: vi.fn(() => () => {}) } } as never)
+    ctx.provide('modelDirectories', directories as never)
+    apply(ctx)
+    // Cordis runs `ctx.inject([...])` callbacks on a microtask after the service exists.
+    await Promise.resolve()
+    const callbacks = injectedSlots.get('conversation.session.header.utilities') ?? []
+    expect(callbacks.length).toBeGreaterThan(0)
+    for (const cb of callbacks) cb()
+    const entry = registeredEntries.find(item => item.slotName === 'conversation.session.header.utilities')
+    expect(entry?.options).toMatchObject({ name: 'conversation.session.header.utilities', id: 'fusion-collaboration-overlay', order: 80 })
+    expect(entry?.component).toBe(FusionOverlay)
+    expect((entry?.options.inject as (sessionId: string) => unknown)('session-1'))
+      .toMatchObject({ sessionId: 'session-1', directory: store })
   })
 
   it('renders an accessible, compact icon for the sidebar row', () => {

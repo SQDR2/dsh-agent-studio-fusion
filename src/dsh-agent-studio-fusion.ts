@@ -1,6 +1,8 @@
 import { bi } from './bilingual.js'
 import { FusionError, TASK_BUSY, TASK_NOT_FOUND } from './errors.js'
 import { DeletionBlocked } from './task/deletion.js'
+import { TaskId } from './contracts.js'
+import { collaborationView } from './host/collaboration-view.js'
 import { backfillHistory, readHistory } from './host/history.js'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -30,6 +32,9 @@ import { profileRoutes } from './profile/compactor.js'
 import { loadModelPromptBundle, loadPromptBundle } from './prompts.js'
 import { SqliteFusionStore } from './task/sqlite-store.js'
 import { BindingRepository, type SessionBinding } from './host/bindings.js'
+import { ImplementationReviews } from './host/implementation-plan.js'
+import { DeferredReviews } from './host/deferred-review.js'
+import { adjustmentPolicy, saveAdjustmentPolicy } from './host/local-adjustment.js'
 import { FusionCoordinator } from './host/coordinator.js'
 import { authorizeConfiguredPair, NativeRequestBudget } from './host/native-budget.js'
 import { installExactRoutes, json, readJson, trustedRequest } from './host/http.js'
@@ -56,6 +61,8 @@ export interface Config {
   authorizationPath?: string
   databasePath?: string
   workerTools?: string[]
+  maxActiveHelpers?: number
+  allowLocalAdjustments?: boolean
   acp?: AcpConfig
   /**
    * The built-in Antigravity (agy CLI) side: the `antigravity` provider route, the
@@ -74,6 +81,8 @@ const defaultWorkerTools = [nativeShellTool, 'read', 'write', 'edit', 'glob', 'g
 // Schemastery otherwise normalizes an omitted array to [], bypassing ?? below.
 // An explicitly empty list must remain empty, so the default belongs in the schema.
 export const Config: z<Config> = z.object({ profilePath: z.string(), authorizationPath: z.string(), databasePath: z.string(),
+  allowLocalAdjustments: z.boolean().default(false),
+  maxActiveHelpers: z.number().min(1).max(16).step(1).default(4),
   workerTools: z.array(z.string()).default(defaultWorkerTools), acp: AcpConfigSchema,
   // AGY resolves its own layers (env > overrides > this block > defaults), so the
   // block is passed through untouched: a strict schema here would reject keys the
@@ -173,7 +182,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (creating) return creating
     creating = (async () => {
       const profile = frozen ?? await primaryProfile()
-      runtime = new FusionCoordinator(ctx, store, { profile, workerTools: config.workerTools ?? defaultWorkerTools,
+      runtime = new FusionCoordinator(ctx, store, { profile, allowLocalAdjustments: config.allowLocalAdjustments, maxActiveHelpers: config.maxActiveHelpers, workerTools: config.workerTools ?? defaultWorkerTools,
         // A Worker dispatched on a configured ACP route runs as an agent process
         // served by the bridge below; every other route is a model provider.
         acpRoutes: () => new Set(agentsOf(config).keys()),
@@ -289,8 +298,29 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (req.method === 'GET') {
         if (url.searchParams.get('view') === 'implementation-plan') {
           const query = url.searchParams
-          return json(res, 200, runtime?.implementationReviews.status(query.get('sessionId') ?? '',
-            query.get('taskId') ?? '', query.get('id') ?? '') ?? { status: 'expired' })
+          const sessionId = query.get('sessionId') ?? '', taskId = query.get('taskId') ?? '', id = query.get('id') ?? ''
+          // Reading a persisted plan must not activate a model or restore an Agent.
+          const reviews = runtime?.implementationReviews ?? new ImplementationReviews(store)
+          const result = reviews.status(sessionId, taskId, id)
+          if (query.get('card') === '1' && result.status === 'pending') {
+            const card = reviews?.card(sessionId, taskId, id)
+            return json(res, 200, card ? { ...result, card } : { status: 'expired' })
+          }
+          return json(res, 200, result)
+        }
+        if (url.searchParams.get('view') === 'collaboration') {
+          const rawId = url.searchParams.get('taskId'), parent = url.searchParams.get('sessionId'), cursor = url.searchParams.get('before')
+          if (!rawId || !parent || (cursor !== null && (!/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(Number(cursor))))) {
+            return json(res, 400, { error: 'Invalid collaboration query' })
+          }
+          const taskId = TaskId(rawId)
+          const result = await store.statusSnapshotAsync(index => {
+            const task = store.load(taskId)
+            if (!task || task.parent !== parent) return null
+            const view = collaborationView(store, taskId, cursor === null ? undefined : Number(cursor))
+            return { taskId, sessionId: parent, view: view ?? null, helpers: index.read(taskId).usage.helpers ?? {} }
+          })
+          return result ? json(res, 200, result) : json(res, 404, { error: 'Task not found' })
         }
         if (url.searchParams.get('view') === 'history') return json(res, 200, readHistory(store, url.searchParams.get('cursor') ?? ''))
         if (url.searchParams.get('view') === 'activity') return json(res, 200, await readHistoricalFusionActivity(ctx, store,
@@ -343,6 +373,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             // The first combo is what the single-pair page and older tabs read.
             pair: pairs[0]?.pair ?? null, authorized: pairs.length > 0 && !blocked,
             ...(blocked?.reason ? { reason: blocked.reason } : {}),
+            localAdjustments: adjustmentPolicy(store, config.allowLocalAdjustments),
             managedAuthorization: Boolean(config.authorizationPath),
             policy: state.profiles.values().next().value?.profile.interactionMode ?? 'model-like' })
         }
@@ -383,11 +414,43 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
       const body = await readJson(req)
+      if (body.action === 'request-checkpoint' || body.action === 'direct-note') {
+        if (!req.headers.origin || req.headers['sec-fetch-site'] !== 'same-origin' || ctx.agents.currentInitiator()) {
+          return json(res, 403, { error: 'forbidden' })
+        }
+        if (typeof body.sessionId !== 'string' || typeof body.taskId !== 'string' || typeof body.orderId !== 'string'
+          || !Number.isSafeInteger(body.briefRevision)) return json(res, 400, { error: 'Invalid checkpoint request' })
+        if (body.action === 'direct-note') {
+          if (typeof body.target !== 'string' || typeof body.text !== 'string' || typeof body.requestId !== 'string') return json(res, 400, { error: 'Invalid feedback' })
+          const status = runtime?.directNote(body.sessionId, body.taskId, body.orderId, Number(body.briefRevision), body.target, body.text, body.requestId) ?? 'unavailable'
+          return json(res, status === 'queued' ? 200 : status === 'invalid' ? 400 : 409, { status })
+        }
+        const status = runtime?.requestCheckpoint(body.sessionId, body.taskId, body.orderId, Number(body.briefRevision)) ?? 'unavailable'
+        return json(res, status === 'queued' || status === 'merged' ? 200 : 409, { status })
+      }
       if (body.action === 'implementation-plan') {
         // Require same-origin browser metadata in addition to trustedRequest.
         // Reject agent-initiated calls independently of the permission preset.
         if (!req.headers.origin || req.headers['sec-fetch-site'] !== 'same-origin' || ctx.agents.currentInitiator()) {
           return json(res, 403, { error: 'forbidden' })
+        }
+        if (typeof body.sessionId !== 'string' || typeof body.taskId !== 'string' || typeof body.id !== 'string') {
+          return json(res, 400, { error: 'Invalid plan identity' })
+        }
+        const pending = new DeferredReviews(store).current(body.taskId, body.sessionId)?.record
+        if (pending?.card.id === body.id && pending.status === 'pending') {
+          const saved = bindings.read(body.sessionId)?.binding
+          if (!saved?.selected || saved.taskId !== body.taskId || pending.card.digest !== body.digest
+            || pending.card.revision !== body.revision || pending.expiresAt <= Date.now()) return json(res, 200, { status: 'expired' })
+          const controller = await getRuntime({ profile: saved.profile, prompts: saved.prompts })
+          if (!ctx.agents.get(SessionId(body.sessionId))) {
+            const sessions = ctx.get('sessionController') as { resolveAgent(id: unknown): Promise<{ agent?: Agent }> } | undefined
+            const restored = await sessions?.resolveAgent(SessionId(body.sessionId))
+            if (!restored?.agent || restored.agent.id !== body.sessionId || restored.agent !== ctx.agents.get(SessionId(body.sessionId))) {
+              return json(res, 409, { error: 'Open the original Fusion session before deciding this plan' })
+            }
+          }
+          return json(res, 200, controller.implementationReviews.decide(body))
         }
         return json(res, 200, runtime?.implementationReviews.decide(body) ?? { status: 'expired' })
       }
@@ -417,6 +480,16 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           await controller.modelControl.continue(body.sessionId, body.taskId, Number(body.revision), change)
         }
         return json(res, 200, { ok: true })
+      }
+      if (body.action === 'local-adjustments') {
+        if (!req.headers.origin || req.headers['sec-fetch-site'] !== 'same-origin' || ctx.agents.currentInitiator()) {
+          return json(res, 403, { error: 'forbidden' })
+        }
+        if (typeof body.enabled !== 'boolean' || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) {
+          return json(res, 400, { error: 'Invalid adjustment policy' })
+        }
+        const saved = saveAdjustmentPolicy(store, Number(body.revision), body.enabled)
+        return saved ? json(res, 200, saved) : json(res, 409, { error: 'Adjustment policy changed. Reload settings.' })
       }
       if (body.action === 'cache-setting') {
         if (typeof body.provider !== 'string' || typeof body.model !== 'string' || !body.provider || !body.model) throw new Error(bi('请选择模型', 'Choose a model'))

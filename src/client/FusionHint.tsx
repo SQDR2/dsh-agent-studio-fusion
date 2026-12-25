@@ -3,7 +3,6 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { onSettingsChanged } from './settings-events.js'
-import { FusionStatus } from './FusionStatus.js'
 import { FUSION_API_PATH, isFusionSelection } from '../identity.js'
 
 export interface FusionHintProps { sessionId: string; directory: ObservableSnapshot<ModelDirectoryState>; load(): void }
@@ -38,9 +37,6 @@ export function FusionHint({ sessionId, directory, load }: FusionHintProps) {
     const off = onSettingsChanged(refresh)
     return () => { active = false; abort.abort(); off() }
   }, [fusion, lang, selected?.model])
-  if (!fusion) return <FusionStatus sessionId={sessionId} attentionOnly />
-  return <>
-    {message && <p role="status" style={{ margin: '8px 12px', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px' }}>{message}</p>}
-    <FusionStatus sessionId={sessionId} attentionOnly />
-  </>
+  if (!fusion) return null
+  return message ? <p role="status" style={{ margin: '8px 12px', color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px' }}>{message}</p> : null
 }

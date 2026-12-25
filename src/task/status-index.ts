@@ -106,7 +106,8 @@ export class StatusIndex {
         if (kind === 'usage') {
           const value = row as NativeUsageRecord, projection = projectLedger(restoreLedger(value.ledger))
           counts.calls = 1
-          counts.workerConversations = Number(value.role === 'worker' && (value.purpose === undefined || value.purpose === 'conversation'))
+          if (value.helperParent) role = `helper:${value.sessionId}`
+          counts.workerConversations = Number(!value.helperParent && value.role === 'worker' && (value.purpose === undefined || value.purpose === 'conversation'))
           counts[projection.authority === 'final' ? 'finalCalls' : projection.authority === 'provisional' ? 'provisionalCalls' : 'unreportedCalls'] = 1
           counts.compactionCalls = Number(value.purpose === 'compaction'); counts.keepaliveCalls = Number(value.purpose === 'cache-keepalive')
           for (const [field, count] of [['input', projection.bill?.uncachedInput], ['cacheRead', projection.bill?.cacheRead], ['output', projection.bill?.output]] as const) {
@@ -115,7 +116,7 @@ export class StatusIndex {
           stamp = value.startedAt; session = value.sessionId
           active = Number(value.purpose === 'conversation' && value.endedAt === null)
           if (!active) session = ''
-          preview = { role: value.role, purpose: value.purpose, provider: value.ledger.key.provider, model: value.ledger.key.model,
+          preview = { role: value.role, ...(value.helperParent ? { helperId: value.sessionId } : {}), purpose: value.purpose, provider: value.ledger.key.provider, model: value.ledger.key.model,
             outcome: value.outcome, authority: projection.authority }
         } else if (kind === 'native-effect') {
           stamp = row.startedAt; counts.unsettled = Number(row.state === 'dispatch-started' || row.state === 'outcome-unknown')
@@ -191,9 +192,11 @@ export class StatusIndex {
   read(task: string): Pick<TaskStatus, 'usage' | 'requests' | 'tools' | 'contexts' | 'unsettledTools'> & { checking: boolean } {
     this.#ready(task)
     this.#validate(task)
+    const helpers = new Map<string, Totals>()
     const total = empty(), roles = { lead: empty(), worker: empty() }
     for (const row of this.#sql('SELECT * FROM fusion_status_totals_v1 WHERE task=?').all(task)) {
       for (const key of metrics) total[key] += Number(row[key])
+      if (typeof row.role === 'string' && row.role.startsWith('helper:') && Number(row.calls)) helpers.set(row.role.slice(7), row as Totals)
       if (row.role === 'lead' || row.role === 'worker') roles[row.role] = row as Totals
     }
     const own = (value: Totals): RoleUsage => ({ calls: value.calls,
@@ -204,6 +207,7 @@ export class StatusIndex {
       .all(task, kind, limit).map(row => ({ ...JSON.parse(String(row.preview)), id: String(row.id), startedAt: String(row.stamp) }))
     return { usage: { ...own(total), finalCalls: total.finalCalls, provisionalCalls: total.provisionalCalls,
       unreportedCalls: total.unreportedCalls, compactionCalls: total.compactionCalls, keepaliveCalls: total.keepaliveCalls,
+      ...(helpers.size ? { helpers: Object.fromEntries([...helpers].map(([id, totals]) => [id, own(totals)])) } : {}),
       actualBilledUsd: null, upstreamHttpCalls: null, byRole: { lead: own(roles.lead), worker: own(roles.worker) } },
       requests: recent('usage', 12), tools: recent('native-effect', 8),
       contexts: (['lead', 'worker'] as const).flatMap(role => {

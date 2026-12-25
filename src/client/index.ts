@@ -9,6 +9,7 @@ import { FusionSettings } from './FusionSettings.js'
 import { FusionPanelIcon } from './FusionPanelIcon.js'
 import { FusionPlanCard, planDefinition } from './FusionPlanCard.js'
 import { FusionHint } from './FusionHint.js'
+import { FusionOverlay } from './FusionOverlay.js'
 import { FusionPermission } from './FusionPermission.js'
 import { FusionTool, fusionControlTools } from './FusionTool.js'
 import { AGY_TOOL_VIEWS, installAgyToolViewStyles } from './agy/toolview.js'
@@ -88,6 +89,9 @@ export function apply(ctx: Context): void {
     scope.slots.inject('conversation.input.dock', () => scope.slots.register({
       name: 'conversation.input.dock', id: 'fusion-configuration', order: 20, inject: sessionProps,
     }, FusionHint))
+    scope.slots.inject('conversation.session.header.utilities', () => scope.slots.register({
+      name: 'conversation.session.header.utilities', id: 'fusion-collaboration-overlay', order: 80, inject: sessionProps,
+    }, FusionOverlay))
     // Additive: the native permission control keeps its slot and its selection state.
     scope.slots.inject('conversation.input.left', () => scope.slots.register({
       name: 'conversation.input.left', id: 'fusion-permission', order: 10, inject: sessionProps,

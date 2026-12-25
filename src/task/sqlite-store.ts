@@ -32,12 +32,12 @@ function processAlive(pid: number): boolean {
  * Keep this list in step with the `writeDocument` call sites in src/host/.
  */
 const TASK_DOCUMENT_FAMILIES = [
-  'acceptance-amendment', 'activity', 'activity-link', 'brief', 'check', 'check-invocation',
-  'context-recovery', 'context-request', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'worker-goal', 'keepalive',
-  'lead-direct', 'lead-takeover', 'native-approval', 'native-effect', 'native-usage', 'progress',
+  'acceptance-amendment', 'adjustment-origin', 'activity', 'activity-link', 'brief', 'check', 'check-invocation', 'collaboration',
+  'context-recovery', 'context-request', 'direct-dimensions', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'implementation-deferred', 'worker-goal', 'keepalive',
+  'lead-direct', 'lead-evidence', 'lead-takeover', 'memory', 'native-approval', 'native-effect', 'native-usage', 'progress',
   'restore-index', 'runtime', 'scope-expansion', 'task-activity', 'task-checkpoint', 'task-compaction',
-  'task-context', 'task-index', 'task-origin', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
-  'workflow-check-repair', 'workflow-effect-denied', 'workflow-progress', 'workflow-replan', 'workflow-stop',
+  'task-context', 'task-index', 'task-origin', 'team', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
+  'workflow-check-repair', 'workflow-diagnostics', 'workflow-effect-denied', 'workflow-progress', 'workflow-replan', 'workflow-stop',
   'workflow-worker-resume', 'usage', 'usage-index',
 ] as const
 

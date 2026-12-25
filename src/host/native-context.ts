@@ -19,6 +19,22 @@ import { FUSION_TASK_CONTEXT, type NativeTaskContext } from './native-task-conte
 import type { NativeAuxiliaryRequests } from './native-auxiliary.js'
 import { routeNativeCompaction } from './native-compaction.js'
 
+/** Observe the live role's window, not cumulative usage. The native pre-step
+ * compactor remains the only automatic compaction owner in model-like mode. */
+export function contextLoad(ctx: Context, agent: Agent, route: PhysicalRoute) {
+  const meter = ctx.get('tokenMeter')
+  if (!meter) return null
+  try {
+    const previous = agent.session.requestContext()
+    if (!previous || previous.provider !== route.provider || previous.model !== route.model) return null
+    const window = previous.contextWindow
+    if (!window || !Number.isSafeInteger(window) || window <= 0) return null
+    const { totalTokens, baseline } = meter.measure(agent.session)
+    if (!Number.isFinite(totalTokens) || totalTokens < 0) return null
+    return { window, estimatedTokens: totalTokens, baseline: baseline.kind, highPressure: totalTokens >= window * 0.75 }
+  } catch { return null } // Missing measurements do not justify a reset or a fabricated zero.
+}
+
 type Owner = { binding: SessionBinding; role: Role }
 interface ContextCheck {
   route: PhysicalRoute

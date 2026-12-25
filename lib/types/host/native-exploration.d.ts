@@ -13,3 +13,23 @@ import type { WorkspaceSnapshot } from './workspace.js';
 export declare function captureExploration(store: SqliteFusionStore, order: WorkOrder, baseline: WorkspaceSnapshot, current: WorkspaceSnapshot | undefined, submitted: Pick<ExplorationReport, 'summary' | 'status' | 'unresolved'>, sources: readonly ExplorationSource[], snapshotFailure?: string): ExplorationReport;
 /** Path of the first cited file whose bytes no longer match the captured digest, if any. */
 export declare function citedEvidenceChanged(root: string, baseline: WorkspaceSnapshot, report: Pick<ExplorationReport, 'sources'>): string | undefined;
+/** The host proves which ranges it delivered, not the truth of a model's conclusion. */
+export declare function captureCrossCheck(store: SqliteFusionStore, taskId: WorkOrder['taskId'], baseline: WorkspaceSnapshot, report: ExplorationReport | undefined, primary: ExplorationSource, counterexample: ExplorationSource): {
+    snapshot: import("../contracts.js").SnapshotId;
+    primary: {
+        text: string;
+        path: string;
+        startLine: number;
+        endLine: number;
+        fileDigest: string;
+        excerpt: import("../contracts.js").ArtifactRef;
+    };
+    counterexample: {
+        text: string;
+        path: string;
+        startLine: number;
+        endLine: number;
+        fileDigest: string;
+        excerpt: import("../contracts.js").ArtifactRef;
+    };
+};

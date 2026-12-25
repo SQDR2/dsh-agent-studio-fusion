@@ -19,7 +19,7 @@ export interface FusionScopeCallbacks {
     /** All independent pause, budget, recovery and unknown-effect gates are checked here. */
     canAccess?(agent: Agent, binding: SessionBinding, role: Role, readOnly?: boolean): string | undefined;
     /** Shared gates plus limits that apply only to admitting a new generation. */
-    prepareRequest?(agent: Agent, binding: SessionBinding, role: Role, signal: AbortSignal): Promise<void>;
+    prepareRequest?(agent: Agent, binding: SessionBinding, role: Role, signal: AbortSignal): Promise<void | UserMessage>;
     canRequest(agent: Agent, binding: SessionBinding, role: Role): string | undefined;
     /**
      * Report a gate that rejects the next step. A rejected step never reaches the

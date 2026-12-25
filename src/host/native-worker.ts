@@ -190,11 +190,12 @@ export class NativeWorkerTransport {
   /** Interrupt acceptance is insufficient: wait for the exact native Agent to settle and flush. */
   settle(parent: Agent, childId: string, signal: AbortSignal): Promise<Agent>
   /** Yield a blocking tool to native user steering without canceling or releasing the Worker. */
-  settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering: true): Promise<Agent | undefined>
-  async settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering = false): Promise<Agent | undefined> {
+  settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering: true, watch?: (wake: () => void) => () => void): Promise<Agent | undefined>
+  async settle(parent: Agent, childId: string, signal: AbortSignal, yieldToSteering = false, watch?: (wake: () => void) => () => void): Promise<Agent | undefined> {
     const child = this.#requireChild(parent, childId)
     let interruptError: unknown
     let removeSteering = () => {}
+    let removeConsultation: (() => void) | undefined
     const interrupt = () => {
       try { this.ctx.subagents.interrupt(child.id, { kind: 'ancestor', agent: parent }) }
       catch (error) { interruptError = error }
@@ -210,6 +211,7 @@ export class NativeWorkerTransport {
           }
           removeSteering = parent.ctx.on('agent/inbox/inserted', ({ agent }) => { if (agent === parent) check() })
           check() // A message may already have arrived during delegation setup.
+          removeConsultation = watch?.(() => resolve(true))
         })
         const yielded = await Promise.race([child.whenIdle().then(() => false), steering])
         // Cancellation still owns full settlement; an already idle Worker can
@@ -221,7 +223,7 @@ export class NativeWorkerTransport {
       if (this.ctx.agents.get(child.id) !== child) throw new Error('Worker residency changed; quiescence requires reconciliation')
       await this.#flushSettled(child)
       return child
-    } finally { removeSteering(); signal.removeEventListener('abort', interrupt) }
+    } finally { removeConsultation?.(); removeSteering(); signal.removeEventListener('abort', interrupt) }
   }
 
   async stop(parent: Agent, childId: string): Promise<Agent> {
@@ -292,6 +294,7 @@ export class NativeWorkerTransport {
       else throw new Error(`Cannot release native Worker ${childId}: this DeepSeek Assistant Host removed subagents.drainChildren and this transport holds no activation receipt for it (it was started before an HMR reload or process restart). DeepSeek Assistant ${supportedDshVersions} has no release-by-id replacement, and subagents.drainDescendants would permanently close this Lead's whole subagent tree. Restart the Host process to drop the resident activation, then reconcile the persisted child.`)
     }
     if (this.ctx.agents.get(SessionId(childId))) throw new Error('Native Worker release did not prove absence')
+    if (childId.startsWith('fusion-helper-') && this.#receipts.get(childId) === receipt) this.#receipts.delete(childId)
   }
 
   #requireChild(parent: Agent, childId: string): Agent {

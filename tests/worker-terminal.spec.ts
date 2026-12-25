@@ -15,6 +15,10 @@ describe('settled Worker terminal status', () => {
   it('matches the settlement notice to whether a report was persisted', () => {
     expect(workerSettlementGuidance(false)).toContain('worker ended without submitting a report')
     expect(workerSettlementGuidance(false)).toContain('WORKFLOW_INCOMPLETE')
+    expect(workerSettlementGuidance(false, 'TIMEOUT')).toContain('transient')
+    expect(workerSettlementGuidance(false, 'TIMEOUT')).not.toContain('WORKFLOW_INCOMPLETE')
+    expect(workerSettlementGuidance(false, 'QUOTA')).not.toContain('not a provider')
+    expect(workerSettlementGuidance(false)).not.toContain('not a provider or quota outage')
     expect(workerSettlementGuidance(false)).not.toContain('use fusion_wait if they have not been collected')
     expect(workerSettlementGuidance(true)).toContain('already persisted')
     expect(workerSettlementGuidance(true)).toContain('WORKER_RUNNING, call fusion_wait once')
