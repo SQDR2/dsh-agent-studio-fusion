@@ -56,6 +56,7 @@ export declare class NativeFusionScopes {
         role: Role;
     } | undefined;
     assertReady(agent: Agent, readOnly?: boolean): void;
+    failure(agent: Agent): string;
     install(agent: Agent, binding: SessionBinding, role: Role): void;
     /**
      * Re-pin a live scope's frozen route.

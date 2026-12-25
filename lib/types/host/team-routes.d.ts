@@ -7,5 +7,5 @@ export declare function helperRoutes(events: readonly {
     data: unknown;
 }[], parent: Route, acp?: ReadonlySet<string>): Route[];
 export declare function availableHelperRoutes(agent: Agent, parent: PhysicalRoute, acp?: ReadonlySet<string>): Route[];
-export declare function selectHelperRoute(routes: readonly Route[], parent: PhysicalRoute, request: Partial<PhysicalRoute>): PhysicalRoute;
+export declare function selectHelperRoute(routes: readonly Route[], parent: PhysicalRoute, request: Partial<PhysicalRoute>, inherit?: boolean): PhysicalRoute;
 export {};

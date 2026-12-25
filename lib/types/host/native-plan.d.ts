@@ -93,6 +93,8 @@ export declare function humanPlanMessage(message: Parameters<typeof isHumanMessa
  * submission or approval binds this snapshot and refuses to advance when it moves.
  */
 export declare function humanActivity(agent: Agent): HumanActivity;
+export declare function confirmsExistingPlan(message: Parameters<typeof isRecoveryMessage>[0]): boolean;
+export declare function approvedActivity(agent: Agent, approved?: ApprovedPlanReceipt): HumanActivity;
 export declare function readPlanState(store: SqliteFusionStore, taskId: TaskId): PlanStateRecord | undefined;
 /** Whether this task entered Plan and has not yet dispatched an approved plan. */
 export declare function planHoldsOpen(store: SqliteFusionStore, taskId: TaskId): boolean;

@@ -20,6 +20,13 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.10.0 — 2026-12-25
+
+- Add on-demand collaboration, same-model helpers, review checkpoints and session history. Restore the Lead scope before follow-up turns.
+- Preview delegation inputs with `dryRun`, record scope changes atomically and return historical evidence when a Worker becomes unavailable without marking unfinished work accepted.
+- Remove the cache keepalive, pricing, usage and statistics panels.
+- Validated with TypeScript, component tests and simulated DSH workflows. Live provider and browser trials were not performed.
+
 ## 1.9.3 — 2026-12-21
 
 - Handle DSH 0.3.0 foreground check timeout promotion (`kind: 'promoted'`): pass explicit check `timeoutMs` budgets and wait on promoted jobs through `ctx.jobs` to collect full output and exit codes instead of misclassifying slow builds/tests as `effect/outcome-unknown` (`NEEDS_DECISION` / `RECOVERING`).

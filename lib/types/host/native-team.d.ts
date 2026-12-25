@@ -49,6 +49,7 @@ export declare class NativeTeam {
     busy(root: string): boolean;
     attach(child: Agent): boolean;
     stopTask(taskId: TaskId): Promise<void>;
+    routes(parent: Agent, taskId: TaskId, route: PhysicalRoute, signal: AbortSignal, acp?: ReadonlySet<string>, request?: Partial<PhysicalRoute>): Promise<PhysicalRoute[]>;
     run(parent: Agent, role: Role, taskId: TaskId, route: PhysicalRoute, request: HelperRequest, signal: AbortSignal, valid: () => boolean, acp?: ReadonlySet<string>, workspace?: TeamWorkspace): Promise<{
         childId: string;
         route: PhysicalRoute;

@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
 import { DeferredReviews, type PlanIdentity } from './deferred-review.js';
 import { ImplementationReviews } from './implementation-plan.js';
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools';
@@ -127,6 +127,8 @@ type SavedDispatch = {
     addAllowedPaths?: readonly string[];
 };
 interface DelegateInput {
+    dryRun?: boolean;
+    expectedPaths?: readonly string[];
     goal: string;
     brief: string;
     constraints: string[];
@@ -217,7 +219,7 @@ export declare class FusionCoordinator {
     liveWork(id: TaskId): DeletionBlocker | undefined;
     append<T extends FusionEvent['type']>(id: TaskId, type: T, payload: Extract<FusionEvent, {
         type: T;
-    }>['payload']): TaskState;
+    }>['payload'], documents?: Parameters<SqliteFusionStore['writeDocuments']>[0]): TaskState;
     withAuthenticatedBridgeCall<T>(input: {
         agent: Agent;
         callId: string;
@@ -252,6 +254,7 @@ export declare class FusionCoordinator {
      * 0.2.2 fixes the route at step preparation, so the physical selection has to be the newest
      * one recorded before that read. A no-op while no Fusion scope is installed.
      */
+    rejectScope(agent: Agent, binding: SessionBinding, messages: readonly UserMessage[]): void;
     pinRoute(agent: Agent): void;
     /** Only at idle selection or native running reservation, before prompt assembly. */
     selectBeforeAssembly(agent: Agent, resolved: ResolvedProfile): void;

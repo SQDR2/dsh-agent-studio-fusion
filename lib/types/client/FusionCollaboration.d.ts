@@ -9,6 +9,10 @@ export declare function CollaborationPages({ lang, taskId, sessionId, live }: {
         view: CollaborationView;
     };
 }): import("react").JSX.Element;
+export declare function HelperActivity({ lang, view }: {
+    lang: Lang;
+    view: CollaborationView;
+}): import("react").JSX.Element;
 export declare function FusionCollaboration({ lang, view }: {
     lang: Lang;
     view: CollaborationView;

@@ -4,6 +4,7 @@ interface Snapshot {
     status?: FusionStatus;
     failed: boolean;
 }
+export declare function refreshFusionStatus(sessionId: string): void;
 /**
  * One in-flight read per mounted session; collapsed hints still discover new attention states.
  * `live` asks for the fast cadence whenever the task is running, for a view whose whole

@@ -47,6 +47,7 @@ export interface ProgressSample {
 /** Only active model steps count. A read-only investigation can need a progress
  * decision, but cannot satisfy the first *code* review requirement. */
 export declare function checkpointReason(sample: ProgressSample): "manual" | "first-slice" | "stall" | "milestone" | "step-limit" | undefined;
+export declare function importCleanup(packet: ReviewPacket): boolean;
 export interface ReviewBase {
     base: WorkspaceSnapshot;
     changeBase: ChangeBase;

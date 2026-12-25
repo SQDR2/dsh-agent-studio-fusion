@@ -20,6 +20,7 @@ export declare class SqliteFusionStore implements FusionStore {
     /** HTTP reads yield between committed batches; cancellation retains resumable progress. */
     statusSnapshotAsync<T>(read: (index: StatusIndex) => T, signal?: AbortSignal): Promise<T>;
     close(): void;
+    collaborationTasks(session: string): Record<string, import("node:sqlite").SQLOutputValue>[];
     listTaskIds(): readonly TaskId[];
     listDocumentIds(prefix: string): readonly string[];
     load(taskId: TaskId): TaskState | undefined;
@@ -42,7 +43,7 @@ export declare class SqliteFusionStore implements FusionStore {
         events?: readonly FusionEvent[];
         outbox?: readonly OutboxRow[];
     }): TaskState;
-    append(taskId: TaskId, expectedRevision: number, events: readonly FusionEvent[]): TaskState;
+    append(taskId: TaskId, expectedRevision: number, events: readonly FusionEvent[], documents?: Parameters<SqliteFusionStore['writeDocuments']>[0]): TaskState;
     putArtifact(taskId: TaskId, bytes: Uint8Array, mediaType: string): ArtifactRef;
     /** One atomic metadata update for a bounded workspace evidence batch. */
     putArtifacts(taskId: TaskId, inputs: readonly {
