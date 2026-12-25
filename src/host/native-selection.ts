@@ -207,7 +207,9 @@ export function installNativeFusionSelection(ctx: Context, input: {
       try { change(agent) } catch (error) { failures.set(agent.id, String(error)) }
       // `change` may have persisted the virtual selection after the scope installed its
       // physical route; the step about to be prepared reads whichever was last.
-      input.coordinator()?.pinRoute(agent)
+      const coordinator = input.coordinator()
+      try { coordinator?.pinRoute(agent) }
+      catch { if (coordinator) failures.set(agent.id, coordinator.scopes.failure(agent)) }
 
     }),
     ctx.on('agent/request', async (payload, next) => {

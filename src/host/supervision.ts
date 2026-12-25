@@ -65,6 +65,12 @@ export function checkpointReason(sample: ProgressSample) {
   return undefined
 }
 
+export function importCleanup(packet: ReviewPacket) {
+  if (packet.changed !== 1 || !packet.evidence || packet.evidence.truncated) return false
+  const lines = packet.evidence.patch.split('\n').filter(line => /^[+-](?![+-])\s*\S/.test(line))
+  return lines.length === 1 && /^-\s*(?:import\s|from\s+\S+\s+import\s)/.test(lines[0]!)
+}
+
 export interface ReviewBase { base: WorkspaceSnapshot; changeBase: ChangeBase }
 export interface ReviewPacket {
   snapshotId: string

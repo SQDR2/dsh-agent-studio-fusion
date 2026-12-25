@@ -7,6 +7,7 @@ export interface FusionStatus {
   sessionId: string
   selected: boolean
   observedAt: string
+  records?: CollaborationRecord[]
   task?: {
     id: string
     revision: number
@@ -74,10 +75,14 @@ export interface FusionStatus {
 export interface RoleUsage { calls: number; input: UsageSubtotal; cacheRead: UsageSubtotal; output: UsageSubtotal }
 export interface UsageSubtotal { knownTokens: number; reportedRequests: number; totalRequests: number }
 
+export interface CollaborationRecord { id: string; at: string; stage: string; summary: string }
+
 export interface CollaborationView {
+  attempts?: { role: Role; status: string; title: string; model: string }[]
+  milestones?: { at: string; kind: 'start' | 'accept' | 'rework' }[]
   nextBefore: number | null
   helperCount: number
-  helpers: { childId: string; role: Role; route: PhysicalRoute; status: string; startedAt: string; endedAt?: string; activations?: number; summary?: string }[]
+  helpers: { childId: string; role: Role; route: PhysicalRoute; status: string; startedAt: string; endedAt?: string; activations?: number; summary?: string; title?: string }[]
   /** Real task verification level, so "verified" is never inferred from text. */
   verification?: VerificationLevel
   /** Task reached a terminal phase; the live overlay collapses to history. */

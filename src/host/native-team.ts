@@ -10,6 +10,8 @@ import { realpathSync } from 'node:fs'
 import { TeamPool, type TeamPermit } from './team.js'
 import { availableHelperRoutes, selectHelperRoute } from './team-routes.js'
 import { NativeWorkerTransport } from './native-worker.js'
+import { routeTransportName } from './route-transport.js'
+import { isFusionProvider } from '../identity.js'
 
 const READ_ONLY = ['read', 'glob', 'grep']
 export interface HelperRequest extends Partial<PhysicalRoute> { prompt: string; resume?: string; writes?: readonly string[] }
@@ -135,6 +137,30 @@ export class NativeTeam {
     }
   }
 
+  async routes(parent: Agent, taskId: TaskId, route: PhysicalRoute, signal: AbortSignal, acp?: ReadonlySet<string>, request?: Partial<PhysicalRoute>) {
+    const origin = this.store.readDocument(`task-origin:${taskId}`)?.value as { helperPolicy?: string } | undefined
+    const inherit = origin?.helperPolicy === 'inherit-v1'
+    if (inherit && (routeTransportName(route.provider) || acp?.has(route.provider) || isFusionProvider(route.provider))) throw new Error('该后端不支持本地助手')
+    const allowed = availableHelperRoutes(parent, route, acp)
+    const routes: PhysicalRoute[] = inherit || request ? [selectHelperRoute(allowed, route, request ?? {}, inherit)] : allowed
+    const verified: PhysicalRoute[] = []
+    for (const candidate of routes) {
+      signal.throwIfAborted()
+      try {
+        const models = await this.ctx.llm.listModels(candidate.provider)
+        if (!models.length) throw new Error('DSH 模型目录未核实')
+        if (!models.some(m => m.id === candidate.model)) throw new Error(`模型未注册：${candidate.provider} / ${candidate.model}`)
+        await this.ctx.llm.resolveCallConfig({ ...candidate, reasoningEffort: candidate.reasoningEffort ? ReasoningEffortId(candidate.reasoningEffort) : undefined }, signal)
+        selectHelperRoute(availableHelperRoutes(parent, route, acp), route, candidate, inherit)
+        verified.push(candidate)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (inherit || request) throw error
+      }
+    }
+    return verified
+  }
+
   async run(parent: Agent, role: Role, taskId: TaskId, route: PhysicalRoute, request: HelperRequest,
     signal: AbortSignal, valid: () => boolean, acp?: ReadonlySet<string>, workspace?: TeamWorkspace) {
     const controller = new AbortController()
@@ -159,16 +185,25 @@ export class NativeTeam {
     const saved = prior?.value as HelperRecord | undefined
     if (request.resume && (!saved || saved.taskId !== taskId || saved.childId !== childId || saved.parent !== parent.id
       || saved.role !== role || saved.status !== 'completed')) throw new Error('Helper is not a completed assignment owned by this parent and task')
-    const selected = selectHelperRoute(availableHelperRoutes(parent, route, acp), route,
-      saved && request.provider === undefined && request.model === undefined && request.reasoningEffort === undefined ? saved.route : request)
-    if (saved && (saved.route.model !== selected.model || saved.route.provider !== selected.provider
-      || saved.route.reasoningEffort !== selected.reasoningEffort)) throw new Error('Cannot switch route while resuming a helper')
     const writes = request.writes ?? []
     const writeTools = writes.length ? ['edit', 'write'].filter(name => workspace?.tools.includes(name)) : []
     if (writes.length && (!workspace || !writeTools.length || role !== 'worker')) throw new Error('This assignment supports read-only helpers only')
     const tools = [...READ_ONLY.filter(name => !workspace || workspace.tools.includes(name)), ...writeTools]
-    const permit = await this.#pool.acquire({ taskId, parent: role, root: workspace?.root ?? parent.session.header.cwd ?? '',
+    const attempt = `team-attempt:${taskId}:${randomUUID()}`
+    const submitted = { taskId, role, route, requestedAt: new Date().toISOString(), title: request.prompt.split('\n')[0]!.slice(0, 96) }
+    let version = this.store.writeDocument(attempt, 0, { ...submitted, status: 'requested' })
+    const queued = this.#pool.queued
+    const ticket = this.#pool.acquire({ taskId, parent: role, root: workspace?.root ?? parent.session.header.cwd ?? '',
       authorized: workspace?.authorized ?? [], writes }, signal)
+    let slot: TeamPermit | undefined
+    let launched = false
+    try {
+    if (this.#pool.queued > queued) version = this.store.writeDocument(attempt, version, { ...submitted, status: 'queued' })
+    const permit = slot = await ticket
+    const selected = (await this.routes(parent, taskId, route, signal, acp,
+      saved && request.provider === undefined && request.model === undefined && request.reasoningEffort === undefined ? saved.route : request))[0]!
+    if (saved && (saved.route.model !== selected.model || saved.route.provider !== selected.provider
+      || saved.route.reasoningEffort !== selected.reasoningEffort)) throw new Error('Cannot switch route while resuming a helper')
     const reservation: Reservation = { parent, taskId, permit, tools, valid: () => !signal.aborted && valid() }
     const record = { taskId, childId, parent: parent.id, role, route: selected, activations: (saved?.activations ?? 0) + 1, writes: permit.assignment.writes, startedAt: new Date().toISOString() }
     let registered = false
@@ -178,10 +213,6 @@ export class NativeTeam {
     try {
       signal.throwIfAborted()
       if (!valid()) throw new Error('Helper assignment is no longer active')
-      await this.ctx.llm.resolveCallConfig({ provider: selected.provider, model: selected.model,
-        ...(selected.reasoningEffort ? { reasoningEffort: ReasoningEffortId(selected.reasoningEffort) } : {}) }, signal)
-      signal.throwIfAborted()
-      if (!valid()) throw new Error('Helper assignment changed during route validation')
       if (this.#reserved.has(childId)) throw new Error('Helper activation already in progress')
       revision = this.store.writeDocument(id, revision, { ...record, status: 'starting' })
       registered = true
@@ -205,7 +236,9 @@ export class NativeTeam {
       }
       const child = reservation.child
       if (!child) throw new Error('Helper activation missing its guarded scope')
-      revision = this.store.writeDocument(id, revision, { ...record, status: 'running' })
+      launched = true
+      version = this.store.writeDocument(attempt, version, { ...submitted, route: selected, status: 'started' })
+      revision = this.store.writeDocument(id, revision, { ...record, status: 'running', title: submitted.title })
       const abort = () => this.ctx.subagents.interrupt(child.id, { kind: 'ancestor', agent: parent })
       signal.addEventListener('abort', abort, { once: true })
       try {
@@ -232,8 +265,9 @@ export class NativeTeam {
           await child.whenIdle()
         }
         if (accepted) await this.#transport.release(parent, childId)
-        if (registered) this.store.writeDocument(id, revision,
-          { ...record, ...(summary ? { summary } : {}), status: summary ? 'completed' : signal.aborted ? 'cancelled' : 'failed', endedAt: new Date().toISOString() })
+        if (registered && saved && !launched && !reservation.child) this.store.writeDocument(id, revision, saved)
+        else if (registered) this.store.writeDocument(id, revision,
+          { ...record, launched, title: submitted.title, ...(summary ? { summary } : {}), status: summary ? 'completed' : signal.aborted ? 'cancelled' : 'failed', endedAt: new Date().toISOString() })
       } catch (error) {
         // Uncertain writer teardown must not admit the next queued writer.
         // Only explicit inspection may release the quarantined permit.
@@ -242,9 +276,19 @@ export class NativeTeam {
           for (const controller of this.#runs.get(taskId)?.keys() ?? []) controller.abort()
         }
         throw error
-      } finally {
-        if (this.#unsettled.get(id) !== permit) permit.release()
       }
+    }
+    } catch (error) {
+      if (!launched) {
+        const message = String(error)
+        const reason = /未授权|允许列表/.test(message) ? 'unauthorized' : /未注册/.test(message) ? 'unregistered'
+          : /未核实/.test(message) ? 'unverified' : /不支持/.test(message) ? 'unsupported' : /inherit|switch route/.test(message) ? 'mismatch'
+          : /429|rate.limit/i.test(message) ? 'limited' : 'failed'
+        this.store.writeDocument(attempt, version, { ...submitted, status: signal.aborted ? 'cancelled' : reason })
+      }
+      throw error
+    } finally {
+      if (slot && this.#unsettled.get(id) !== slot) slot.release()
     }
   }
 }

@@ -39,6 +39,7 @@ interface Origin {
   schemaVersion: 1
   sessionId: string
   firstSeq: number
+  helperPolicy?: 'inherit-v1'
 }
 
 interface SavedProjection {
@@ -66,7 +67,7 @@ export class NativeTaskContext {
       throw new Error('Fusion task input boundary requires reconciliation')
     }
     this.store.writeDocument(`task-origin:${taskId}`, 0,
-      { schemaVersion: 1, sessionId: agent.id, firstSeq } satisfies Origin)
+      { schemaVersion: 1, sessionId: agent.id, firstSeq, helperPolicy: 'inherit-v1' } satisfies Origin)
   }
 
   /** The recorded user-instruction boundary of a task, when it has one. */

@@ -41,7 +41,8 @@ it('switches between latest event, standard and expanded evidence without model 
     await act(async () => select.props.onChange({ target: { value: 'compact' } }))
     expect(content()).not.toContain('Check filter')
     await act(async () => select.props.onChange({ target: { value: 'detailed' } }))
-    expect(content()).toContain('snapshot-id')
+    expect(content()).toContain('Check filter')
+    expect(content()).not.toContain('snapshot-id')
   } finally { await act(async () => root.unmount()) }
 })
 

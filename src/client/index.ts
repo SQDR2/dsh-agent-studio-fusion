@@ -89,6 +89,9 @@ export function apply(ctx: Context): void {
     scope.slots.inject('conversation.input.dock', () => scope.slots.register({
       name: 'conversation.input.dock', id: 'fusion-configuration', order: 20, inject: sessionProps,
     }, FusionHint))
+    scope.slots.inject('conversation.input.dock', () => scope.slots.register({
+      name: 'conversation.input.dock', id: 'fusion-collaboration-fallback', order: 21, inject: sessionProps,
+    }, props => FusionOverlay({ ...props, fallback: true })))
     scope.slots.inject('conversation.session.header.utilities', () => scope.slots.register({
       name: 'conversation.session.header.utilities', id: 'fusion-collaboration-overlay', order: 80, inject: sessionProps,
     }, FusionOverlay))

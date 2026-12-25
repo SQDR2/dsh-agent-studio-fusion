@@ -6,9 +6,16 @@ import { redactLine } from './agy/diagnostics.js'
 
 /** Never forward model inputs, raw patch bodies, role notes or tool arguments. */
 function preview(text: string) {
+  if (/<\/?(?:think|reasoning)>|```|^\s*(?:\$ |stdout:|stderr:|diff --git)/im.test(text)) return '[redacted]'
   if (/-----BEGIN .*PRIVATE KEY-----/i.test(text)) return '[redacted]'
   return redactLine(text.replace(/\b(password|secret|token|api[_-]?key|access_token|client_secret|authorization|cookie)["']?\s*[:=]\s*[^\r\n]+/gi, '$1: [redacted]'))
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').slice(0, 640)
+}
+
+export function collaborationRecords(store: SqliteFusionStore, session: string) {
+  return store.collaborationTasks(session).map(row => ({ id: String(row.id), at: String(row.at),
+    stage: row.phase === 'COMPLETED' ? '完成' : row.phase === 'CANCELLED' ? '已取消' : '历史',
+    summary: typeof row.goal === 'string' ? preview(row.goal).slice(0, 60) : '' }))
 }
 
 /** Public, sanitized counterpart of an event on either side of a reply link. */
@@ -98,14 +105,27 @@ export function collaborationView(store: SqliteFusionStore, taskId: TaskId, befo
     if (e.kind === 'reviewed' && e.verdict === 'redirect' && modifiedAfter(e)) event.modified = true
     mapped.push(event)
   }
-  const helpers = store.listDocumentIds(`team:${taskId}:`).map(id => {
-    const row = store.readDocument(id)?.value as CollaborationView['helpers'][number] & { taskId: string }
+  const attempts = store.listDocumentIds(`team-attempt:${taskId}:`).flatMap(id => {
+    const row = store.readDocument(id)?.value as { taskId: string; role: 'lead' | 'worker'; title: string; route: { model: string }; status: string }
+    return row.taskId !== taskId || row.status === 'started' ? [] : [{ role: row.role, status: row.status, title: preview(row.title), model: row.route.model }]
+  }).slice(-32)
+  const helpers = store.listDocumentIds(`team:${taskId}:`).flatMap(id => {
+    const row = store.readDocument(id)?.value as CollaborationView['helpers'][number] & { taskId: string; launched?: boolean }
     if (row.taskId !== taskId || id !== `team:${taskId}:${row.childId}`) throw new Error('Helper identity mismatch')
-    return { childId: row.childId, role: row.role, route: { provider: row.route.provider, model: row.route.model }, status: row.status,
+    if (row.launched === false || row.status === 'starting') return []
+    return { childId: row.childId, role: row.role, route: { provider: row.route.provider, model: row.route.model }, status: row.status, title: row.title && preview(row.title),
       startedAt: row.startedAt, endedAt: row.endedAt, activations: row.activations, summary: row.summary && preview(row.summary) }
   }).sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-  if (!mapped.length && !helpers.length) return undefined
   const state = store.load(taskId)
-  return { events: mapped, helpers: helpers.slice(0, 32), helperCount: helpers.length, nextBefore: after ? after + 1 : null,
+  if (!mapped.length && !helpers.length && !attempts.length && !state?.acceptedChild) return undefined
+  const milestones: NonNullable<CollaborationView['milestones']> = []
+  if (state?.acceptedChild && before === undefined) for (const e of store.events(taskId)) {
+    if (e.type === 'child/accepted') milestones.push({ at: e.createdAt, kind: 'start' })
+    if (e.type === 'review/completed' && e.payload.binding?.protocolValid && (e.payload.decision === 'rework'
+      || (e.payload.decision === 'accept' && state.acceptedReview?.ticket.id === e.payload.binding.ticketId))) {
+      milestones.push({ at: e.createdAt, kind: e.payload.decision })
+    }
+  }
+  return { events: mapped, attempts, milestones, helpers: helpers.slice(0, 32), helperCount: helpers.length, nextBefore: after ? after + 1 : null,
     ...(state ? { verification: state.verification, terminal: state.phase === 'COMPLETED' || state.phase === 'CANCELLED' } : {}) }
 }

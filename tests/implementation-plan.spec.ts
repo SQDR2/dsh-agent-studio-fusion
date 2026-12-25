@@ -186,6 +186,27 @@ it('recovers a missing chat approval on demand and yields to late chat replay', 
   expect(root.toJSON()).toBeNull()
 })
 
+it('loads terminal collaboration on demand and switches older tasks without approval actions', async () => {
+  pinLanguage('zh-CN')
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
+  const records = ['latest', 'earlier'].map(id => ({ id, stage: '完成', at: new Date().toISOString(), summary: id }))
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('view=status')
+    ? { schemaVersion: 1, sessionId: 's', selected: false, records }
+    : { sessionId: 's', taskId: new URL(url, 'http://localhost').searchParams.get('taskId'), view: null } }))
+  vi.stubGlobal('fetch', fetch)
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(React.Fragment, null,
+    React.createElement(FusionOverlay, { sessionId: 's' }), React.createElement(FusionOverlay, { sessionId: 's', fallback: true }))) })
+  roots.push(root)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(root.root.findByType('button').children.join('')).toBe('协作 · 已完成')
+  await act(async () => root.root.findByType('button').props.onClick())
+  expect(fetch.mock.calls.at(-1)?.[0]).toContain('taskId=latest')
+  await act(async () => root.root.findByType('select').props.onChange({ target: { value: 'earlier' } }))
+  expect(fetch.mock.calls.at(-1)?.[0]).toContain('taskId=earlier')
+  expect(root.root.findAllByType('button')).toHaveLength(1)
+})
+
 it('shows important collaboration events in the frame overlay', async () => {
   pinLanguage('zh-CN')
   const sessionId = 's'

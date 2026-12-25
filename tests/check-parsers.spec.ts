@@ -9,6 +9,11 @@ import type { CheckDefinition } from '../src/host/native-checks.js'
 const passed = (executed: number) => ({ executed, passed: executed, failed: 0 })
 
 describe('test count parsers', () => {
+  it('uses the Vitest test total, never the file count or exit status', () => {
+    const files = 'Test Files 96 passed (96)'
+    expect(parseTestCounts('vitest', `${files}\nTests 821 passed (821)`)).toEqual(passed(821))
+    expect(parseTestCounts('vitest', files)).toBeUndefined()
+  })
   it('jest counts passed tests of a summary without failures', () => {
     expect(parseTestCounts('jest', 'Test Suites: 2 passed, 2 total\nTests:       12 passed, 12 total\n')).toEqual(passed(12))
     expect(parseTestCounts('jest', 'Tests:       1 failed, 11 passed, 12 total\n')).toBeUndefined()

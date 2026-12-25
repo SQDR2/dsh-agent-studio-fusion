@@ -58,6 +58,22 @@ export function CollaborationPages({ lang, taskId, sessionId, live }: {
   </div>
 }
 
+export function HelperActivity({ lang, view }: { lang: Lang; view: CollaborationView }) {
+  const t = (zh: string, en: string) => tr(lang, zh, en)
+  const labels: Record<string, string> = {
+    requested: t('已请求', 'Requested'), queued: t('排队中', 'Queued'), unauthorized: t('未授权', 'Not authorized'),
+    unsupported: t('后端不支持', 'Unsupported backend'), unregistered: t('未注册', 'Not registered'), unverified: t('目录未核实', 'Unverified catalog'),
+    limited: t('限流', 'Rate limited'), mismatch: t('模型不匹配', 'Model mismatch'), failed: t('失败', 'Failed'), cancelled: t('已取消', 'Cancelled'),
+    running: t('执行中', 'Running'), completed: t('已完成', 'Completed'), interrupted: t('中断', 'Interrupted'),
+    start: t('Sidekick 开始处理', 'Sidekick started'), accept: t('Lead 已接受', 'Lead accepted'), rework: t('Lead 要求返工', 'Lead requested rework'),
+  }
+  return <>
+    {view.attempts?.map((a, i) => <p key={i}>{a.role === 'lead' ? 'Lead' : 'Sidekick'} · {a.model} · {t('助手未启动', 'Helper not started')} · {labels[a.status]}<br/>{a.title}</p>)}
+    {view.helpers.map(h => <p key={h.childId}>{h.role === 'lead' ? 'Lead' : 'Sidekick'} · {h.route.model} · {labels[h.status]}<br/>{h.title}</p>)}
+    {view.milestones?.map((m, i) => <p key={i}><time dateTime={m.at}>{new Date(m.at).toLocaleTimeString()}</time> · {labels[m.kind]}</p>)}
+  </>
+}
+
 export function FusionCollaboration({ lang, view }: { lang: Lang; view: CollaborationView }) {
   const [mode, setMode] = useState('standard')
   const t = (zh: string, en: string) => tr(lang, zh, en)
@@ -84,13 +100,14 @@ export function FusionCollaboration({ lang, view }: { lang: Lang; view: Collabor
         <option value="compact">{t('简洁', 'Compact')}</option><option value="standard">{t('标准', 'Standard')}</option><option value="detailed">{t('详细', 'Detailed')}</option>
       </select>
     </header>
+    <HelperActivity lang={lang} view={view} />
     {view.helperCount > 0 && <details open={detailed || undefined}>
       <summary>{t('辅助团队', 'Helpers')} · {view.helperCount}</summary>
       {(['lead', 'worker'] as const).map(role => {
         const children = view.helpers.filter(h => h.role === role)
         return children.length > 0 && <div key={role}><strong>{role === 'lead' ? 'Lead' : 'Sidekick'}</strong>
           {children.map(h => (
-            <details key={h.childId} className="fusion-branch"><summary>{h.route.model} · {labels[h.status] ?? h.status} · {h.childId.slice(-6)}</summary>
+            <details key={h.childId} className="fusion-branch"><summary>{h.route.model} · {labels[h.status] ?? h.status}</summary>
               <small>{h.route.provider} · {h.activations ?? 1} {t('次激活', 'activations')}{h.endedAt && ` · ${Math.round((Date.parse(h.endedAt) - Date.parse(h.startedAt)) / 1000)}s`}</small>
               {h.summary && <p>{h.summary}</p>}
             </details>
@@ -100,7 +117,7 @@ export function FusionCollaboration({ lang, view }: { lang: Lang; view: Collabor
     </details>}
     {events.map(e => {
       const important = ['redirect', 'pause', 'escalate'].includes(e.verdict ?? '') || e.kind === 'blocked'
-      const source = e.kind === 'user.note' ? `${t('用户', 'User')} → ${e.target === 'worker' ? 'Sidekick' : e.target?.slice(-6)}` : e.kind.endsWith('.due') || e.kind === 'checkpoint.stale' ? 'Host' : e.replyTo ? 'Lead' : 'Sidekick'
+      const source = e.kind === 'user.note' ? `${t('用户', 'User')} → ${e.target === 'worker' ? 'Sidekick' : t('助手', 'Helper')}` : e.kind.endsWith('.due') || e.kind === 'checkpoint.stale' ? 'Host' : e.replyTo || e.kind === 'reviewed' ? 'Lead' : 'Sidekick'
       // A paired counterpart on the same page is already its own row: embed it
       // only when it lives on another page (older Hosts omit `paired` entirely,
       // and then the same-page reply row is the only place it appears).
@@ -116,7 +133,7 @@ export function FusionCollaboration({ lang, view }: { lang: Lang; view: Collabor
             <p>{paired.text}</p>
           </div>}
           {e.replyTo && !e.paired && <small>{t('回应', 'Responds to')} #{e.replyTo}</small>}
-          {detailed && e.snapshot && <small>{t('快照', 'Snapshot')} {e.snapshot}<br/>{t('证据', 'Evidence')} {e.evidence}</small>}
+          {!e.paired && ['question', 'proposal', 'blocked'].includes(e.kind) && !view.events.some(r => r.replyTo === e.seq) && <small>{t('未答复', 'Unanswered')}</small>}
         </details>
       </div>
     })}

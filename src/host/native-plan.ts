@@ -128,6 +128,19 @@ export function humanActivity(agent: Agent): HumanActivity {
   return { seq, steering: digestOf(pending) }
 }
 
+export function confirmsExistingPlan(message: Parameters<typeof isRecoveryMessage>[0]) {
+  const content = message?.content
+  return content?.length === 1 && content[0]?.type === 'text' && /^都同意[。！!\s]*$/.test(content[0].text?.trim() ?? '')
+}
+
+export function approvedActivity(agent: Agent, approved?: ApprovedPlanReceipt): HumanActivity {
+  const current = humanActivity(agent)
+  if (!approved || approved.consumedByOperationId || current.seq <= approved.userSeq) return current
+  const changes = agent.session.snapshotEvents().flatMap(event => event.seq <= approved.userSeq ? []
+    : event.type === 'user/message' ? [event.data] : event.type === 'agent/inbox/spliced' ? [...event.data.inserted] : []).filter(humanPlanMessage)
+  return changes.length && changes.every(confirmsExistingPlan) ? { ...current, seq: approved.userSeq } : current
+}
+
 const planKey = (taskId: TaskId) => `plan-state:${taskId}`
 
 export function readPlanState(store: SqliteFusionStore, taskId: TaskId): PlanStateRecord | undefined {

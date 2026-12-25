@@ -53,6 +53,7 @@ import { isFusionSourceKind } from '../src/message-source.js'
 import type { NativeUsageRecord } from '../src/host/native-usage.js'
 import { NativeRequestBudget, authorizeConfiguredPair } from '../src/host/native-budget.js'
 import { readFusionStatus } from '../src/host/status.js'
+import { collaborationRecords, collaborationView } from '../src/host/collaboration-view.js'
 import { normalizeFailureCode, readModelControl, userContinuationWaits } from '../src/host/native-model-control.js'
 import { isRecoveryMessage } from '../src/host/native-plan.js'
 import { NativeFusionActivity, readFusionActivity, readHistoricalFusionActivity } from '../src/host/native-activity.js'
@@ -98,6 +99,7 @@ async function setup(script: Script, workerScript?: Script, options: {
   /** Register the Host's `skill` loader globally, as a preset-level tool-skill mount exposes it. */
   skillTool?: boolean
   modelLike?: boolean
+  maxActiveHelpers?: number
   enforcedWorkflow?: boolean | 'enforced-v2' | 'enforced-v3'
   /** Register a sandbox-policy service that folds `sandbox/mode` events like the Host's. */
   sandbox?: boolean
@@ -264,6 +266,7 @@ async function setup(script: Script, workerScript?: Script, options: {
     maxNativeRequests: options.maxRequests ?? 100, maxReservedOutputTokens: 1_000_000,
   })
   const coordinator = new FusionCoordinator(ctx, store, { allowLocalAdjustments: options.allowLocalAdjustments, profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
+    maxActiveHelpers: options.maxActiveHelpers,
     workerTools: [...(options.jobs ? [shellTool, 'job_output', 'job_kill'] : [shellTool]), ...(options.files ? ['read', 'write', 'edit'] : [])],     commandMaxSeconds: options.commandMaxSeconds,
     maxWorkerSteps: options.maxWorkerSteps, maxReworkRounds: options.maxReworkRounds,
     authorizeRequest: () => { /* scripted in-process adapter: no upstream or bill */ },
@@ -2951,6 +2954,74 @@ describe('complete native Fusion workflow', () => {
     } finally { fresh.answer('rejected'); fresh.dispose() }
   })
 
+  it('rejects a missing helper model before activation and returns only verified alternatives', async () => {
+    const { ctx, parent, coordinator, taskId, adapter } = await setup([
+      toolCallResponse('route', 'fusion_team', { assignments: [{ prompt: 'inspect-alpha' }] }), textResponse('No helper.'),
+    ], undefined, { modelLike: true, files: true })
+    vi.spyOn(ctx.llm, 'listModels').mockResolvedValue([{ id: 'other', name: 'Other' }])
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect addition.' }] }))
+    await parent.whenIdle()
+    const result = toolResults(parent).find(r => r.message.toolCallId === 'route')?.message.content[0]
+    expect(result?.type === 'text' && JSON.parse(result.text)).toMatchObject([{ routes: [], error: expect.stringContaining('模型未注册') }])
+    expect(collaborationView(coordinator.store, taskId)).toMatchObject({ helperCount: 0, attempts: [{ status: 'unregistered' }] })
+    expect(adapter.requests).toHaveLength(2)
+  })
+
+  it('dispatches three independent helpers on the physical Lead model', async () => {
+    const { ctx, parent, coordinator, adapter, taskId } = await setup([], undefined, { modelLike: true, files: true, maxActiveHelpers: 2 })
+    vi.spyOn(ctx.llm, 'listModels').mockResolvedValue([{ id: 'lead', name: 'Lead' }])
+    const route = coordinator.options.profile.profile.lead
+    const assignments = ['inspect-alpha', 'inspect-beta', 'inspect-gamma']
+    vi.spyOn(adapter, 'stream').mockImplementation(async function* (request) {
+      adapter.requests.push(request)
+      const work = assignments.find(prompt => JSON.stringify(request.messages).includes(`Do not modify files or delegate.\\n${prompt}`))
+      yield* textResponse(work ? `Reviewed ${work}` : 'Settlement acknowledged')
+    })
+    const pending = Promise.all(assignments.map(prompt => coordinator.team.run(parent, 'lead', taskId,
+      route, { prompt }, new AbortController().signal, () => true)))
+    const view = collaborationView(coordinator.store, taskId)
+    expect(view?.attempts?.filter(a => a.status === 'queued')).toMatchObject([{ title: 'inspect-gamma' }])
+    expect(view?.helperCount).toBe(0)
+    const results = await pending
+    expect(results.map(r => r.findings)).toEqual(assignments.map(prompt => `Reviewed ${prompt}`))
+    expect(collaborationView(coordinator.store, taskId)?.helperCount).toBe(3)
+    expect(new Set(results.map(r => r.childId)).size).toBe(3)
+    for (const prompt of assignments) {
+      const calls = adapter.requests.filter(r => JSON.stringify(r.messages).includes(`Do not modify files or delegate.\\n${prompt}`))
+      expect(calls.map(r => [r.provider, r.model])).toEqual([[route.provider, route.model]])
+    }
+  })
+
+  it.each(['提交', '改了什么？'])('restores a missing completed Lead scope before assembly: %s', async text => {
+    const { ctx, parent, coordinator, adapter } = await setup([
+      delegate(), edit(), report(), review('accept'), textResponse('Verified'), textResponse('Follow-up'),
+    ])
+    const fusion = { provider: FUSION_PROVIDER, model: FUSION_MODEL }
+    ctx.llm.registerAdapter([FUSION_PROVIDER], new FusionCatalogAdapter())
+    const remove = installNativeFusionSelection(ctx, { coordinator: () => coordinator,
+      profile: () => coordinator.options.profile, selection: () => fusion })
+    cleanups.push(async () => remove())
+    parent.session.append('model/selection', fusion)
+    const send = async (value: string) => {
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: value }] }))
+      await parent.whenIdle()
+    }
+    await send('Fix addition and verify.')
+    const prior = coordinator.bindings.read(parent.id)!.binding
+    expect(coordinator.state(prior.taskId).phase).toBe('COMPLETED')
+    coordinator.scopes.detach(parent)
+    const first = adapter.requests.length
+    await send(text)
+    expect(adapter.requests.slice(first).map(r => r.model)).toEqual(['lead'])
+    expect(adapter.requests[first]?.tools?.some(t => t.name === 'fusion_delegate')).toBe(true)
+    expect(coordinator.bindings.read(parent.id)!.binding.taskId).not.toBe(prior.taskId)
+    expect(coordinator.state(prior.taskId).phase).toBe('COMPLETED')
+    expect(collaborationRecords(coordinator.store, parent.id)[0]?.id).toBe(prior.taskId)
+    expect(collaborationRecords(coordinator.store, 'other')).toEqual([])
+    expect(collaborationView(coordinator.store, prior.taskId)?.milestones?.map(m => m.kind)).toContain('accept')
+    expect(parent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.content.some(p => p.type === 'text' && p.text === text))).toHaveLength(1)
+  })
+
   it('uses an unmodified native model selection and never dispatches a virtual upstream request', async () => {
     const { ctx, parent, coordinator, adapter, selectionRef } = await setup([
       delegate(), edit(), report(), review('accept'), textResponse('Verified'), textResponse('Ordinary answer'),
@@ -3439,6 +3510,21 @@ describe('Lead scope expansion', () => {
     "[IO.File]::AppendAllText((Join-Path $PWD 'test_calc.py'), \"    def test_zero(self):`n        self.assertEqual(add(0, 0), 0)`n\")"), description: 'Add a zero-sum test' })
   const acceptNamed = toolCallResponse('review-accept-named', 'fusion_review_result', { decision: 'accept',
     reason: 'calc.py adds both inputs; test_calc.py keeps its original test_add expectation and only gains test_zero; the native unittest check passed.' })
+
+  it('rolls back scope, audit and runtime on a stale runtime revision', async () => {
+    const { parent, coordinator, store, taskId } = await setup([
+      narrow, needsDecision, widen(['test_calc.py']), textResponse('Stopped.'),
+    ], [edit(), report()])
+    const append = store.append.bind(store)
+    vi.spyOn(store, 'append').mockImplementation((id, revision, events, docs) => append(id, revision, events,
+      docs?.map(row => row.id === `runtime:${taskId}` ? { ...row, expectedRevision: -1 } : row)))
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition and cover zero.' }] }))
+    await parent.whenIdle()
+    expect(JSON.stringify(toolResults(parent))).toContain('Host document revision changed')
+    expect(coordinator.state(taskId).currentWorkOrder?.allowedPaths).toEqual(['calc.py'])
+    expect(store.listDocumentIds(`scope-expansion:${taskId}:`)).toHaveLength(0)
+    expect(store.events(taskId).some(event => event.type === 'work-order/scope-expanded')).toBe(false)
+  })
 
   it('lets the Lead add a path after a report and verifies the widened change', async () => {
     const { parent, coordinator, store, taskId, adapter } = await setup([
@@ -4210,6 +4296,40 @@ describe('enforced-v3 role separation', () => {
   const modes = (session: { snapshotEvents(): { type: string; data: unknown }[] }) =>
     session.snapshotEvents().filter(event => event.type === 'sandbox/mode').map(event => (event.data as { mode: string }).mode)
   const catalog = (request: { tools?: { name: string }[] }) => (request.tools ?? []).map(tool => tool.name)
+
+  it('previews delegation errors together without creating an order', async () => {
+    const { parent, coordinator, taskId, adapter } = await setup([
+      toolCallResponse('preview', 'fusion_delegate', { dryRun: true, goal: 'Fix', brief: 'Fix', allowedPaths: ['calc.py'], checks: [],
+        expectedPaths: ['test_calc.py'], requirements: ['bad'], requirementLines: [99], crossCheck: 'not current' }),
+      toolCallResponse('valid', 'fusion_delegate', { dryRun: true, goal: 'Fix', brief: 'Fix', allowedPaths: ['calc.py'], checks: [], requirementLines: [1] }), textResponse('Inspecting.'),
+    ], undefined, options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const result = JSON.stringify(toolResults(parent))
+    for (const key of ['dryRun', 'requirementLines', 'requirements:', 'fusion_cross_check', 'test_calc.py']) expect(result).toContain(key)
+    const valid = toolResults(parent).find(r => r.message.toolCallId === 'valid')?.message.content[0]
+    expect(valid?.type === 'text' && JSON.parse(valid.text)).toMatchObject({ valid: true, dryRun: true, approvalGranted: false })
+    expect(coordinator.state(taskId).currentWorkOrder).toBeUndefined()
+    expect(adapter.requests.some(r => r.model === 'worker')).toBe(false)
+  })
+
+  it.each(['PI_AI_ERROR', 'QUOTA'])('delivers historical evidence after unavailable rework: %s', async code => {
+    const { parent, coordinator, adapter, taskId } = await setup([
+      delegateV3(), review('rework'), toolCallResponse('feedback', 'fusion_rework', { feedback: 'Check addition again.' }),
+      toolCallResponse('handoff', 'fusion_delegate_text', { goal: 'Summarize', brief: 'Handoff', constraints: [] }), textResponse('Partial.'),
+    ], [edit(), report(), [{ type: 'finish', reason: { kind: 'error', failure: { code, message: 'Provider unavailable' } } }]], options)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const result = JSON.stringify(toolResults(parent))
+    expect(result).toContain('worker-unavailable')
+    expect(result).toContain(code)
+    const handoff = toolResults(parent).find(r => r.message.toolCallId === 'handoff')?.message
+    expect(handoff?.isError).not.toBe(true)
+    expect(JSON.stringify(handoff)).toContain('historical-evidence')
+    expect(JSON.stringify(handoff)).toContain('allowed-with-open-items')
+    expect(adapter.requests.filter(r => r.model === 'worker')).toHaveLength(3)
+    expect(coordinator.state(taskId).phase).not.toBe('COMPLETED')
+  })
 
   it('keeps the Lead asleep during a paired rework even if the model asks for background delivery', async () => {
     const { parent, coordinator, adapter, taskId } = await setup([

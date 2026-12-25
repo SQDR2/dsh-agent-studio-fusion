@@ -5,8 +5,9 @@ import { activityRows } from './activity-model.js'
 import { tr, useLang } from './i18n.js'
 import { ActivityCard, activityStyles } from './ActivityRows.js'
 import { FUSION_API_PATH } from '../identity.js'
+import { refreshFusionStatus } from './status-polling.js'
 
-export const fusionControlTools = ['fusion_read_state', 'fusion_plan', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result',
+export const fusionControlTools = ['fusion_team', 'fusion_read_state', 'fusion_plan', 'fusion_delegate_text', 'fusion_explore', 'fusion_delegate', 'fusion_rework', 'fusion_wait', 'fusion_review_result',
   'fusion_submit_result', 'fusion_takeover', 'fusion_finish_direct', 'fusion_read_evidence'] as const
 
 /** Keep internal coordination out of the normal conversation. Errors remain visible. */
@@ -16,6 +17,7 @@ export function FusionTool({ block, sessionId, callId, toolName, cwd, openFile }
   const tracksActivity = toolName === 'fusion_delegate_text' || toolName === 'fusion_explore' || toolName === 'fusion_delegate' || toolName === 'fusion_rework'
   const [snapshot, setSnapshot] = useState<{ key: string; events: FusionActivity[]; done: boolean; failed?: boolean }>()
   const key = `${sessionId}:${callId}`
+  useEffect(() => { if (!settled) refreshFusionStatus(sessionId) }, [key, settled, sessionId])
   useEffect(() => {
     if (!tracksActivity) return
     let active = true, busy = false, cursor = -1, timer: ReturnType<typeof setTimeout> | undefined

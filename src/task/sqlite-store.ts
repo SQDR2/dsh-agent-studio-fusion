@@ -35,7 +35,7 @@ const TASK_DOCUMENT_FAMILIES = [
   'context-recovery', 'context-request', 'direct-dimensions', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'implementation-deferred', 'worker-goal',
   'lead-direct', 'lead-evidence', 'lead-takeover', 'memory', 'native-approval', 'native-effect', 'native-usage', 'progress',
   'restore-index', 'runtime', 'scope-expansion', 'task-activity', 'task-checkpoint', 'task-compaction',
-  'task-context', 'task-origin', 'team', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
+  'task-context', 'task-origin', 'team', 'team-attempt', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
   'workflow-check-repair', 'workflow-diagnostics', 'workflow-effect-denied', 'workflow-progress', 'workflow-replan', 'workflow-stop',
   'workflow-worker-resume', 'usage',
 ] as const
@@ -72,6 +72,9 @@ export class SqliteFusionStore implements FusionStore {
           COMMIT;`)
       }
       this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+      if (this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()) {
+        this.#db.exec(`CREATE INDEX IF NOT EXISTS fusion_session_tasks ON tasks(json_extract(snapshot, '$.persisted.state.parent'), json_extract(snapshot, '$.persisted.events[0].createdAt'))`)
+      }
       this.#status = new StatusIndex(this.#db)
     } catch (error) { this.#db.close(); throw error }
   }
@@ -108,6 +111,18 @@ export class SqliteFusionStore implements FusionStore {
   }
 
   close(): void { this.#db.close() }
+
+  collaborationTasks(session: string) {
+    return this.#db.prepare(`SELECT id, json_extract(snapshot, '$.persisted.events[0].createdAt') AS at,
+      json_extract(snapshot, '$.persisted.state.phase') AS phase,
+      json_extract(snapshot, '$.persisted.state.currentWorkOrder.goal') AS goal
+      FROM tasks WHERE json_extract(snapshot, '$.persisted.state.parent') = ? AND (
+        json_extract(snapshot, '$.persisted.state.acceptedChild') IS NOT NULL OR
+        EXISTS (SELECT 1 FROM documents WHERE id = 'collaboration:' || tasks.id || ':head') OR
+        EXISTS (SELECT 1 FROM documents WHERE id >= 'team:' || tasks.id || ':' AND id < 'team:' || tasks.id || ';') OR
+        EXISTS (SELECT 1 FROM documents WHERE id >= 'team-attempt:' || tasks.id || ':' AND id < 'team-attempt:' || tasks.id || ';'))
+      ORDER BY at DESC, rowid DESC LIMIT 32`).all(session)
+  }
 
   listTaskIds(): readonly TaskId[] {
     return this.#db.prepare('SELECT id FROM tasks ORDER BY id').all().map(row => {
@@ -234,11 +249,13 @@ export class SqliteFusionStore implements FusionStore {
     })
   }
 
-  append(taskId: TaskId, expectedRevision: number, events: readonly FusionEvent[]): TaskState {
+  append(taskId: TaskId, expectedRevision: number, events: readonly FusionEvent[], documents: Parameters<SqliteFusionStore['writeDocuments']>[0] = []): TaskState {
     return this.#transaction(() => {
       const current = this.#require(taskId)
       if (current.persisted.state.revision !== expectedRevision) throw new FusionError(REVISION_CONFLICT, 'task revision changed')
-      return this.#apply(taskId, current, events, current.persisted.outbox)
+      const state = this.#apply(taskId, current, events, current.persisted.outbox)
+      for (const row of documents) this.#writeDocument(row.id, row.expectedRevision, row.value)
+      return state
     })
   }
 

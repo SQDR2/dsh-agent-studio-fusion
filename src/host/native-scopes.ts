@@ -66,6 +66,7 @@ interface ScopeEntry {
   readonly dispose: (() => void)[]
   refreshTools(): void
   ready: boolean
+  failure?: string
 }
 
 /** Physical routing, prompt and tools live in the exact native Agent scope. */
@@ -80,15 +81,22 @@ export class NativeFusionScopes {
 
   assertReady(agent: Agent, readOnly = false): void {
     const entry = this.#entries.get(agent.id)
-    if (!entry || entry.agent !== agent || !entry.ready) throw new Error('Fusion Agent scope is not ready; execution is blocked')
+    if (!entry || entry.agent !== agent || !entry.ready) throw new Error(this.failure(agent))
     const reason = (this.callbacks.canAccess ?? this.callbacks.canRequest)(agent, entry.binding, entry.role, readOnly)
     if (reason) throw new Error(reason)
+  }
+
+  failure(agent: Agent): string {
+    const entry = this.#entries.get(agent.id)
+    const reason = !entry ? '未安装' : entry.agent !== agent ? '旧实例未释放' : entry.failure ?? '安装中断'
+    return `Fusion 作用域${reason}，本轮已阻止。请先核对上次操作结果，待会话空闲后重新打开并确认是否继续。`
   }
 
   install(agent: Agent, binding: SessionBinding, role: Role): void {
     const old = this.#entries.get(agent.id)
     if (old) {
-      if (old.agent === agent && old.binding.taskId === binding.taskId && old.role === role && old.ready) return
+      if (old.agent === agent && old.binding.taskId === binding.taskId && old.role === role && old.ready
+        && old.binding.sessionId === binding.sessionId && old.binding.profile.digest === binding.profile.digest) return
       // A native continuable activation may be released between turns. Its
       // resumed Agent has the same durable id but a fresh exact scope.
       if (old.agent !== agent && this.#retired(old.agent)) this.releaseRetired(old.agent)
@@ -139,19 +147,19 @@ export class NativeFusionScopes {
         if (nextBinding.sessionId !== entry.binding.sessionId || digestOf(nextBinding.profile) !== digestOf(entry.binding.profile)
           || digestOf(nextBinding.prompts) !== digestOf(entry.binding.prompts)) throw new Error('Task rollover must preserve the frozen route and prompts')
         entry.binding = structuredClone(nextBinding)
-        entry.refreshTools()
-      } catch (error) { entry.ready = false; throw error }
+      } catch { entry.ready = false; entry.failure ??= '任务切换失败'; return }
+      try { this.refreshTools(agent) } catch { return }
       // Step preparation reads the selection before any waterfall, so the physical route
       // has to be recorded here on a Host that owns Agent selection. A turn that rolls the
       // task over gets the newly frozen route for the same reason.
-      pinNativeRoute(agent, this.callbacks.route?.(entry.binding, role) ?? entry.binding.profile[role])
+      try { this.pinRoute(agent) } catch { return }
     }))
     // The running reservation is synchronous and precedes prompt assembly, which is the
     // documented place to select a route; a session/event observer cannot append the event
     // that carries it. The pin is idempotent, so only the first turn of a task records one.
     entry.dispose.push(scope.on('agent/status', ({ agent: changed, status }) => {
       if (changed !== agent || status === 'idle') return
-      try { this.#pin(agent, entry, role) } catch (error) { entry.ready = false; throw error }
+      try { this.pinRoute(agent) } catch { return }
     }))
     entry.dispose.push(scope.on('agent/pre-step', async (payload, next) => {
       const preserveHumanMessages = (): boolean => {
@@ -164,7 +172,7 @@ export class NativeFusionScopes {
       }
       if (payload.agent !== agent || !entry.ready) {
         const userSent = preserveHumanMessages()
-        this.callbacks.blockedNotice?.(agent, entry.binding, role, 'Fusion scope initialization failed', userSent)
+        this.callbacks.blockedNotice?.(agent, entry.binding, role, this.failure(agent), userSent)
         return { kind: 'reject' }
       }
       const guidance = await this.callbacks.prepareRequest?.(agent, entry.binding, role, payload.signal)
@@ -192,7 +200,7 @@ export class NativeFusionScopes {
     }, { prepend: true }))
     entry.dispose.push(scope.systemPrompt.section({ name: 'fusion-role', order: 90, text: entry.binding.prompts[role] }))
     entry.dispose.push(scope.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      entry.refreshTools()
+      this.refreshTools(agent)
       const assembled = await next()
       const route = this.callbacks.route?.(entry.binding, role) ?? entry.binding.profile[role]
       const variables = { ...assembled.variables, provider: route.provider, model: route.model }
@@ -266,7 +274,7 @@ export class NativeFusionScopes {
         : Math.min(requested ?? policy.reserveOutputTokens, policy.reserveOutputTokens)
       return { ...rest, ...controls, maxTokens }
     }, { prepend: true }))
-    entry.refreshTools()
+    try { entry.refreshTools() } catch { entry.failure = '工具刷新失败'; throw new Error(this.failure(agent)) }
     entry.dispose.push(...this.callbacks.installTools(scope, agent, entry.binding, role))
     entry.ready = true
   }
@@ -281,7 +289,8 @@ export class NativeFusionScopes {
   pinRoute(agent: Agent): void {
     const entry = this.#entries.get(agent.id)
     if (!entry || entry.agent !== agent || !entry.ready) return
-    this.#pin(agent, entry, entry.role)
+    try { this.#pin(agent, entry, entry.role) }
+    catch { entry.ready = false; entry.failure ??= '路由固定失败'; throw new Error(this.failure(agent)) }
   }
 
   /** Pin the frozen physical route at the one synchronous point a step still reads. */
@@ -294,7 +303,7 @@ export class NativeFusionScopes {
     const entry = this.#entries.get(agent.id)
     if (entry?.agent !== agent || !entry.ready) return
     try { entry.refreshTools() }
-    catch (error) { entry.ready = false; throw error }
+    catch { entry.ready = false; entry.failure ??= '工具刷新失败'; throw new Error(this.failure(agent)) }
   }
 
   /**

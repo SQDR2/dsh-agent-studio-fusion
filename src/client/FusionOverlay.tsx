@@ -1,9 +1,12 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { CollaborationView, FusionStatus } from '../status.js'
 import { tr, useLang } from './i18n.js'
 import { useFusionStatus } from './status-polling.js'
 import { PendingPlan, usePlanAnchor } from './FusionPlanCard.js'
 import { FusionRecovery } from './FusionRecovery.js'
+import { CollaborationPages, HelperActivity } from './FusionCollaboration.js'
+import { FUSION_API_PATH } from '../identity.js'
+import type { CollaborationRecord } from '../status.js'
 
 type Task = NonNullable<FusionStatus['task']>
 const css = `
@@ -52,18 +55,34 @@ export function progressRows(view?: CollaborationView) {
   return rows.sort((a, b) => (a.answer?.seq ?? a.event.seq) - (b.answer?.seq ?? b.event.seq)).slice(-6)
 }
 
-function Progress({ sessionId, task }: { sessionId: string; task: Task }) {
+type DisplayTask = Pick<Task, 'id' | 'stage' | 'attention' | 'detail'> & Partial<Task>
+function Progress({ sessionId, task, records, historical }: { sessionId: string; task: DisplayTask; records?: CollaborationRecord[]; historical: boolean }) {
   const lang = useLang(), id = useId(), panel = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null)
-  const pending = task.pendingPlan
+  const pending = historical ? undefined : task.pendingPlan
+  const [previous, setPrevious] = useState<string>()
+  const [choices, setChoices] = useState<CollaborationRecord[]>([])
   const anchor = usePlanAnchor({ sessionId, taskId: task.id, id: pending?.id ?? '', revision: pending?.revision ?? 0 })
   const [opened, setOpened] = useState(false)
+  useEffect(() => {
+    if (!opened || records || pending) return
+    const controller = new AbortController()
+    void fetch(`${FUSION_API_PATH}?view=collaboration-list&sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal, cache: 'no-store' })
+      .then(async res => res.ok && await res.json()).then(data => {
+        if (!controller.signal.aborted && data?.sessionId === sessionId && Array.isArray(data.records)) setChoices(data.records)
+      }).catch(() => {})
+    return () => controller.abort()
+  }, [sessionId, opened, records, pending])
+  const older = (records ?? choices).filter(r => r.id !== task.id)
   // Some DSH shells lack the Popover API; the panel is then a plain positioned
   // element toggled by state, never invisible and never a second dialog.
   const [nativePopover, setNativePopover] = useState(false)
   const rows = progressRows(task.collaboration)
   const stage = lang === 'en' ? task.stageEn ?? task.stage : task.stage
   const detail = lang === 'en' ? task.detailEn : task.detail
-  const label = pending ? tr(lang, '待确认计划 · 查看', 'Review plan') : `${task.attention ? '!' : '◉'} ${stage}`
+  const phase = pending ? tr(lang, '待确认', 'Review plan') : task.attention ? tr(lang, '需要处理', 'Needs attention')
+    : task.stage === '完成' ? tr(lang, '已完成', 'Completed') : task.stage === '已取消' ? tr(lang, '已取消', 'Cancelled')
+    : task.stage === '历史' ? tr(lang, '历史', 'History') : lang === 'zh' && ['执行', '分析'].includes(stage) ? `${stage}中` : stage
+  const label = `${tr(lang, '协作', 'Collaboration')} · ${phase}`
   const locate = () => {
     const row = anchor?.current
     if (!row) return
@@ -178,11 +197,15 @@ function Progress({ sessionId, task }: { sessionId: string; task: Task }) {
       }}>{label}</button>
     <div ref={panel} id={id} {...(nativePopover ? { popover: 'auto' as const } : { hidden: !opened })} className="fusion-progress"
       aria-label={label} role="dialog" tabIndex={-1}>
-      {pending ? opened && !anchor && <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} /> : <>
+      {older.length > 0 && !pending && <select aria-label={tr(lang, '切换任务', 'Choose task')} value={previous ?? ''} onChange={e => setPrevious(e.target.value || undefined)}>
+        <option value="">{tr(lang, '最近任务', 'Latest task')} · {phase}</option>
+        {older.map(r => <option key={r.id} value={r.id}>{new Date(r.at).toLocaleString()} · {r.summary || tr(lang, '协作', 'Collaboration')}</option>)}
+      </select>}
+      {historical || previous ? opened && <CollaborationPages key={previous ?? task.id} lang={lang} sessionId={sessionId} taskId={previous ?? task.id} />
+        : pending ? opened && !anchor && <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} /> : <>
         <strong>{stage}</strong>{detail && <p>{detail}</p>}
-        {!rows.length && (task.collaboration?.helperCount ?? 0) > 0 && <small>
-          {tr(lang, `${task.collaboration!.helperCount} 名助手参与，尚无公开协作事件`, `${task.collaboration!.helperCount} helper(s) active; no public collaboration events yet`)}
-        </small>}
+        {task.models && <p>Lead · {task.models.lead.model}{task.workerId && <><br/>Sidekick · {task.models.worker.model}</>}</p>}
+        {task.collaboration && <HelperActivity lang={lang} view={task.collaboration} />}
         {rows.map(({ event, answer }) => <article key={event.seq}>
           <strong>{labels[event.kind] ?? event.kind}</strong>{event.verdict && ` · ${verdicts[event.verdict] ?? ''}`}
           {event.modified && ` · ${tr(lang, '已修改', 'Modified')}`}
@@ -191,15 +214,42 @@ function Progress({ sessionId, task }: { sessionId: string; task: Task }) {
             : ['question', 'proposal', 'blocked'].includes(event.kind) && <small>{tr(lang, '等待 Lead 答复', 'Awaiting Lead response')}</small>}
         </article>)}
         {task.modelControl && task.attention && <details><summary>{tr(lang, '恢复选项', 'Recovery options')}</summary>
-          {opened && <FusionRecovery sessionId={sessionId} task={task} />}</details>}
+          {opened && <FusionRecovery sessionId={sessionId} task={task as Task} />}</details>}
       </>}
     </div>
   </>
 }
 
-export function FusionOverlay({ sessionId }: { sessionId: string }) {
+const headers = new Map<string, number>()
+const watchers = new Set<() => void>()
+function subscribeHeader(listener: () => void) {
+  watchers.add(listener)
+  return () => { watchers.delete(listener) }
+}
+
+export function FusionOverlay({ sessionId, fallback = false }: { sessionId: string; fallback?: boolean }) {
+  const mounted = useSyncExternalStore(subscribeHeader, () => headers.has(sessionId), () => false)
+  useEffect(() => {
+    if (fallback) return
+    const update = (delta: number) => {
+      const count = (headers.get(sessionId) ?? 0) + delta
+      if (count) headers.set(sessionId, count)
+      else headers.delete(sessionId)
+      watchers.forEach(notify => notify())
+    }
+    update(1)
+    return () => update(-1)
+  }, [sessionId, fallback])
+  return fallback && mounted ? null : <SessionProgress sessionId={sessionId} />
+}
+
+function SessionProgress({ sessionId }: { sessionId: string }) {
   const snapshot = useFusionStatus(sessionId, undefined, false, true)
-  const task = snapshot?.sessionId === sessionId && snapshot.status?.selected ? snapshot.status.task : undefined
-  if (!task || ['完成', '已取消'].includes(task.stage) || !(task.pendingPlan || task.attention || task.collaboration?.events.length || task.supervision || task.collaboration?.helperCount)) return null
-  return <Progress key={JSON.stringify([sessionId, task.id, task.pendingPlan?.id, task.pendingPlan?.revision])} sessionId={sessionId} task={task} />
+  const status = snapshot?.sessionId === sessionId ? snapshot.status : undefined
+  const current = status?.selected ? status.task : undefined
+  const live = current && !['完成', '已取消'].includes(current.stage) && (current.pendingPlan || current.attention || current.collaboration || current.supervision)
+  const latest = status?.records?.[0]
+  const task: DisplayTask | undefined = live ? current : latest ? { ...latest, attention: false, detail: null } : current?.collaboration ? current : undefined
+  if (!task) return null
+  return <Progress key={JSON.stringify([sessionId, task.id, !live, task.pendingPlan?.id, task.pendingPlan?.revision])} sessionId={sessionId} task={task} historical={!live} records={status?.records} />
 }

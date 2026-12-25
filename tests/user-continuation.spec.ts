@@ -454,3 +454,15 @@ describe('a rejected step reports the gate instead of ending silently', () => {
     expect(notices).toEqual([{ role: 'lead', reason: 'Fusion execution is gated: PAUSED', userSent: false }])
   })
 })
+import { approvedActivity } from '../src/host/native-plan.js'
+
+it('binds only a plain confirmation to an unconsumed approved plan', () => {
+  const agent = (text: string) => ({ inbox: { nextStep: [], nextTurn: [] }, session: {
+    snapshotEvents: () => ['修正日期显示', text].map((value, i) => ({ type: 'user/message', seq: i + 1,
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: value }] } })),
+  } }) as unknown as Parameters<typeof approvedActivity>[0]
+  const approved = { userSeq: 1 } as Parameters<typeof approvedActivity>[1]
+  expect(approvedActivity(agent('都同意'), approved).seq).toBe(1)
+  expect(approvedActivity(agent('都同意，但也改时区'), approved).seq).toBe(2)
+  expect(approvedActivity(agent('都同意')).seq).toBe(2)
+})

@@ -1,5 +1,5 @@
 import { supervisionClock } from './supervision.js'
-import { collaborationView } from './collaboration-view.js'
+import { collaborationRecords, collaborationView } from './collaboration-view.js'
 import { readModelControl } from './native-model-control.js'
 import { readSandboxIntent, roleSeparated } from './native-role-sandbox.js'
 import type { Phase, Role } from '../contracts.js'
@@ -93,7 +93,10 @@ export function readFusionStatusAsync(store: SqliteFusionStore, sessionId: strin
 function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIndex): FusionStatus {
   const binding = new BindingRepository(store).read(sessionId)?.binding
   const base: FusionStatus = { schemaVersion: 1, sessionId, selected: Boolean(binding?.selected), observedAt: new Date().toISOString() }
-  if (!binding?.selected) return base
+  if (!binding?.selected) {
+    if (binding) base.records = collaborationRecords(store, sessionId)
+    return base
+  }
   const taskId = binding.taskId, state = store.load(taskId)
   if (!state || state.parent !== sessionId || state.profileDigest !== binding.profile.digest) throw new Error('Fusion 任务记录不一致，请检查存档')
   const { checking, ...facts } = index.read(taskId)
@@ -101,7 +104,9 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
     workerStepStop?: { workOrderId?: string; requests: number; limit: number };
     workerFailure?: { workOrderId?: string; childId?: string; category?: string };
     takeover?: boolean; reviewHold?: { verdict: string }; briefRevision?: number } | undefined
-  const collaboration = collaborationView(store, taskId)
+  const terminal = state.phase === 'COMPLETED' || state.phase === 'CANCELLED'
+  const collaboration = terminal ? undefined : collaborationView(store, taskId)
+  if (terminal || !collaboration) base.records = collaborationRecords(store, sessionId)
   const stop = runtime?.workerStepStop
   const workerStepLimitReached = runtime?.schemaVersion === 1 && runtime.taskId === taskId && Boolean(stop
     && state.currentWorkOrder && stop.workOrderId === state.currentWorkOrder.id && stop.limit > 0 && stop.requests >= stop.limit)

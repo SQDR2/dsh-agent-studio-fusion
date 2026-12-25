@@ -2,7 +2,7 @@ import { bi } from './bilingual.js'
 import { FusionError, TASK_BUSY, TASK_NOT_FOUND } from './errors.js'
 import { DeletionBlocked } from './task/deletion.js'
 import { TaskId } from './contracts.js'
-import { collaborationView } from './host/collaboration-view.js'
+import { collaborationRecords, collaborationView } from './host/collaboration-view.js'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -268,7 +268,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     },
   }))
   // Frozen bindings must be restored before another user request is allowed.
-  const restoreFailure = new Map<string, string>()
   ctx.effect(() => ctx.on('agent/pre-step', async (payload, next) => {
     const binding = bindings.read(payload.agent.id)?.binding
     if (!binding?.selected) return next()
@@ -279,8 +278,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       // the virtual selection. Re-pin here — idempotent, and outside any append — so the
       // next step is back on the pair's route even when this one already captured it.
       runtime.pinRoute(payload.agent)
-      if (restoreFailure.has(payload.agent.id)) restoreFailure.delete(payload.agent.id)
-    } catch (error) { restoreFailure.set(payload.agent.id, String(error)); return { kind: 'reject' } }
+    } catch {
+      runtime?.rejectScope(payload.agent, binding, payload.messages ?? [])
+      return { kind: 'reject' }
+    }
     return next()
   }, { prepend: true }))
   // `register()` takes a route union now, so name the handler route instead of indexing it.
@@ -300,6 +301,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             return json(res, 200, card ? { ...result, card } : { status: 'expired' })
           }
           return json(res, 200, result)
+        }
+        if (url.searchParams.get('view') === 'collaboration-list') {
+          const sessionId = url.searchParams.get('sessionId')
+          if (!sessionId) return json(res, 400, { error: 'Missing session' })
+          return json(res, 200, { sessionId, records: collaborationRecords(store, sessionId) })
         }
         if (url.searchParams.get('view') === 'collaboration') {
           const rawId = url.searchParams.get('taskId'), parent = url.searchParams.get('sessionId'), cursor = url.searchParams.get('before')

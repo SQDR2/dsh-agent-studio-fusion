@@ -8,6 +8,15 @@ import { afterReview, captureReview, checkpointReason, intervals, recordStep, re
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
 import { created, TASK } from './helpers.js'
 
+import { importCleanup } from '../src/host/supervision.js'
+
+it('does not mistake an isolated import removal for a feature slice', () => {
+  const packet = { changed: 1, snapshotId: 's', baseId: 'b', manifestId: 'm', attribution: 'workspace-delta-only' as const,
+    evidence: { id: 'i', path: 'a.ts', patch: '--- a\n+++ b\n@@ -1 +1 @@\n-import { x } from "a"', truncated: false } }
+  expect(importCleanup(packet)).toBe(true)
+  expect(importCleanup({ ...packet, changed: 2 })).toBe(false)
+})
+
 let dir: string, project: string, store: SqliteFusionStore, original: ReviewBase
 const allowed = ['filter.ts']
 const write = (text: string | Buffer) => writeFileSync(join(project, 'filter.ts'), text)

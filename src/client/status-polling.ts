@@ -12,6 +12,7 @@ interface Entry {
   visibility: () => void
 }
 const entries = new Map<string, Entry>()
+export function refreshFusionStatus(sessionId: string) { entries.get(sessionId)?.visibility() }
 const visible = () => document.visibilityState !== 'hidden'
 const running = new Set(['分析', '执行', '修改', '审查', '验证', '正在停止'])
 
@@ -49,7 +50,10 @@ function subscribe(sessionId: string, listener: () => void, expanded: () => bool
         clearTimeout(deadline); own.busy = false
         if (active() && visible()) {
           const fast = [...own.listeners.values()].some(value => value()) && running.has(own.snapshot?.status?.task?.stage ?? '')
-          own.timer = setTimeout(() => { void refresh() }, fast ? 2000 : 15000)
+          const status = own.snapshot?.status
+          if (!status?.records || (status.selected && !['完成', '已取消'].includes(status.task?.stage ?? ''))) {
+            own.timer = setTimeout(() => { void refresh() }, fast ? 2000 : 15000)
+          }
         }
       }
     }
@@ -59,6 +63,7 @@ function subscribe(sessionId: string, listener: () => void, expanded: () => bool
       else void refresh()
     }
     document.addEventListener('visibilitychange', own.visibility)
+    if (typeof window !== 'undefined') window.addEventListener('online', own.visibility)
   }
   entry.listeners.set(listener, expanded)
   if (entry.listeners.size === 1 || expanded()) entry.visibility()
@@ -69,6 +74,7 @@ function subscribe(sessionId: string, listener: () => void, expanded: () => bool
     entries.delete(sessionId)
     clearTimeout(own.timer); own.abort?.abort()
     document.removeEventListener('visibilitychange', own.visibility)
+    if (typeof window !== 'undefined') window.removeEventListener('online', own.visibility)
   }
 }
 
