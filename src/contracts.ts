@@ -271,8 +271,10 @@ export interface PairProfile {
   workerUpgradePath: readonly PhysicalRoute[]
   promptDigests: Readonly<Record<'lead' | 'worker' | 'compact', Digest>>
   context: Readonly<Record<Role, RoleContextPolicy>>
-  /** Explicit per-route opt-in; absence preserves old frozen profile digests. */
-  /** Per role: on, off, or 'auto' (armed once the route reports cache reads). Unset: Lead auto, Worker off. */
+  /**
+   * Legacy frozen-profile field, kept only so existing bindings keep their digest
+   * and stay recoverable. It no longer arms any request.
+   */
   cacheKeepalive?: Readonly<Record<Role, boolean | 'auto'>>
   /** Optional explicit summary route; absence preserves the role model and old digests. */
   compactor?: { readonly route: PhysicalRoute; readonly maxOutputTokens: number }

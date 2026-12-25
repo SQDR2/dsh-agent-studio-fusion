@@ -9,7 +9,7 @@ function task(over: { recovering?: boolean; outcomeUnknown?: boolean } = {}): No
   return {
     id: 'task-1', revision: 1, stage: '等待检查', detail: null, attention: true, verification: 'unverified',
     workerId: 'worker-1', models: { lead: { provider: 'p', model: 'lead' }, worker: { provider: 'p', model: 'old-worker' }, compactor: null },
-    usage: { calls: 0, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0, keepaliveCalls: 0,
+    usage: { calls: 0, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0,
       input: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 },
       cacheRead: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 },
       output: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 },

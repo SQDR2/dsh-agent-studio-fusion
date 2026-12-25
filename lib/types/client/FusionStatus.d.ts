@@ -1,4 +1,4 @@
-import type { FusionStatus as Status, TaskCost } from '../status.js';
+import type { FusionStatus as Status } from '../status.js';
 import { type Lang } from './i18n.js';
 export declare function CheckpointButton({ sessionId, task, lang }: {
     sessionId: string;
@@ -10,8 +10,3 @@ export declare function FusionStatus({ sessionId, attentionOnly }: {
     sessionId: string;
     attentionOnly?: boolean;
 }): import("react").JSX.Element | null;
-/** Money for the current task, with its coverage and what it is not. */
-export declare function CostBlock({ lang, cost }: {
-    lang: Lang;
-    cost: TaskCost;
-}): import("react").JSX.Element;

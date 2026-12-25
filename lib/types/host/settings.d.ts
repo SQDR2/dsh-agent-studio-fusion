@@ -3,7 +3,6 @@ export interface PairChoice {
     lead: PhysicalRoute;
     worker: PhysicalRoute;
     outputTokens?: Partial<Record<'lead' | 'worker', number>>;
-    cacheKeepalive?: PairProfile['cacheKeepalive'];
     compactor?: PairProfile['compactor'];
 }
 export interface SettingsCatalog {

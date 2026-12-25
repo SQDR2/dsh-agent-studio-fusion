@@ -152,7 +152,6 @@ interface Callbacks {
     pause(agent: Agent): Promise<void>;
     resume(agent: Agent): Promise<void>;
     settled(binding: SessionBinding): boolean;
-    stopAuxiliary(binding: SessionBinding): void;
 }
 /** Durable local controls. No provider polling, synthetic user identity, or silent routing fallback. */
 export declare class NativeModelControl {

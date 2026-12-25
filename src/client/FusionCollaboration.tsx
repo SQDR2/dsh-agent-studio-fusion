@@ -1,6 +1,6 @@
 import { FUSION_API_PATH } from '../identity.js'
 import { useEffect, useState } from 'react'
-import type { CollaborationView, FusionStatus, UsageSubtotal } from '../status.js'
+import type { CollaborationView } from '../status.js'
 import { tr, type Lang } from './i18n.js'
 
 const css = `
@@ -20,12 +20,11 @@ const css = `
 .fusion-log .fusion-paired strong{font-weight:600}
 `
 
-type Helpers = NonNullable<FusionStatus['task']>['usage']['helpers']
-interface Page { taskId: string; sessionId: string; view: CollaborationView | null; helpers: Helpers }
+interface Page { taskId: string; sessionId: string; view: CollaborationView | null }
 
 /** Read-only paging. Keep a historical cursor fixed while live polling advances. */
 export function CollaborationPages({ lang, taskId, sessionId, live }: {
-  lang: Lang; taskId: string; sessionId: string; live?: { view: CollaborationView; helpers: Helpers }
+  lang: Lang; taskId: string; sessionId: string; live?: { view: CollaborationView }
 }) {
   const [before, setBefore] = useState<number>()
   const [page, setPage] = useState<Page>()
@@ -49,9 +48,8 @@ export function CollaborationPages({ lang, taskId, sessionId, live }: {
   }, [taskId, sessionId, before, latest, retry])
   const current = latest ? live : page?.taskId === taskId && page.sessionId === sessionId ? page : undefined
   const t = (zh: string, en: string) => tr(lang, zh, en)
-  const count = (field: UsageSubtotal) => !field.reportedRequests ? t('未知', 'unknown') : field.knownTokens.toLocaleString() + (field.reportedRequests < field.totalRequests ? '+' : '')
   return <div className="fusion-pages">
-    {current?.view ? <FusionCollaboration lang={lang} view={current.view} helpers={current.helpers} count={count} />
+    {current?.view ? <FusionCollaboration lang={lang} view={current.view} />
       : current ? <small>{t('此任务没有协作记录', 'No recorded collaboration for this task')}</small>
       : failed ? <button type="button" onClick={() => setRetry(n => n + 1)}>{t('读取失败，重试', 'Unable to load. Retry')}</button>
       : <small role="status">{t('正在读取协作记录…', 'Loading collaboration…')}</small>}
@@ -60,15 +58,7 @@ export function CollaborationPages({ lang, taskId, sessionId, live }: {
   </div>
 }
 
-export function HistoryCollaboration(props: { lang: Lang; taskId: string; sessionId: string }) {
-  const [open, setOpen] = useState(false)
-  return <details onToggle={e => { if (e.target === e.currentTarget) setOpen(e.currentTarget.open) }}>
-    <summary>{tr(props.lang, '回看团队与协作记录', 'Review team and collaboration')}</summary>
-    {open && <CollaborationPages {...props} />}
-  </details>
-}
-
-export function FusionCollaboration({ lang, view, helpers, count }: { lang: Lang; view: CollaborationView; helpers?: Helpers; count: (v: UsageSubtotal) => string }) {
+export function FusionCollaboration({ lang, view }: { lang: Lang; view: CollaborationView }) {
   const [mode, setMode] = useState('standard')
   const t = (zh: string, en: string) => tr(lang, zh, en)
   const labels: Record<string, string> = {
@@ -99,14 +89,12 @@ export function FusionCollaboration({ lang, view, helpers, count }: { lang: Lang
       {(['lead', 'worker'] as const).map(role => {
         const children = view.helpers.filter(h => h.role === role)
         return children.length > 0 && <div key={role}><strong>{role === 'lead' ? 'Lead' : 'Sidekick'}</strong>
-          {children.map(h => {
-            const usage = helpers?.[h.childId]
-            return <details key={h.childId} className="fusion-branch"><summary>{h.route.model} · {labels[h.status] ?? h.status} · {h.childId.slice(-6)}</summary>
+          {children.map(h => (
+            <details key={h.childId} className="fusion-branch"><summary>{h.route.model} · {labels[h.status] ?? h.status} · {h.childId.slice(-6)}</summary>
               <small>{h.route.provider} · {h.activations ?? 1} {t('次激活', 'activations')}{h.endedAt && ` · ${Math.round((Date.parse(h.endedAt) - Date.parse(h.startedAt)) / 1000)}s`}</small>
-              <small>{usage ? `${usage.calls} ${t('次请求', 'requests')} · ${t('输入', 'input')} ${count(usage.input)} · ${t('缓存', 'cached')} ${count(usage.cacheRead)} · ${t('输出', 'output')} ${count(usage.output)}` : t('用量未报告', 'Usage not reported')}</small>
               {h.summary && <p>{h.summary}</p>}
             </details>
-          })}</div>
+          ))}</div>
       })}
       {view.helperCount > view.helpers.length && <small>{t('仅显示最近的 32 名助手', 'Showing the latest 32 helpers')}</small>}
     </details>}

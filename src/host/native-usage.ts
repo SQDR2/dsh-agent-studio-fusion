@@ -1,4 +1,3 @@
-import { usageSummary } from './history.js'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -9,7 +8,6 @@ import { ingestDurable, known, newLedger, unknown } from '../usage/ledger.js'
 import type { CanonicalBill, UsageLedgerV2 } from '../usage/ledger.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import { nativeRequestAgent } from './native-request.js'
-import type { NativeAuxiliaryRequests } from './native-auxiliary.js'
 
 export interface UsageOwner { readonly taskId: TaskId; readonly role: Role; readonly helperParent?: string }
 
@@ -63,35 +61,29 @@ export interface NativeUsageRecord {
 /** Read-only stream observer. It neither changes requests nor orchestrates agents. */
 export function observeNativeUsage(
   ctx: Context, store: SqliteFusionStore, ownerOf: (agent: Agent) => UsageOwner | undefined,
-  auxiliary?: NativeAuxiliaryRequests,
 ): () => void {
   return ctx.on('llm/stream', async function* (options, next): AsyncIterable<StreamChunk> {
     const agent = nativeRequestAgent(ctx, options)
     const owner = agent && ownerOf(agent)
     if (!owner || !agent) { yield* next(); return }
-    const extra = auxiliary?.get(options)
     const id = `native:${randomUUID()}`
     const key = { provider: options.provider, model: options.model, requestId: id, attemptId: id,
       contractDigest: digestOf({ host: '0.1.5-rc.2', input: 'disjoint', reasoning: 'unknown', missing: 'unknown' }) }
     let ledger = newLedger(key)
-    let revision = 0, summaryRevision = 0
+    let revision = 0
     let sequence = 0
     let lastUsage: TokenUsage | undefined
     const record: NativeUsageRecord = {
-      schemaVersion: 1, taskId: owner.taskId, sessionId: agent.id, role: owner.role, purpose: extra?.purpose ?? options.purpose ?? 'conversation', nativeInvocationId: id,
+      schemaVersion: 1, taskId: owner.taskId, sessionId: agent.id, role: owner.role, purpose: options.purpose ?? 'conversation', nativeInvocationId: id,
       ...(owner.helperParent ? { helperParent: owner.helperParent } : {}),
       maxOutputTokens: options.maxTokens ?? null,
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
-      ...(extra ? { auxiliary: { seriesId: extra.seriesId, iteration: extra.iteration } } : {}),
       startedAt: new Date().toISOString(), endedAt: null, nativeStreamInvocations: 1, upstreamHttpCalls: null,
       outcome: 'entered', ledger, actualSubscriptionChargeUsd: null, apiEquivalentCostUsd: null,
     }
     const persist = () => {
       const value = { ...record, ledger }
-      ;[revision, summaryRevision] = store.writeDocuments([
-        { id: `usage:${owner.taskId}:${id}`, expectedRevision: revision, value },
-        { id: `usage-index:${owner.taskId}:${id}`, expectedRevision: summaryRevision, value: usageSummary(value) },
-      ]) as [number, number]
+      revision = store.writeDocument(`usage:${owner.taskId}:${id}`, revision, value)
     }
     persist()
     try {

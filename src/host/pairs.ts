@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { bi } from '../bilingual.js'
 import { FUSION_MODEL, isFusionModel } from '../identity.js'
-import { keepaliveChoice } from '../profile/keepalive.js'
 import { compactorChoice } from '../profile/compactor.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { PairChoice, SettingsCatalog } from './settings.js'
@@ -73,11 +72,9 @@ function structuralPair(value: unknown): PairChoice | undefined {
   if (!raw || !lead || !worker) return undefined
   const compactorRoute = route(object(raw.compactor)?.route)
   const maxOutputTokens = object(raw.compactor)?.maxOutputTokens
-  let cacheKeepalive: PairChoice['cacheKeepalive']
-  try { cacheKeepalive = keepaliveChoice(raw.cacheKeepalive) } catch { cacheKeepalive = undefined }
   let compactor: PairChoice['compactor']
   try { compactor = compactorRoute ? compactorChoice({ route: compactorRoute, maxOutputTokens }) : undefined } catch { compactor = undefined }
-  return { lead, worker, ...(compactor === undefined ? {} : { compactor }), ...(cacheKeepalive === undefined ? {} : { cacheKeepalive }) }
+  return { lead, worker, ...(compactor === undefined ? {} : { compactor }) }
 }
 
 /** A pre-combo profile document as the choice it was saved from. */

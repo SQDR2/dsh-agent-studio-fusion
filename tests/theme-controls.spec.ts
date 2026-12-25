@@ -39,7 +39,7 @@ describe('client theme tokens', () => {
     vi.stubGlobal('document', doc)
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ schemaVersion: 1, sessionId: 's', selected: true,
       task: { id: 't', revision: 1, attention: true, stage: '等待额度', detail: 'Sidekick paused. See the reason, then continue.', verification: 'unverified',
-        usage: { calls: 18, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0, keepaliveCalls: 0,
+        usage: { calls: 18, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0,
           input: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, cacheRead: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 },
           output: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, byRole: { lead: { calls: 0, input: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, cacheRead: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, output: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 } }, worker: { calls: 0, input: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, cacheRead: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 }, output: { knownTokens: 0, reportedRequests: 0, totalRequests: 0 } } } },
         models: { lead: { provider: 'p', model: 'lead' }, worker: { provider: 'p', model: 'worker' }, compactor: null }, requests: [], tools: [], contexts: [], pendingApprovals: 0, unsettledTools: 0, automatedChecks: 0, workerId: 'w',
@@ -92,7 +92,7 @@ describe('client theme tokens', () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({
       schemaVersion: 1, sessionId: 's', selected: true, observedAt: '2026-10-26T00:00:00.000Z',
       task: { id: 't', revision: 1, attention: false, stage: '已暂停', detail: null, verification: 'unverified',
-        usage: { calls: 0, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0, keepaliveCalls: 0,
+        usage: { calls: 0, finalCalls: 0, provisionalCalls: 0, unreportedCalls: 0, compactionCalls: 0,
           actualBilledUsd: null, upstreamHttpCalls: null, byRole: { lead: role, worker: role }, input: subtotal, output: subtotal, cacheRead: subtotal },
         models: { lead: { provider: 'p', model: 'm' }, worker: { provider: 'p', model: 'm' }, compactor: null },
         requests: [], tools: [], contexts: [], unsettledTools: 0, pendingApprovals: 0, automatedChecks: 0, workerId: null },

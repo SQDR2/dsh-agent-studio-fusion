@@ -175,65 +175,6 @@ describe('role-separated permissions', () => {
   })
 })
 
-import { backfillHistory, readHistory, usageSummary } from '../src/host/history.js'
-
-describe('history projection', () => {
-  it('backfills once, uses actual routes, preserves unknowns, and never loads full task snapshots on GET', () => {
-    const { store } = setup()
-    store.writeDocument(`usage:${TASK}:one`, 0, usage('1', 'final', 30))
-    store.writeDocument(`usage:${TASK}:two`, 0, { ...usage('2', 'snapshot', 20), role: 'worker', purpose: 'compaction' })
-    store.writeDocument(`usage:${TASK}:three`, 0, usage('3', 'none'))
-    backfillHistory(store)
-    const load = vi.spyOn(store, 'load'), write = vi.spyOn(store, 'writeDocument')
-    const result = readHistory(store)
-    expect(result.totals).toMatchObject({ calls: 3, final: 1, provisional: 1, unreported: 1, input: { known: 50, reported: 2 } })
-    expect(result.groups).toHaveLength(2)
-    expect(result.groups[0]).toMatchObject({ provider: 'actual-provider', model: 'actual-model' })
-    expect(result.savingsPercent).toBeNull()
-    expect(result.actualBilledUsd).toBeNull()
-    expect(load).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled()
-    backfillHistory(store)
-    expect(load).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled()
-    expect(readHistory(store).totals).toEqual(result.totals)
-  })
-
-  it('replaces an invocation summary instead of double counting and rolls back a conflicting batch', () => {
-    const { store } = setup(), id = `usage-index:${TASK}:one`
-    store.writeDocument(id, 0, usageSummary(usage('1', 'snapshot', 25)))
-    expect(readHistory(store).totals.input.known).toBe(25)
-    store.writeDocument(id, 1, usageSummary(usage('1', 'final', 30)))
-    expect(readHistory(store).totals).toMatchObject({ calls: 1, final: 1, input: { known: 30, reported: 1 } })
-    expect(() => store.writeDocuments([{ id: 'new-index', expectedRevision: 0, value: {} },
-      { id, expectedRevision: 0, value: {} }])).toThrow()
-    expect(store.readDocument('new-index')).toBeUndefined()
-    expect(readHistory(store).totals.calls).toBe(1)
-  })
-
-  it('reports totalOutput and reasoning in HistoryTotals', () => {
-    const { store } = setup()
-    store.writeDocument(`usage:${TASK}:one`, 0, usage('1', 'final', 10))
-    backfillHistory(store)
-    let result = readHistory(store)
-    expect(result.totals.totalOutput).toBeDefined()
-    expect(result.totals.reasoning).toBeDefined()
-    // When reasoning is unknown, totalOutput is unknown:
-    expect(result.totals.totalOutput.reported).toBe(0)
-    expect(result.totals.output.known).toBeGreaterThanOrEqual(2)
-
-    // With explicit reasoning:
-    const key = { provider: 'actual-provider', model: 'actual-model', requestId: '2', attemptId: '2', contractDigest: 'native' }
-    let ledger = newLedger(key)
-    ledger = ingestDurable(ledger, { id: '2:latest', key, sequence: 1, mode: 'final',
-      bill: billFromNativeUsage({ inputTokens: 10, outputTokens: 20, reasoningTokens: 30, cacheReadTokens: 0 }) })
-    store.writeDocument(`usage:${TASK}:two`, 0, {
-      ...usage('2', 'none'), ledger,
-    })
-    backfillHistory(store)
-    result = readHistory(store)
-    expect(result.totals.totalOutput.known).toBe(50)
-    expect(result.totals.reasoning.known).toBe(30)
-  })
-})
 
 describe('task deletion', () => {
   /** No in-process Host owns the task: nothing here is running. */
@@ -320,12 +261,6 @@ describe('task deletion', () => {
     store.writeDocument(`lead-takeover:${TASK}:wo1`, 0, { taskId: TASK, reason: 'checks-still-failing' })
     store.writeDocument(`check-invocation:${TASK}:call-1`, 0, { schemaVersion: 1, taskId: TASK })
     store.writeDocument('child:worker-child', 0, { parent: PARENT, taskId: TASK })
-    backfillHistory(store)
-
-    let history = readHistory(store)
-    expect(history.totalTasks).toBe(1)
-    expect(history.totals.calls).toBe(1)
-    expect(history.takeovers.total).toBe(1)
     expect(bindings.read(PARENT)?.binding.selected).toBe(true)
 
     store.deleteTask(TASK, idle)
@@ -333,22 +268,12 @@ describe('task deletion', () => {
     expect(store.load(TASK)).toBeUndefined()
     expect(store.listTaskIds()).not.toContain(TASK)
     expect(() => store.readArtifact(TASK, art.digest)).toThrow()
-    expect(store.readDocument(`task-index:${TASK}`)).toBeUndefined()
     expect(store.readDocument(`usage:${TASK}:one`)).toBeUndefined()
-    expect(store.readDocument(`usage-index:${TASK}:one`)).toBeUndefined()
     expect(store.readDocument(`lead-takeover:${TASK}:wo1`)).toBeUndefined()
     expect(store.readDocument(`check-invocation:${TASK}:call-1`)).toBeUndefined()
     expect(store.readDocument('child:worker-child')).toBeUndefined()
 
     expect(bindings.read(PARENT)?.binding.selected).toBe(false)
-
-    history = readHistory(store)
-    expect(history.totalTasks).toBe(0)
-    expect(history.tasks).toHaveLength(0)
-    expect(history.totals.calls).toBe(0)
-    expect(history.totals.input.known).toBe(0)
-    expect(history.takeovers.total).toBe(0)
-    expect(history.takeovers.tasks).toBe(0)
   })
 
   it('deletes documents that only name the task inside their id or ticket', () => {
@@ -422,9 +347,6 @@ describe('task deletion', () => {
     const artA = store.putArtifact(TASK_A, Buffer.from('artifact A'), 'text/plain')
     const artB = store.putArtifact(TASK_B, Buffer.from('artifact B'), 'text/plain')
 
-    expect(store.readDocument(`task-index:${TASK_A}`)).toBeDefined()
-    expect(store.readDocument(`task-index:${TASK_B}`)).toBeDefined()
-
     store.writeDocument(`usage:${TASK_A}:1`, 0, { ...usage('1', 'final', 10), taskId: TASK_A })
     store.writeDocument(`usage:${TASK_B}:1`, 0, { ...usage('2', 'final', 20), taskId: TASK_B })
 
@@ -439,7 +361,6 @@ describe('task deletion', () => {
     expect(store.load(TASK_A)).toBeUndefined()
     expect(store.listTaskIds()).not.toContain(TASK_A)
     expect(() => store.readArtifact(TASK_A, artA.digest)).toThrow()
-    expect(store.readDocument(`task-index:${TASK_A}`)).toBeUndefined()
     expect(store.readDocument(`usage:${TASK_A}:1`)).toBeUndefined()
     expect(store.readDocument(`scope-expansion:${TASK_A}:exp1`)).toBeUndefined()
     expect(store.readDocument('child:child-a')).toBeUndefined()
@@ -448,7 +369,6 @@ describe('task deletion', () => {
     expect(store.load(TASK_B)).toBeDefined()
     expect(store.listTaskIds()).toContain(TASK_B)
     expect(Buffer.from(store.readArtifact(TASK_B, artB.digest))).toEqual(Buffer.from('artifact B'))
-    expect(store.readDocument(`task-index:${TASK_B}`)).toBeDefined()
     expect(store.readDocument(`usage:${TASK_B}:1`)).toBeDefined()
     expect(store.readDocument(`scope-expansion:${TASK_B}:exp1`)).toBeDefined()
     expect(store.readDocument('child:child-b')).toBeDefined()

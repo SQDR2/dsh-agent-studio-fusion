@@ -1,6 +1,5 @@
 import { bi } from '../bilingual.js'
 import type { PairProfile, PhysicalRoute } from '../contracts.js'
-import { keepaliveChoice } from '../profile/keepalive.js'
 import { compactorChoice } from '../profile/compactor.js'
 import { isFusionProvider } from '../identity.js'
 
@@ -8,7 +7,6 @@ export interface PairChoice {
   lead: PhysicalRoute
   worker: PhysicalRoute
   outputTokens?: Partial<Record<'lead' | 'worker', number>>
-  cacheKeepalive?: PairProfile['cacheKeepalive']
   compactor?: PairProfile['compactor']
 }
 export interface SettingsCatalog {
@@ -74,7 +72,6 @@ export function validatePairChoice(value: unknown, catalog: SettingsCatalog, com
     return { provider: item.provider, model: item.model,
       ...(item.reasoningEffort === undefined ? {} : { reasoningEffort: item.reasoningEffort as string }) }
   }
-  const cacheKeepalive = keepaliveChoice(raw.cacheKeepalive)
   const compactor = compactorChoice(raw.compactor)
   let outputTokens: PairChoice['outputTokens']
   if (raw.outputTokens !== undefined) {
@@ -88,7 +85,6 @@ export function validatePairChoice(value: unknown, catalog: SettingsCatalog, com
   }
   return { lead: route('lead', raw.lead), worker: route('worker', raw.worker),
     ...(outputTokens === undefined ? {} : { outputTokens }),
-    ...(cacheKeepalive === undefined ? {} : { cacheKeepalive }),
     ...(compactor === undefined ? {} : { compactor: { ...compactor, route: route('压缩 · Compaction', compactor.route) } }) }
 }
 
@@ -122,5 +118,5 @@ export function choiceFromProfile(profile: PairProfile): PairChoice {
   return { lead: profile.lead, worker: profile.worker,
     ...(profile.interactionMode !== 'model-like' && Object.keys(outputTokens).length ? { outputTokens } : {}),
     ...(profile.compactor === undefined ? {} : { compactor: profile.compactor }),
-    ...(profile.cacheKeepalive === undefined ? {} : { cacheKeepalive: profile.cacheKeepalive }) }
+    }
 }

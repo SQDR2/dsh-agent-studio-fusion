@@ -222,8 +222,8 @@ export interface PairProfile {
   promptDigests: Readonly<Record<'lead' | 'worker' | 'compact', Digest>>;
   context: Readonly<Record<Role, RoleContextPolicy>>;
   /**
-   * Per role: on, off, or 'auto' (armed once the route reports cache reads).
-   * Unset: Lead auto, Worker off.
+   * Legacy frozen-profile field, kept only so existing bindings keep their digest
+   * and stay recoverable. It no longer arms any request.
    */
   cacheKeepalive?: Readonly<Record<Role, boolean | 'auto'>>;
   /** Optional explicit summary route. Missing means the current role model. */

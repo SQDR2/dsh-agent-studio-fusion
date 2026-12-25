@@ -16,7 +16,6 @@ import type { SessionBinding } from './bindings.js'
 import { FUSION_SOURCE_KIND, isFusionSourceKind } from '../message-source.js'
 import { nativeRequestAgent } from './native-request.js'
 import { FUSION_TASK_CONTEXT, type NativeTaskContext } from './native-task-context.js'
-import type { NativeAuxiliaryRequests } from './native-auxiliary.js'
 import { routeNativeCompaction } from './native-compaction.js'
 
 /** Observe the live role's window, not cumulative usage. The native pre-step
@@ -40,7 +39,7 @@ interface ContextCheck {
   route: PhysicalRoute
   measurement: TokenMeasurement
   budget: number
-  purpose: GenerateOptions['purpose'] | 'conversation' | 'cache-keepalive'
+  purpose: GenerateOptions['purpose'] | 'conversation'
   logRevision: number
   nativeBaseline: string
   minimumRetainedInputTokens: number
@@ -54,7 +53,6 @@ export class NativeContextGuard {
     readonly owner: (agent: Agent) => Owner | undefined,
     readonly blocked: (owner: Owner, reason: string) => void,
     readonly taskContext?: NativeTaskContext,
-    readonly auxiliary?: NativeAuxiliaryRequests,
     readonly route?: (binding: SessionBinding, role: Role) => PhysicalRoute) {}
 
   async measure(agent: Agent, owner: Owner, request: GenerateOptions): Promise<ContextCheck> {
@@ -91,7 +89,7 @@ export class NativeContextGuard {
     const measurement: TokenMeasurement = {
       // A separately routed summary reads only its selected region. The role's
       // full-history usage anchor cannot price this different model's request.
-      inputTokens: this.auxiliary?.get(request) || separateCompactor ? actual : Math.max(replay.totalTokens, actual), reservedOutputTokens: Number(output), contextWindow,
+      inputTokens: separateCompactor ? actual : Math.max(replay.totalTokens, actual), reservedOutputTokens: Number(output), contextWindow,
       safetyTokens: safetyTokens(contextWindow, policy, 'heuristic'), quality: 'heuristic',
       requestDigest: digestOf({ ...config, messages, tools, system, purpose: request.purpose }),
     }
@@ -99,7 +97,7 @@ export class NativeContextGuard {
     // larger prefix; it is still subject to the physical window and spend cap.
     const effectivePolicy = request.purpose === 'compaction' ? { ...policy, targetInputTokens: contextWindow } : policy
     return { route, measurement, budget: inputBudget(effectivePolicy, contextWindow, Number(output), 'heuristic'),
-      purpose: this.auxiliary?.get(request)?.purpose ?? request.purpose ?? 'conversation', logRevision: replay.logRevision,
+      purpose: request.purpose ?? 'conversation', logRevision: replay.logRevision,
       nativeBaseline: replay.baseline.kind, minimumRetainedInputTokens }
   }
 
@@ -109,7 +107,6 @@ export class NativeContextGuard {
     const disposeStream = this.ctx.on('llm/stream', async function* (request, next): AsyncIterable<StreamChunk> {
       const agent = nativeRequestAgent(guard.ctx, request), owner = agent && guard.owner(agent)
       if (!agent || !owner) { yield* next(); return }
-      const auxiliary = guard.auxiliary?.get(request)
       ready(agent, request)
       if (owner.binding.profile.interactionMode === 'model-like') {
         // The native compactor and actual physical adapter own window/defaults.
@@ -126,7 +123,7 @@ export class NativeContextGuard {
       }
       catch (error) {
         const reason = `Fusion 上下文检查失败：${error instanceof Error ? error.message : String(error)}`
-        if (!auxiliary && request.purpose !== 'session-title') guard.blocked(owner, reason)
+        if (request.purpose !== 'session-title') guard.blocked(owner, reason)
         yield { type: 'finish', reason: { kind: 'error', failure: llmFailure(reason, 'FUSION_CONTEXT_UNAVAILABLE').failure } }
         return
       }
@@ -138,7 +135,7 @@ export class NativeContextGuard {
       if (!accepted) {
         const reason = `Fusion 上下文 ${check.measurement.inputTokens} 超过本轮预算 ${check.budget}（估算）`
         if (isAgentLoopRequest(request) && request.purpose === undefined) guard.#rejected.set(agent, { owner, recordId, ...check })
-        else if (!auxiliary && request.purpose !== 'session-title') guard.blocked(owner, reason)
+        else if (request.purpose !== 'session-title') guard.blocked(owner, reason)
         yield { type: 'finish', reason: { kind: 'error', failure: llmFailure(reason, FUSION_CONTEXT_BUDGET).failure } }
         return
       }

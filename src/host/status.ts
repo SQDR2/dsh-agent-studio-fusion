@@ -8,11 +8,7 @@ import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { StatusIndex } from '../task/status-index.js'
 import type { FusionStatus } from '../status.js'
 import type { NativeUsageRecord } from './native-usage.js'
-import { computeSavings, type Savings } from '../usage/cost.js'
-import { PRICE_CARDS_CHECKED, priceCardFor, type PriceOverrides } from '../usage/price-cards.js'
-import type { UsageLedgerV2 } from '../usage/ledger.js'
 import { BindingRepository } from './bindings.js'
-import { readPriceSettings } from './price-settings.js'
 
 /** English copies of the stage and detail texts; the client shows them when DSH runs in English. */
 const EN: Record<string, string> = {
@@ -158,7 +154,6 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
     && (plan?.expiresAt === undefined || plan.expiresAt > Date.now())
     && plan?.sessionId === sessionId && plan.taskId === taskId && plan.id && plan.text && plan.revision && plan.revision === head?.revision
     && !store.readDocument(`implementation-review:${taskId}:${plan.id}`) ? { id: plan.id, revision: plan.revision } : undefined
-  const costs = taskCosts(store, taskId, modelControl?.routes.lead ?? binding.profile.lead)
   return { ...base, task: { id: taskId, revision: state.revision, ...stage, stageEn: english(stage.stage)!,
     detailEn: 'detailEn' in stage && stage.detailEn ? stage.detailEn : english(stage.detail) ?? null, ...(modelControl ? { modelControl } : {}), verification: state.verification,
     ...(pendingPlan ? { pendingPlan, attention: true } : {}),
@@ -167,50 +162,10 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
     models: { lead: modelControl?.routes.lead ?? binding.profile.lead, worker: modelControl?.routes.worker ?? binding.profile.worker, compactor: binding.profile.compactor?.route ?? null },
     ...(permissions ? { permissions } : {}),
     ...facts,
-    ...costs,
     automatedChecks: Array.isArray((runtime as { checks?: unknown[] } | undefined)?.checks) && runtime?.taskId === taskId
       ? (runtime as { checks: unknown[] }).checks.length : null,
     pendingApprovals: state.control.pendingApprovalIds.length,
     recovering: state.control.recovering,
     outcomeUnknown: state.control.outcomeUnknown,
-  } }
-}
-
-/**
- * What this task cost, and what the Sidekick saved against the Lead.
- *
- * Read from the recorded usage rows rather than accumulated at request time: a
- * cost figure that only appears while the Host is running would be absent from
- * every historical task, which is exactly where the user wants to compare.
- * The `usage` block the index already produces stays the authority on token
- * counts; this adds money and says how many requests it covers.
- */
-function taskCosts(store: SqliteFusionStore, taskId: string, lead: { provider: string; model: string }): Pick<NonNullable<FusionStatus['task']>, 'cost'> {
-  const overrides: PriceOverrides = readPriceSettings(store)
-  const requests: { role: 'lead' | 'worker'; provider: string; model: string; ledger: UsageLedgerV2 }[] = []
-  for (const id of store.listDocumentIds(`usage:${taskId}:`)) {
-    const row = store.readDocument(id)?.value as NativeUsageRecord | undefined
-    if (!row || row.schemaVersion !== 1 || !row.ledger) continue
-    requests.push({ role: row.role, provider: row.ledger.key.provider, model: row.ledger.key.model, ledger: row.ledger })
-  }
-  const savings: Savings = computeSavings(requests, lead, overrides)
-  return { cost: {
-    // Never a bill: DSH reports no per-request billed amount, and subscription
-    // routes are not billed per token. This is what the tokens would cost at list.
-    apiEquivalentUsd: savings.actual.complete ? savings.actual.totalUsd : null,
-    actualBilledUsd: null,
-    leadEquivalentUsd: savings.leadEquivalentUsd,
-    savedUsd: savings.savedUsd,
-    savedPercent: savings.savedPercent,
-    /** Requests included in the saving comparison (priced on both sides). */
-    basis: savings.basis,
-    priced: savings.actual.complete,
-    unpriced: savings.actual.unpriced,
-    incomplete: savings.actual.incomplete,
-    unknown: savings.actual.unknown,
-    /** Which models have no rate, so the panel can offer to add one. */
-    unpricedModels: [...new Set(requests.filter(request => !priceCardFor(request.provider, request.model, overrides))
-      .map(request => request.model))].slice(0, 8),
-    checked: PRICE_CARDS_CHECKED,
   } }
 }

@@ -89,12 +89,12 @@ In role-separated mode the Lead summarizes findings in chat. The plan card shows
 - **Send feedback** returns comments to the Lead. Every revision needs its own confirmation. Old cards and repeated clicks cannot dispatch again.
 - **Cancel** stops the proposed handoff. An interrupted host, changed session or bridge timeout invalidates a pending review.
 
-In-scope rework can proceed. Expanded scope, revised checks and new requirements need confirmation. With Fusion selected, click the top-right progress entry to inspect progress, collaboration and recovery options; full usage, history and diagnostics live in the Fusion panel in the left sidebar or `/fusion status`.
+In-scope rework can proceed. Expanded scope, revised checks and new requirements need confirmation. With Fusion selected, click the top-right progress entry to inspect progress, collaboration and recovery options; diagnostics live in the Fusion panel in the left sidebar or `/fusion status`, and token usage comes from DSH's own record at the bottom of the conversation.
 
 ### Collaboration during implementation
 
 - **Observe or request review.** Viewing status consumes no model request. Request Lead review schedules an inspection at the next safe step and coalesces duplicate requests. With no reviewable code the Lead evaluates progress only. Neither replaces final acceptance checks.
-- **Send directed feedback.** Address the Sidekick or a running helper through the Lead. Feedback cannot expand permissions. Omit credentials. Historical collaboration pages never restart agents.
+- **Send directed feedback.** Address the Sidekick or a running helper through the Lead. Feedback cannot expand permissions. Omit credentials. Collaboration pages are read-only and never restart agents.
 - **Plan the first checkpoint.** For cross-module or repetitive changes, specify a representative `firstSlice`. A supervised implementation also defaults to a first checkpoint when it has three or more path grants, or when a granted path contains a clear high-risk segment (`auth`, `payment`, `security`, `migration`, `permissions` and similar) matched as a whole path segment — never a substring such as `canvasapi`; a test file inside an `auth` folder does match. Grant count is not module count: explicitly request a slice for a broad directory. Review happens between requests, not inside a running command. Use `block=false` with `parallelWork` for valuable independent read-only Lead work.
 - **Share helpers.** Call `fusion_team` without assignments to discover routes. Lead helpers are read-only. Sidekick helpers may receive subsets of approved paths; no helper shell or recursive delegation. Plugin setting `maxActiveHelpers` defaults to 4 (1–16). `resume` reuses a completed helper for the same parent and task, not its write grants. AGY and configured ACP routes are excluded as helpers.
 - **Recover and measure.** `fusion_memory` retrieves work notes, pending decisions and usage on demand. Notes do not change authority. Totals include helper usage once; tokens are not charges and missing usage is not zero. If helper writes are uncertain, inspect files and processes before recovery rather than redispatching. A plain chat recovery lifts only recoverable waits and never fabricates a new intent; quota/credential hard stops need a route change or an explicit continue. A scheduled continuation is bound to the control mode and pause sequence at creation: if the user pauses or stops the task after scheduling, the timer does not resume it; a new user message also cancels it. A timer firing while the task is still running may retry one quota wait, matching the existing one-shot schedule behaviour.
@@ -110,8 +110,6 @@ Use a DSH Web host with plugin records and a matching Fusion client. Hosts witho
 **Another restricted exception is a literal UI dimension change**: only when the user's single text-only request is exactly one UI dimension change (for example `统一将行高从36px改为32px` or the English equivalent), the scope is 1–8 non-protected, non-shared CSS/SCSS files or a supported Dart `height`/`width`, with exactly one literal replacement per file, no other instruction, issue, extra authority or other value, and the acceptance command is either empty or only `git diff --check`, may the host let the Lead apply that one replacement after the normal plan approval. Protected/shared paths, non-UI logic, extra work, other values or unsupported checks fall back to ordinary delegation before approval; if the post-edit check fails, the direct run stops immediately and keeps the applied evidence rather than falling back to ordinary delegation. Every direct run is recorded durably, failures keep the applied evidence and the same request is never replayed.
 
 **The one exception is a restricted takeover**: the host unlocks it only when the Sidekick demonstrably cannot finish (still failing after 2 rework rounds, step limit reached, repeated stalls). The Lead may then change only the files the task allows, must pass the same acceptance, and returns to read-only afterwards.
-
-**Cache keepalive does not spend requests for you**: during a paired handoff the Lead's keepalive is off by default unless you turn it on for the combo. When on, it renews the cache at the model's default interval, and a model without prompt caching never pays for pings.
 
 **Risks and limits (no saving or completion promise)**: this plugin makes no cost guarantee; the historical benchmark is the record of one measurement, with small samples and Python only, and does not extrapolate to the current version's saving or completion rate. The restricted direct lane covers only a proven unique literal substitution, has no independent review, and checks only `git diff --check`; it is not general writing or independent acceptance. `requirementLines` and the collaboration projection rely only on confirmable recorded events, never private reasoning. High-risk segment matching is a conservative hint and never replaces human review.
 
@@ -132,7 +130,7 @@ The `/fusion` commands read and write local state directly and **never call a mo
 
 | Command | What it does |
 |---|---|
-| `/fusion status` | Current task id, phase, control state, unfinished native operations (reports only the usage actually recorded; no cost promise) |
+| `/fusion status` | Current task id, phase, control state, unfinished native operations |
 | `/fusion pause` | Pause the task (progress, workspace and the Sidekick session are kept) |
 | `/fusion resume` | Let it run once more |
 | `/fusion recover [--effects-stopped] <inspection note>` | Interrupted-work check: confirm the commands and child processes the last Host started have stopped, then open the gate |
@@ -229,25 +227,6 @@ The `mcpBridge` / `permissionMode` / `agy_tool` trio above is **agy-only**, beca
 
 </details>
 
-## Cache keepalive
-
-Active keepalive is **off by default** while the Lead and Sidekick work in roles. A closed keepalive can still hit the cache, it just sends no request to renew it. Keepalive sends extra model requests, may be billed, and does not guarantee a hit.
-
-Settings are **shared per provider and model**, independent of the combo. When one model appears in several combos, the panel lists a single row and shows the first combo that has it as its Lead, otherwise the first that has it as its Sidekick.
-
-<details>
-<summary>Priority, what the panel controls, and what an enabled ping does</summary>
-
-- **Priority**: your choice for one model wins, then the combo's older per-role setting, then the role default (off for the Sidekick, and off for the Lead of a paired handoff), and finally the provider's documented default. The panel shows the effective value, its source, and which value **Reset** would restore, even while your override is in effect.
-- **Default intervals** come from each provider's documentation, covering the vendors of the Artificial Analysis top 20, matched by model name (`gpt-*`, `claude-*`, `gemini-*`, `glm-*`, `grok-*`, `kimi-*`, `deepseek-*`, …). Plans billed per request — the [dsh-oauth-login](https://github.com/aa2246740/dsh-oauth-login) routes — default to off, since every ping counts as a request.
-- **Four choices**: default, auto, on, off. **Auto** starts only after this model has actually reported cache hits, so a model without caching sends no ping. **Off** hides the interval and the suggestion, because no ping is sent at all.
-- **Automatic adjustment** applies only once you enable it: the interval shortens only when 3 of the last 5 pings at it missed (an occasional random eviction does not count). It never lengthens on its own. When a wider interval looks safe, the page suggests it and you decide.
-- **The panel's figures come in two lines**: waits (whether the prefix was still cached after a wait, how many tokens came from cache, how many input tokens), and keepalive pings (how many were sent, how many hit, how many tokens they read). A count of zero shows as zero.
-
-</details>
-
-**Bridged routes carry no zero-wake guarantee**: the wait slices of the `agy` and ACP routes can still wake the Lead, and that path is unverified. A direct combo keeps zero reasoning, zero polling and zero keepalive requests across 10, 30 and 60 minutes of a paired default wait, which automated tests cover.
-
 ## Measured (historical benchmark)
 
 <details>
@@ -289,7 +268,7 @@ These are the records of **that measurement**, not a promise about the current v
 <details>
 <summary>Where the data lives, and upgrading from an older name</summary>
 
-- **Fusion's own records**: briefs, check results, usage, cache statistics and settings in `$DSH_HOME/plugins/dsh-agent-studio-fusion/state.sqlite` (`DSH_HOME` defaults to `~/.dsh`).
+- **Fusion's own records**: briefs, check results, usage and settings in `$DSH_HOME/plugins/dsh-agent-studio-fusion/state.sqlite` (`DSH_HOME` defaults to `~/.dsh`).
 - **Upgrading from an older name**: the `dsh-fusion`, `dsh-model-fusion` and `dsh-agent-studio` directories are **migrated** wholesale on first start, so existing tasks, usage and settings survive. Across filesystems it falls back to copying the database plus its `-wal`/`-shm`/`-journal`, removing only the files it copied.
 - **Built-in Antigravity**: work state stays where the standalone plugin kept it — runtime overrides, session bindings, media cache and warmup history in `$DSH_HOME/agy-worker/`. The account pool is this plugin's `$DSH_HOME/agy-accounts/pool.json`, with each isolated account HOME at `$DSH_HOME/agy-accounts/<id>/`. Upstream read that pool from `DSH_STATE_DIR`, so only an installation that set it needs the one-time copy in [docs/MIGRATION-AGY.md](docs/MIGRATION-AGY.md). Nothing moves automatically, and uninstalling this package deletes neither directory.
 - **The conversations themselves** are stored by DSH, and Fusion uploads nothing else. To clear its records, quit DSH and delete that sqlite file — settings go with it.

@@ -40,7 +40,7 @@ function paused(code: string, options: { worker?: string; seed?: boolean; settle
   } }
   const control = new NativeModelControl(ctx as never, store, {
     owner: () => undefined, resolve: (options.resolve as never) ?? (async () => { throw new Error('unused') }),
-    pause: async () => undefined, resume: async () => undefined, settled: () => options.settled ?? true, stopAuxiliary: () => undefined,
+    pause: async () => undefined, resume: async () => undefined, settled: () => options.settled ?? true,
   })
   control.failure(session, 'lead', { code, message: code })
   if (options.worker) control.failure(session, 'worker', { code: options.worker, message: options.worker })

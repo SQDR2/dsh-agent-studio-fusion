@@ -50,15 +50,11 @@ import { FusionCatalogAdapter, FUSION_PROVIDER, FUSION_MODEL, installNativeFusio
 import { executeSingleTool, type ScopedToolService } from '../src/host/tool-seam.js'
 import { FUSION_TASK_CONTEXT } from '../src/host/native-task-context.js'
 import { isFusionSourceKind } from '../src/message-source.js'
-import { KEEPALIVE_ATTEMPTS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROMPT } from '../src/host/native-keepalive.js'
-import type { KeepaliveClock, KeepaliveRecord } from '../src/host/native-keepalive.js'
 import type { NativeUsageRecord } from '../src/host/native-usage.js'
 import { NativeRequestBudget, authorizeConfiguredPair } from '../src/host/native-budget.js'
 import { readFusionStatus } from '../src/host/status.js'
 import { normalizeFailureCode, readModelControl, userContinuationWaits } from '../src/host/native-model-control.js'
 import { isRecoveryMessage } from '../src/host/native-plan.js'
-import { readHistory } from '../src/host/history.js'
-import { ManualKeepaliveClock } from './fixtures/keepalive-clock.js'
 import { NativeFusionActivity, readFusionActivity, readHistoricalFusionActivity } from '../src/host/native-activity.js'
 import { activityRows } from '../src/client/activity-model.js'
 
@@ -89,7 +85,7 @@ function holdLeadForFollowup(adapter: MockAdapter, initialLeadResponses = 2) {
 
 type Script = ConstructorParameters<typeof MockAdapter>[0]
 async function setup(script: Script, workerScript?: Script, options: {
-  keepalive?: { lead: boolean; worker: boolean }; clock?: KeepaliveClock; auxiliaryScript?: Script; maxRequests?: number; workerTarget?: number; jobs?: boolean; commandMaxSeconds?: number
+  budget?: boolean; maxRequests?: number; workerTarget?: number; jobs?: boolean; commandMaxSeconds?: number
   outputTokens?: { lead: number; worker: number }
   retryMode?: 'normal' | 'always'
   parentMaxTokens?: number
@@ -185,17 +181,13 @@ async function setup(script: Script, workerScript?: Script, options: {
     })
   }
   const workerAdapter = workerScript && new MockAdapter(workerScript)
-  const auxiliaryAdapter = options.auxiliaryScript && new MockAdapter(options.auxiliaryScript)
   const modelContext = { window: 128_000 }
   class ContextAdapter extends MockAdapter {
     override providerRetryPolicy() {
       return options.retryMode ? resolveRetryPolicy({ mode: options.retryMode, backoff: { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 } }, 'fixture') : undefined
     }
     override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-      if (auxiliaryAdapter && options.maxTokens === 1) {
-        this.requests.push(options)
-        yield* auxiliaryAdapter.stream(options)
-      } else if (workerAdapter && options.model === 'worker') {
+      if (workerAdapter && options.model === 'worker') {
         this.requests.push(options)
         yield* workerAdapter.stream(options)
       } else yield* super.stream(options)
@@ -258,7 +250,6 @@ async function setup(script: Script, workerScript?: Script, options: {
   installModelSelection(parent.ctx, selectionRef)
   const prompts = loadPromptBundle()
   const profile = completeProfile({ id: 'fusion-auto', version: 'faithful-v1', enabled: true,
-    ...(options.keepalive ? { cacheKeepalive: options.keepalive } : {}),
     context: {
       lead: options.outputTokens ? { reserveOutputTokens: options.outputTokens.lead } : {},
       worker: { ...(options.workerTarget ? { targetInputTokens: options.workerTarget } : {}),
@@ -267,14 +258,13 @@ async function setup(script: Script, workerScript?: Script, options: {
     ...(options.modelLike ? { interactionMode: 'model-like' } : {}),
     ...(options.enforcedWorkflow ? { workflowPolicy: options.enforcedWorkflow === true ? 'enforced-v1' : options.enforcedWorkflow } : {}), lead: options.bridgeLead ? { provider: 'antigravity', model: 'lead' } : { provider: 'test-native', model: 'lead' },
     worker: options.bridgeTransport ? { provider: 'antigravity', model: 'worker' } : { provider: 'test-native', model: 'worker' }, dataPolicyId: 'fixture-only' }, prompts)
-  const budget = options.keepalive && new NativeRequestBudget(store)
+  const budget = options.budget && new NativeRequestBudget(store)
   const authorization = budget && authorizeConfiguredPair(store, [profile.lead, profile.worker], {
     acknowledgeAccountUsage: true, acknowledgeUnknownCost: true, validHours: 1,
     maxNativeRequests: options.maxRequests ?? 100, maxReservedOutputTokens: 1_000_000,
   })
   const coordinator = new FusionCoordinator(ctx, store, { allowLocalAdjustments: options.allowLocalAdjustments, profile: { profile, prompts }, leaseRoot: join(root, 'leases'),
-    workerTools: [...(options.jobs ? [shellTool, 'job_output', 'job_kill'] : [shellTool]), ...(options.files ? ['read', 'write', 'edit'] : [])], keepaliveClock: options.clock,
-    commandMaxSeconds: options.commandMaxSeconds,
+    workerTools: [...(options.jobs ? [shellTool, 'job_output', 'job_kill'] : [shellTool]), ...(options.files ? ['read', 'write', 'edit'] : [])],     commandMaxSeconds: options.commandMaxSeconds,
     maxWorkerSteps: options.maxWorkerSteps, maxReworkRounds: options.maxReworkRounds,
     authorizeRequest: () => { /* scripted in-process adapter: no upstream or bill */ },
     reserveRequest: request => { budget && budget.reserve(request, request.maxTokens!) } })
@@ -970,7 +960,7 @@ describe('bounded Worker continuations', () => {
     const { ctx, parent, coordinator, adapter, store, taskId, authorization } = await setup([
       delegate(), feedback('continue-1'), feedback('continue-2'), feedback('continue-3'), review('accept'), textResponse('Implemented and checked.'),
     ], [maxTokensResponse('Incomplete first turn.'), maxTokensResponse('Incomplete second turn.'), maxTokensResponse('Incomplete third turn.'), edit(), report()], {
-      adapterOutput: { lead: 12000, worker: 16000 }, keepalive: { lead: false, worker: false },
+      adapterOutput: { lead: 12000, worker: 16000 }, budget: true,
     })
     const activations: unknown[] = [], edits: string[] = []
     ctx.on('agent/created', ({ agent }) => { if (agent.session.header.parentSession === parent.id) activations.push(agent) })
@@ -1018,7 +1008,7 @@ describe('bounded Worker continuations', () => {
     const { parent, coordinator, adapter, store, taskId, authorization } = await setup([
       delegate(), feedback('continue-1'), feedback('continue-2'), feedback('over-budget'), textResponse('Must not be requested.'),
     ], [maxTokensResponse('Incomplete.'), maxTokensResponse('Incomplete.'), maxTokensResponse('Incomplete.')], {
-      maxRequests: 6, keepalive: { lead: false, worker: false },
+      maxRequests: 6, budget: true,
     })
     await run(parent)
     expect(adapter.requests).toHaveLength(6)
@@ -1082,7 +1072,7 @@ describe('last admitted Worker request', () => {
   it('allows the report produced by the last admitted request and completes the bound review', async () => {
     const { parent, coordinator, adapter, taskId, store, authorization } = await setup([
       delegate(), review('accept'), textResponse('Implemented and checked.'),
-    ], [edit(), report()], { maxWorkerSteps: 2, keepalive: { lead: false, worker: false } })
+    ], [edit(), report()], { maxWorkerSteps: 2, budget: true })
     parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Fix addition and verify it.' }] }))
     await parent.whenIdle()
     expect(adapter.requests.filter(request => request.model === 'worker')).toHaveLength(2)
@@ -1868,7 +1858,7 @@ describe('automatic role response limits', () => {
       review('rework'), toolCallResponse('correct-again', 'fusion_rework', { feedback: 'Correct subtraction to addition.' }),
       review('accept'), textResponse('Implemented and checked.'),
     ], [report('first-candidate'), edit(), report('corrected-candidate')], {
-      parentMaxTokens: 3000, adapterOutput: { lead: 12000, worker: 16000 }, keepalive: { lead: false, worker: false },
+      parentMaxTokens: 3000, adapterOutput: { lead: 12000, worker: 16000 }, budget: true,
     })
     const activations: unknown[] = []
     ctx.on('agent/created', ({ agent }) => { if (agent.session.header.parentSession === parent.id) activations.push(agent) })
@@ -1894,7 +1884,7 @@ describe('automatic role response limits', () => {
 
   it('honors exact adapter caps and reserves the full effective caps in the shared ledger', async () => {
     const { parent, adapter, store, authorization } = await setup([delegate(), review('accept'), textResponse('Implemented and checked.')],
-      [edit(), report()], { adapterOutput: { lead: 12000, worker: 16000 }, keepalive: { lead: false, worker: false } })
+      [edit(), report()], { adapterOutput: { lead: 12000, worker: 16000 }, budget: true })
     parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Fix addition and verify it.' }] }))
     await parent.whenIdle()
     expect(adapter.requests.some(request => request.model === 'lead')).toBe(true)
@@ -3376,291 +3366,7 @@ describe('complete native Fusion workflow', () => {
   })
 })
 
-const keepaliveRecords = (store: SqliteFusionStore) => store.listDocumentIds('keepalive:').map(id => store.readDocument(id)!.value as KeepaliveRecord)
 const nativeUsage = (store: SqliteFusionStore) => store.listDocumentIds('usage:').map(id => store.readDocument(id)!.value as NativeUsageRecord)
-async function backgroundKeepalive(options: { auxiliary?: Script; maxRequests?: number; enabled?: boolean; lead?: Script; worker?: Script } = {}) {
-  const clock = new ManualKeepaliveClock()
-  const fixture = await setup(options.lead ?? [delegate(false), textResponse('Worker started.')], options.worker ?? ['hang'], {
-    clock, ...(options.enabled === false ? {} : { keepalive: { lead: true, worker: false } }),
-    auxiliaryScript: options.auxiliary ?? [textResponse('x')], maxRequests: options.maxRequests,
-  })
-  fixture.parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Correct addition.' }] }))
-  await fixture.parent.whenIdle()
-  await waitForNative(() => expect(fixture.adapter.requests.filter(request => request.model === 'worker')).toHaveLength(1))
-  return { ...fixture, clock }
-}
-
-describe('optional native cache keepalive', () => {
-  it('retains the admitted prefix, uses public admission/accounting, and never writes auxiliary output or tools to either Session', async () => {
-    const ping = toolCallResponse('aux-tool-must-not-execute', shellTool, { command: shellCommand('touch unwanted', "[IO.File]::WriteAllText((Join-Path $PWD 'unwanted'),'')"), description: 'Must not run' })
-    ping.splice(ping.findIndex(chunk => chunk.type === 'usage'), 1,
-      { type: 'usage', usage: { inputTokens: 2, outputTokens: 1, cacheReadTokens: 91 } })
-    const { parent, ctx, coordinator, adapter, store, clock, taskId, authorization, workspace } = await backgroundKeepalive({ auxiliary: [ping] })
-    const child = ctx.agents.get(SessionId(coordinator.state(taskId).acceptedChild!))!
-    const parentEvents = parent.session.snapshotEvents(), childEvents = child.session.snapshotEvents()
-    const prefix = adapter.requests.filter(request => request.model === 'lead').at(-1)!
-    const frozenInput = structuredClone(prefix.messages)
-    clock.advance(KEEPALIVE_INTERVAL_MS - 1)
-    expect(adapter.requests).toHaveLength(3)
-    clock.advance(1)
-    await waitForNative(() => expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')?.outcome).toBe('tool-calls'))
-    const request = adapter.requests.at(-1)!
-    expect(request).toMatchObject({ model: 'lead', maxTokens: 1, sessionId: parent.id })
-    expect(request.purpose).toBeUndefined()
-    expect(request.messages.slice(0, -1)).toEqual(frozenInput)
-    expect(request.messages.at(-1)).toMatchObject({ role: 'user', content: [{ type: 'text', text: KEEPALIVE_PROMPT }] })
-    expect(request.tools).toEqual(prefix.tools)
-    expect(parent.session.snapshotEvents()).toEqual(parentEvents)
-    expect(child.session.snapshotEvents()).toEqual(childEvents)
-    expect(() => readFileSync(join(workspace, 'unwanted'))).toThrow()
-    expect(clock.timers.size).toBe(1)
-    const usage = nativeUsage(store).filter(row => row.purpose === 'cache-keepalive')
-    expect(usage).toMatchObject([{ taskId, role: 'lead', auxiliary: { iteration: 1 }, nativeStreamInvocations: 1,
-      upstreamHttpCalls: null, actualSubscriptionChargeUsd: null, apiEquivalentCostUsd: null }])
-    expect(store.readDocument(`budget:${authorization && authorization.authorizationId}`)?.value).toMatchObject({ requests: 4, reservedOutputTokens: 24_001 })
-    const checks = store.listDocumentIds(`context-request:${taskId}:`).map(id => store.readDocument(id)!.value)
-    expect(checks).toEqual(expect.arrayContaining([expect.objectContaining({ purpose: 'cache-keepalive', admitted: true,
-      measurement: expect.objectContaining({ reservedOutputTokens: 1 }) })]))
-  })
-
-  it('uses 285-second wake deadlines, at most 11 serial attempts, and stops without recursive scheduling', async () => {
-    const { clock, adapter, store } = await backgroundKeepalive({ auxiliary: Array.from({ length: KEEPALIVE_ATTEMPTS }, () => textResponse('x')) })
-    for (let i = 1; i <= KEEPALIVE_ATTEMPTS; i++) {
-      clock.advance(KEEPALIVE_INTERVAL_MS)
-      await waitForNative(() => expect(keepaliveRecords(store).some(row => row.successes === i)).toBe(true))
-      expect(adapter.requests.filter(request => request.maxTokens === 1)).toHaveLength(i)
-    }
-    expect(clock.timers.size).toBe(0)
-    expect(keepaliveRecords(store)).toEqual(expect.arrayContaining([expect.objectContaining({ attempts: 11, successes: 11, state: 'stopped', stopReason: 'attempt-limit' })]))
-    clock.advance(KEEPALIVE_INTERVAL_MS * 12)
-    expect(adapter.requests).toHaveLength(14)
-  })
-
-  it('deducts generation time from the first delay and schedules the next deadline before awaiting a slow ping', async () => {
-    const clock = new ManualKeepaliveClock()
-    const { parent, store, adapter } = await setup([delegate(false), () => { clock.time += 120_000; return textResponse('Working.') }], ['hang'], {
-      clock, keepalive: { lead: true, worker: false }, auxiliaryScript: [() => { clock.time += 200_000; return textResponse('x') }, textResponse('y')],
-    })
-    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Fix it.' }] }))
-    await parent.whenIdle()
-    expect(clock.time).toBe(120_000)
-    expect([...clock.timers.values()].map(row => row.at)).toEqual([285_000])
-    clock.advance(165_000)
-    await waitForNative(() => expect(keepaliveRecords(store).some(row => row.successes === 1)).toBe(true))
-    expect(clock.time).toBe(485_000)
-    expect([...clock.timers.values()].map(row => row.at)).toEqual([570_000])
-    clock.advance(85_000)
-    await waitForNative(() => expect(adapter.requests.filter(request => request.maxTokens === 1)).toHaveLength(2))
-  })
-
-  it('stops on failure and does not infer absent usage fields or refund reservations', async () => {
-    const { clock, adapter, store, authorization } = await backgroundKeepalive({ auxiliary: [] })
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(keepaliveRecords(store).some(row => row.stopReason === 'request-failed')).toBe(true))
-    expect(clock.timers.size).toBe(0)
-    expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')).toMatchObject({ outcome: 'error',
-      upstreamHttpCalls: null, actualSubscriptionChargeUsd: null, apiEquivalentCostUsd: null })
-    expect(store.readDocument(`budget:${authorization && authorization.authorizationId}`)?.value).toMatchObject({ requests: 4, reservedOutputTokens: 24_001 })
-    clock.advance(KEEPALIVE_INTERVAL_MS * 2)
-    expect(adapter.requests).toHaveLength(4)
-  })
-
-  it('makes no ping when the shared request allowance is exhausted', async () => {
-    const { clock, adapter, store } = await backgroundKeepalive({ maxRequests: 3 })
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(keepaliveRecords(store).some(row => row.stopReason === 'request-failed')).toBe(true))
-    expect(adapter.requests).toHaveLength(3)
-    expect(nativeUsage(store).filter(row => row.purpose === 'cache-keepalive')).toEqual([])
-    expect(clock.timers.size).toBe(0)
-  })
-
-  it('aborts and drains an in-flight ping on pause, retaining its reservation and requiring a fresh normal generation after resume', async () => {
-    const { parent, coordinator, store, adapter, clock } = await backgroundKeepalive({ auxiliary: ['hang-slow'] })
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(adapter.requests).toHaveLength(4))
-    const signal = adapter.requests.at(-1)!.signal!
-    await coordinator.pause(parent)
-    expect(signal.aborted).toBe(true)
-    expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')?.outcome).toBe('aborted')
-    expect(clock.timers.size).toBe(0)
-    await coordinator.resume(parent, 'scripted-fixture')
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(4)
-  })
-
-  it('drains old auxiliary work before a replacement AgentLoop request and stops when the runtime closes', async () => {
-    const { parent, coordinator, adapter, store, clock } = await backgroundKeepalive({
-      auxiliary: ['hang-slow'], lead: [delegate(false), textResponse('Working.'), textResponse('Still working.')],
-    })
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(adapter.requests).toHaveLength(4))
-    const old = adapter.requests.at(-1)!
-    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Please keep going.' }] }))
-    await parent.whenIdle()
-    expect(old.signal?.aborted).toBe(true)
-    expect(adapter.requests).toHaveLength(5)
-    expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')?.outcome).toBe('aborted')
-    expect(clock.timers.size).toBe(1)
-    await coordinator.close()
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(5)
-  })
-
-  it('invalidates the timer before a public compaction call and never starts one from an auxiliary call', async () => {
-    const { ctx, parent, store, adapter, clock } = await backgroundKeepalive({ lead: [delegate(false), textResponse('Working.'), textResponse('Summary.')] })
-    for await (const _ of ctx.llm.stream({ provider: 'test-native', model: 'lead', sessionId: parent.id,
-      purpose: 'compaction', maxTokens: 100, messages: [createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Summarize.' }] })] })) { /* drain native summary */ }
-    expect(keepaliveRecords(store)).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'stopped', stopReason: 'compaction' })]))
-    expect(nativeUsage(store).some(row => row.purpose === 'compaction')).toBe(true)
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(4)
-  })
-
-  it('stops the idle Lead loop when its background Worker finishes', async () => {
-    const { ctx, coordinator, taskId, clock, adapter } = await backgroundKeepalive()
-    const child = ctx.agents.get(SessionId(coordinator.state(taskId).acceptedChild!))!
-    child.cancel({ kind: 'user' }, { keepInbox: true })
-    await child.whenIdle()
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    expect(adapter.requests).toHaveLength(3)
-  })
-
-  it('unset stays unarmed without cache evidence and leaves ordinary sessions without timers or auxiliary calls', async () => {
-    const { clock, store, adapter, ctx } = await backgroundKeepalive({ enabled: false, lead: [delegate(false), textResponse('Working.'), textResponse('Ordinary.')] })
-    const other = (await ctx.agents.create({ sessionId: SessionId('ordinary-keepalive'), agentOptions: { provider: 'test-native', model: 'ordinary' } })).agent
-    other.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Hello.' }] }))
-    await other.whenIdle()
-    expect(clock.timers.size).toBe(0)
-    expect(keepaliveRecords(store).every(row => row.state === 'stopped' && row.stopReason === 'no-cache-evidence')).toBe(true)
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(4)
-  })
-
-  it('unset arms automatically for a Lead whose route reports cache reads (round 4: cold Lead cache)', async () => {
-    const cached = (text: string) => textResponse(text).map(chunk => chunk.type === 'usage'
-      ? { ...chunk, usage: { ...(chunk as { usage: object }).usage, cacheReadTokens: 8 } } : chunk) as ReturnType<typeof textResponse>
-    const { clock, store } = await backgroundKeepalive({ enabled: false, lead: [delegate(false), cached('Worker started.')] })
-    expect(clock.timers.size).toBe(1)
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(keepaliveRecords(store).some(row => row.successes === 1)).toBe(true))
-  })
-
-  it('pings at the per-model interval the user set and records each ping for the settings page', async () => {
-    const clock = new ManualKeepaliveClock()
-    const fixture = await setup([delegate(false), textResponse('Worker started.')], ['hang'], {
-      clock, keepalive: { lead: true, worker: false }, auxiliaryScript: [textResponse('x')] })
-    fixture.coordinator.cachePolicy.save('test-native', 'lead', { intervalSeconds: 600 })
-    fixture.parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Correct addition.' }] }))
-    await fixture.parent.whenIdle()
-    await waitForNative(() => expect(fixture.adapter.requests.filter(request => request.model === 'worker')).toHaveLength(1))
-    expect([...clock.timers.values()].map(timer => timer.at)).toEqual([600_000])
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    expect(keepaliveRecords(fixture.store).every(row => row.attempts === 0)).toBe(true)
-    clock.advance(600_000 - KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(fixture.coordinator.cachePolicy.stats('test-native', 'lead')?.totals.pings).toBe(1))
-    expect(fixture.coordinator.cachePolicy.stats('test-native', 'lead')!.samples.at(-1)).toMatchObject({ ping: true, gapSeconds: 600 })
-  })
-
-  it('an explicit off wins over automatic arming', async () => {
-    const cached = (text: string) => textResponse(text).map(chunk => chunk.type === 'usage'
-      ? { ...chunk, usage: { ...(chunk as { usage: object }).usage, cacheReadTokens: 8 } } : chunk) as ReturnType<typeof textResponse>
-    const clock = new ManualKeepaliveClock()
-    const fixture = await setup([delegate(false), cached('Worker started.')], ['hang'], { clock, keepalive: { lead: false, worker: false } })
-    fixture.parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Correct addition.' }] }))
-    await fixture.parent.whenIdle()
-    expect(clock.timers.size).toBe(0)
-    expect(keepaliveRecords(fixture.store)).toEqual([])
-  })
-})
-
-describe('cache keepalive control boundaries', () => {
-  it('fails context admission without spending, compacting or pausing the active task', async () => {
-    const { clock, store, adapter, modelContext, coordinator, taskId, authorization } = await backgroundKeepalive()
-    modelContext.window = 100
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(keepaliveRecords(store).some(row => row.stopReason === 'request-failed')).toBe(true))
-    expect(nativeUsage(store).filter(row => row.purpose === 'cache-keepalive')).toEqual([])
-    expect(adapter.requests).toHaveLength(3)
-    expect(store.readDocument(`budget:${authorization && authorization.authorizationId}`)?.value).toMatchObject({ requests: 3, reservedOutputTokens: 24_000 })
-    expect(store.listDocumentIds('context-recovery:')).toEqual([])
-    expect(coordinator.state(taskId).control.mode).toBe('running')
-  })
-
-  it.each(['budget', 'approval', 'recovery', 'unknown-effects'] as const)('invalidates queued keepalive when the %s control gate closes', async gate => {
-    const { clock, store, adapter, coordinator, taskId } = await backgroundKeepalive()
-    if (gate === 'budget') coordinator.append(taskId, 'budget/blocked', { reason: 'scripted allowance blocked' })
-    else if (gate === 'recovery') coordinator.append(taskId, 'recovery/needed', { reason: 'scripted recovery required' })
-    else if (gate === 'unknown-effects') coordinator.append(taskId, 'effect/outcome-unknown', {
-      operationId: coordinator.state(taskId).currentWorkOrder!.operationId, reason: 'scripted unknown effect',
-    })
-    else coordinator.append(taskId, 'approval/pending', { approval: {
-      id: 'scripted-approval', taskId, revision: 1, operationId: 'fixture-op', argsDigest: 'fixture-args',
-      snapshot: 'fixture-snapshot', permissionPolicyDigest: 'fixture-policy', state: 'pending',
-    } })
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    expect(adapter.requests).toHaveLength(3)
-    expect(keepaliveRecords(store)).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'stopped', stopReason: 'task-gated' })]))
-  })
-
-  it('does not keep a finished direct conversation alive', async () => {
-    const clock = new ManualKeepaliveClock()
-    const { parent, adapter, store } = await setup([textResponse('Hello.')], [], {
-      clock, keepalive: { lead: true, worker: true }, auxiliaryScript: [textResponse('x')],
-    })
-    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Hello.' }] }))
-    await parent.whenIdle()
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(1)
-    expect(nativeUsage(store).some(row => row.purpose === 'cache-keepalive')).toBe(false)
-  })
-
-  it('keeps Worker inputs alive only while that Worker is active, with separate accounting', async () => {
-    const clock = new ManualKeepaliveClock()
-    const { parent, ctx, coordinator, taskId, store, adapter } = await setup([delegate(false), textResponse('Working.')], [edit(), report()], {
-      clock, keepalive: { lead: false, worker: true }, auxiliaryScript: [textResponse('x')],
-    })
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
-    const dispose = ctx.on('tools/execute', async (exec, next) => {
-      if (exec.callId === 'edit') { exec.signal.addEventListener('abort', release, { once: true }); await gate }
-      return next()
-    })
-    cleanups.push(async () => { release(); dispose() })
-    parent.followup(createUserMessage({ source: { kind: 'user' },  content: [{ type: 'text', text: 'Correct addition.' }] }))
-    await parent.whenIdle()
-    await waitForNative(() => expect(coordinator.effects.pending(taskId)).toHaveLength(1))
-    const child = ctx.agents.get(SessionId(coordinator.state(taskId).acceptedChild!))!
-    clock.advance(KEEPALIVE_INTERVAL_MS)
-    await waitForNative(() => expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')?.outcome).toBe('stop'))
-    expect(nativeUsage(store).find(row => row.purpose === 'cache-keepalive')).toMatchObject({ sessionId: child.id, role: 'worker' })
-    expect(adapter.requests.at(-1)).toMatchObject({ model: 'worker', maxTokens: 1 })
-    release()
-    await child.whenIdle()
-    expect(clock.timers.size).toBe(0)
-  })
-
-  it('never restores timers or retained prompts from a replaced runtime', async () => {
-    const { coordinator, parent, ctx, store, adapter, clock } = await backgroundKeepalive()
-    const profile = coordinator.options.profile
-    await coordinator.close()
-    const replacement = new FusionCoordinator(ctx, store, { profile, workerTools: [shellTool], keepaliveClock: clock, authorizeRequest: () => undefined })
-    cleanups.push(() => replacement.close())
-    expect(replacement.bindings.read(parent.id)?.binding.selected).toBe(true)
-    expect(clock.timers.size).toBe(0)
-    clock.advance(KEEPALIVE_INTERVAL_MS * 20)
-    expect(adapter.requests).toHaveLength(3)
-    for (const record of keepaliveRecords(store)) {
-      expect(JSON.stringify(record)).not.toContain('Correct addition')
-      expect(record.inputDigest).toMatch(/^[a-f0-9]{64}$/)
-    }
-  })
-})
-
 describe('Lead acceptance amendment', () => {
   const missingInterpreter = toolCallResponse('delegate-missing', 'fusion_delegate', {
     goal: 'Correct addition', brief: 'Fix calc.py add and preserve the test. Submit a report after implementing.',
@@ -4504,25 +4210,6 @@ describe('enforced-v3 role separation', () => {
   const modes = (session: { snapshotEvents(): { type: string; data: unknown }[] }) =>
     session.snapshotEvents().filter(event => event.type === 'sandbox/mode').map(event => (event.data as { mode: string }).mode)
   const catalog = (request: { tools?: { name: string }[] }) => (request.tools ?? []).map(tool => tool.name)
-
-  it('does not spend Lead cache pings by default during a long paired handoff', async () => {
-    const clock = new ManualKeepaliveClock()
-    const cached = delegateV3().map(chunk => chunk.type === 'usage'
-      ? { ...chunk, usage: { ...chunk.usage, cacheReadTokens: 8 } } : chunk)
-    const { parent, adapter } = await setup([cached], ['hang'], { ...options, clock, auxiliaryScript: [textResponse('OK')] })
-    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
-    await waitForNative(() => expect(adapter.requests.map(request => request.model)).toEqual(['lead', 'worker']))
-    // Cumulative 10/30/60-minute checkpoints through the paired handoff.
-    let elapsed = 0
-    for (const checkpoint of [10, 30, 60]) {
-      clock.advance(checkpoint * 60_000 - elapsed)
-      elapsed = checkpoint * 60_000
-      await new Promise(resolve => setImmediate(resolve))
-      expect(adapter.requests.map(request => request.model), `${checkpoint} min`).toEqual(['lead', 'worker'])
-    }
-    parent.cancel({ kind: 'user' })
-    await parent.whenIdle()
-  })
 
   it('keeps the Lead asleep during a paired rework even if the model asks for background delivery', async () => {
     const { parent, coordinator, adapter, taskId } = await setup([
@@ -5381,7 +5068,6 @@ describe('enforced-v3 daily-driver safeguards (study 2026-09-26)', () => {
     expect(readFileSync(join(workspace, 'calc.py'), 'utf8')).toContain('a + b')
     const records = store.listDocumentIds(`lead-takeover:${taskId}:`).map(id => store.readDocument(id)!.value as { reason: string; reworkRounds: number })
     expect(records).toMatchObject([{ reason: 'checks-still-failing', reworkRounds: 2 }])
-    expect(readHistory(store).takeovers).toEqual({ total: 1, tasks: 1, reasons: { 'checks-still-failing': 1 } })
     const leadRequests = adapter.requests.filter(request => request.model === 'lead')
     expect(catalog(leadRequests[0]!)).not.toContain('fusion_takeover')
     expect(leadRequests.some(request => catalog(request).includes('fusion_submit_result'))).toBe(true)

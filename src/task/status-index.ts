@@ -5,7 +5,7 @@ import type { NativeUsageRecord } from '../host/native-usage.js'
 import type { FusionStatus, RoleUsage } from '../status.js'
 
 type TaskStatus = NonNullable<FusionStatus['task']>
-const metrics = ['calls', 'finalCalls', 'provisionalCalls', 'unreportedCalls', 'compactionCalls', 'keepaliveCalls',
+const metrics = ['calls', 'finalCalls', 'provisionalCalls', 'unreportedCalls', 'compactionCalls',
   'inputTokens', 'inputReported', 'cacheReadTokens', 'cacheReadReported', 'outputTokens', 'outputReported', 'unsettled', 'checking', 'workerConversations'] as const
 type Metric = typeof metrics[number]
 type Totals = Record<Metric, number>
@@ -109,7 +109,7 @@ export class StatusIndex {
           if (value.helperParent) role = `helper:${value.sessionId}`
           counts.workerConversations = Number(!value.helperParent && value.role === 'worker' && (value.purpose === undefined || value.purpose === 'conversation'))
           counts[projection.authority === 'final' ? 'finalCalls' : projection.authority === 'provisional' ? 'provisionalCalls' : 'unreportedCalls'] = 1
-          counts.compactionCalls = Number(value.purpose === 'compaction'); counts.keepaliveCalls = Number(value.purpose === 'cache-keepalive')
+          counts.compactionCalls = Number(value.purpose === 'compaction')
           for (const [field, count] of [['input', projection.bill?.uncachedInput], ['cacheRead', projection.bill?.cacheRead], ['output', projection.bill?.output]] as const) {
             if (count?.state === 'known') { counts[`${field}Tokens`] = count.tokens; counts[`${field}Reported`] = 1 }
           }
@@ -206,7 +206,7 @@ export class StatusIndex {
     const recent = (kind: string, limit: number) => this.#sql('SELECT id,stamp,preview FROM fusion_status_facts_v1 WHERE task=? AND kind=? ORDER BY stamp DESC,id LIMIT ?')
       .all(task, kind, limit).map(row => ({ ...JSON.parse(String(row.preview)), id: String(row.id), startedAt: String(row.stamp) }))
     return { usage: { ...own(total), finalCalls: total.finalCalls, provisionalCalls: total.provisionalCalls,
-      unreportedCalls: total.unreportedCalls, compactionCalls: total.compactionCalls, keepaliveCalls: total.keepaliveCalls,
+      unreportedCalls: total.unreportedCalls, compactionCalls: total.compactionCalls,
       ...(helpers.size ? { helpers: Object.fromEntries([...helpers].map(([id, totals]) => [id, own(totals)])) } : {}),
       actualBilledUsd: null, upstreamHttpCalls: null, byRole: { lead: own(roles.lead), worker: own(roles.worker) } },
       requests: recent('usage', 12), tools: recent('native-effect', 8),

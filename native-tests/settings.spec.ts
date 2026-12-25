@@ -42,18 +42,16 @@ describe('independent Fusion settings', () => {
     const resolved = completeProfile(profileFromChoice(validatePairChoice(pair, catalog)), loadPromptBundle())
     expect(resolved).toMatchObject({ enabled: true, lead: pair.lead, worker: pair.worker })
   })
-  it('requires explicit per-role cache opt-in and preserves previously frozen profiles without migration', () => {
+  it('ignores legacy cache keepalive settings and keeps frozen profiles recoverable', () => {
     const prompts = loadPromptBundle(), original = completeProfile(profileFromChoice(pair), prompts)
-    expect(original.cacheKeepalive).toBeUndefined()
-    expect(readBinding({ schemaVersion: 1, sessionId: 'frozen', taskId: 'task', selected: true, profile: original, prompts }, 'frozen').profile).toEqual(original)
-    for (const cacheKeepalive of [true, ['lead'], { lead: true }, { lead: true, worker: 'false' }, { lead: true, worker: false, interval: 1 }]) {
-      expect(() => validatePairChoice({ ...pair, cacheKeepalive }, catalog)).toThrow('keepalive')
-      expect(() => completeProfile({ ...original, cacheKeepalive }, prompts)).toThrow('keepalive')
-    }
-    const chosen = validatePairChoice({ ...pair, cacheKeepalive: { lead: true, worker: false } }, catalog)
-    const frozen = completeProfile(profileFromChoice(chosen), prompts)
-    expect(frozen.cacheKeepalive).toEqual({ lead: true, worker: false })
-    expect(frozen.digest).not.toBe(original.digest)
+    // New settings no longer carry keepalive configuration.
+    expect(validatePairChoice({ ...pair, cacheKeepalive: { lead: true, worker: false } }, catalog)).not.toHaveProperty('cacheKeepalive')
+    // A frozen profile from an older version still reads with the same digest, so
+    // existing tasks stay recoverable; the field no longer arms any request.
+    const legacy = completeProfile({ ...original, cacheKeepalive: { lead: true, worker: false } }, prompts)
+    expect(legacy.cacheKeepalive).toEqual({ lead: true, worker: false })
+    expect(readBinding({ schemaVersion: 1, sessionId: 'frozen', taskId: 'task', selected: true, profile: legacy, prompts }, 'frozen').profile).toEqual(legacy)
+    expect(legacy.digest).not.toBe(original.digest)
   })
   it('keeps the optional compactor empty by default and freezes its route, effort and cap', () => {
     const prompts = loadPromptBundle(), original = completeProfile(profileFromChoice(pair), prompts)

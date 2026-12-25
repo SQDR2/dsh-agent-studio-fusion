@@ -25,11 +25,8 @@ import { NativeOnDemandContext } from './native-on-demand-context.js';
 import { NativeTaskContext } from './native-task-context.js';
 import { NativeApprovals } from './native-approvals.js';
 import { NativeEffects } from './native-effects.js';
-import { NativeCacheKeepalive } from './native-keepalive.js';
-import type { KeepaliveClock } from './native-keepalive.js';
 import { NativeWorkerTransport } from './native-worker.js';
 import { NativeFusionActivity } from './native-activity.js';
-import { CachePolicy } from './cache-policy.js';
 import type { ChangeBase } from './change-evidence.js';
 import type { AcpWorkerFacts } from './acp/bridge.js';
 export interface CoordinatorOptions {
@@ -46,8 +43,6 @@ export interface CoordinatorOptions {
     maxWorkerSteps?: number;
     maxReworkRounds?: number;
     commandMaxSeconds?: number;
-    /** Test clock only; production retains the recovered fixed schedule. */
-    keepaliveClock?: KeepaliveClock;
     /**
      * The ACP route names this deployment configured. A Worker dispatched on one
      * runs as an agent process whose only Host tools arrive through the ACP bridge;
@@ -203,9 +198,6 @@ export declare class FusionCoordinator {
     readonly onDemand: NativeOnDemandContext;
     readonly approvals: NativeApprovals;
     readonly effects: NativeEffects;
-    readonly keepalive: NativeCacheKeepalive;
-    /** Per-model cache keepalive settings, evidence and defaults (shared with the settings API). */
-    readonly cachePolicy: CachePolicy;
     readonly deferred: DeferredReviews<SavedDispatch>;
     readonly implementationReviews: ImplementationReviews;
     readonly modelControl: NativeModelControl;

@@ -391,26 +391,6 @@ it('recovers automatically by GET when a new card mounts before the in-flight PO
   }
 })
 
-it('shows a terminal task verification label in history instead of the raw key', async () => {
-  pinLanguage('zh-CN')
-  const totals = { calls: 1, final: 1, provisional: 0, unreported: 0,
-    input: { known: 10, reported: 1 }, output: { known: 20, reported: 1 }, reasoning: { known: 0, reported: 0 },
-    totalOutput: { known: 0, reported: 0 }, cacheRead: { known: 0, reported: 0 } }
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('view=history')
-    ? { ok: true, json: async () => ({ totalTasks: 1, totals, groups: [], observedAt: '2026-12-22T10:00:00Z',
-      tasks: [{ id: 'done', sessionId: 's', title: 'Done task', createdAt: '2026-12-22T10:00:00Z', mode: 'completed',
-        phase: 'COMPLETED', verification: 'verified', usage: totals }] }) }
-    : { ok: true, json: async () => ({}) }))
-  const { FusionHistory } = await import('../src/client/FusionHistory.js')
-  let root!: ReactTestRenderer
-  await act(async () => { root = create(React.createElement(FusionHistory)) })
-  roots.push(root)
-  await act(async () => {})
-  const text = JSON.stringify(root.toJSON())
-  expect(text).toContain('已验证')
-  expect(text).not.toContain('验证状态：verified')
-})
-
 it('keeps role dialog and tabIndex in both popover modes', async () => {
   pinLanguage('en-US')
   const sessionId = 's'

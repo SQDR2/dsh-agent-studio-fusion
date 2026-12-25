@@ -53,9 +53,6 @@ import { NativeApprovals } from './native-approvals.js'
 import { NativeEffects } from './native-effects.js'
 import { isShellTool, nativeShellTool } from './shell.js'
 import { observeNativeUsage } from './native-usage.js'
-import { NativeAuxiliaryRequests } from './native-auxiliary.js'
-import { NativeCacheKeepalive } from './native-keepalive.js'
-import type { KeepaliveClock } from './native-keepalive.js'
 import { hasStartActivation } from './subagent-seam.js'
 import { NativeWorkerTransport } from './native-worker.js'
 import { NativeFusionActivity } from './native-activity.js'
@@ -68,7 +65,6 @@ import { assertWorkerBriefRequest, captureWorkerBrief, workerToolBriefProblem } 
 import { changedPaths, grantOf, pathAllowed, snapshotWorkspace, workspacePath, workspaceRelative } from './workspace.js'
 import type { WorkspaceSnapshot } from './workspace.js'
 import { captureChangeBase, captureLaterChangeBase, saveChangeManifest } from './change-evidence.js'
-import { CachePolicy } from './cache-policy.js'
 import type { ChangeBase } from './change-evidence.js'
 import { evidencePage } from './evidence-page.js'
 import { readNativeEvidence } from './native-evidence.js'
@@ -101,8 +97,6 @@ export interface CoordinatorOptions {
   maxWorkerSteps?: number
   maxReworkRounds?: number
   commandMaxSeconds?: number
-  /** Test clock only; production retains the recovered fixed schedule. */
-  keepaliveClock?: KeepaliveClock
   /**
    * The ACP route names this deployment configured. A Worker dispatched on one
    * runs as an agent process whose only Host tools arrive through the ACP bridge;
@@ -451,10 +445,6 @@ export class FusionCoordinator {
   readonly onDemand: NativeOnDemandContext
   readonly approvals: NativeApprovals
   readonly effects: NativeEffects
-  readonly keepalive: NativeCacheKeepalive
-  /** Per-model cache keepalive settings, evidence and defaults (shared with the settings API). */
-  readonly cachePolicy: CachePolicy
-  readonly #auxiliary = new NativeAuxiliaryRequests()
   readonly #dispose: (() => void)[] = []
   readonly #nestedChecks = new Map<string, { agent: Agent; parent: symbol }>()
   readonly #literalEdits = new Map<string, { agent: Agent; taskId: TaskId; proof: AdjustmentProof; parent: symbol }>()
@@ -691,43 +681,18 @@ export class FusionCoordinator {
         agentId: SessionId(exec.agent.id),
       })
     }))
-    this.cachePolicy = new CachePolicy(store)
-    this.keepalive = new NativeCacheKeepalive(ctx, store, this.#auxiliary, {
-      owner: agent => this.owner(agent), allowed: (agent, owner) => {
-        const state = this.state(owner.binding.taskId)
-        if (digestOf(this.modelControl?.route(owner.binding, owner.role) ?? owner.binding.profile[owner.role]) !== digestOf(owner.binding.profile[owner.role])) return false
-        try { if (state.control.mode !== 'running' || this.#requestBlocked(agent, owner.binding, owner.role)) return false }
-        catch (error) { if (error instanceof StatusPending) return false; throw error }
-        if (agent.status === 'running') return true
-        if (owner.role !== 'lead') return false
-        const childId = state.acceptedChild ?? state.reservedChild
-        const child = childId && ctx.agents.get(NativeSessionId(childId))
-        return Boolean(child && child.status === 'running')
-      }, failed: (agent, reason) => this.#trackingFailed(agent, reason),
-      policy: (owner, provider, model) => {
-        // Cache hits alone do not authorize new Lead requests while waiting: the role default in
-        // resolve() keeps a role-separated Lead off unless the combo asked for it explicitly.
-        const policy = this.cachePolicy.resolve(provider, model, owner.role,
-          owner.binding.profile.cacheKeepalive?.[owner.role], owner.binding.profile.workflowPolicy)
-        return { mode: policy.mode, intervalMs: policy.intervalSeconds * 1000 }
-      },
-      observe: (owner, provider, model, sample) => this.cachePolicy.observe(provider, model, sample,
-        this.cachePolicy.resolve(provider, model, owner.role, owner.binding.profile.cacheKeepalive?.[owner.role],
-          owner.binding.profile.workflowPolicy).intervalSeconds),
-    }, options.keepaliveClock)
     this.#dispose.push(observeNativeUsage(ctx, store, agent => {
       const owner = this.owner(agent)
       return owner ? { taskId: owner.binding.taskId, role: owner.role } : this.team.usageOwner(agent)
-    }, this.#auxiliary))
+    }))
     const context = new NativeContextGuard(ctx, store, agent => this.owner(agent), (owner, reason) => {
       if (this.state(owner.binding.taskId).control.mode === 'running') this.append(owner.binding.taskId, 'task/paused', { reason })
-    }, this.taskContext, this.#auxiliary, (binding, role) => this.modelControl.route(binding, role))
+    }, this.taskContext, (binding, role) => this.modelControl.route(binding, role))
     this.#dispose.push(context.install((_agent, owner, request) => {
       options.reserveRequest?.(request, owner.binding, owner.role)
     }, (agent, request) => {
       // A request is not an effect: a gated Lead keeps reading and answering.
       this.scopes.assertReady(agent, this.owner(agent)?.role === 'lead')
-      this.keepalive.assertRequest(agent, request)
       const owner = this.owner(agent)
       if (owner && owner.binding.profile.interactionMode !== 'model-like') this.taskContext.assertPresent(agent, owner.binding, owner.role, request)
       if (owner?.role === 'worker' && owner.binding.profile.interactionMode !== 'model-like') assertWorkerBriefRequest(store, owner.binding.taskId, request)
@@ -752,7 +717,6 @@ export class FusionCoordinator {
         && !this.effects.retained(binding.taskId).some(job => job.status === 'running' || job.status === 'stopping')
         && !this.#trackingErrors.has(binding.taskId)
         && !state.control.recovering && !state.control.outcomeUnknown && !state.control.pendingApprovalIds.length },
-      stopAuxiliary: binding => { void this.keepalive.stopTask(binding.taskId, 'provider-unavailable') },
     })
     this.#dispose.push(installCompactionRouting(ctx, {
       owner: agent => this.owner(agent), route: (binding, role) => this.modelControl.route(binding, role),
@@ -866,7 +830,6 @@ export class FusionCoordinator {
         code: 'WORKFLOW_INCOMPLETE', message: 'The required workflow transition is still missing after one repair opportunity',
       })
     }))
-    this.keepalive.install()
     this.#dispose.push(ctx.on('session/event', (session, event) => {
       if (event.type !== 'compaction/end') return
       const agent = ctx.agents.get(NativeSessionId(session.id)), owner = agent && this.owner(agent)
@@ -886,11 +849,6 @@ export class FusionCoordinator {
         this.deferred.invalidate(binding.taskId, session.id)
         invalidatePlanForHumanChange(store, binding.taskId)
       }
-      if (event.type !== 'user/message' || event.data.source && event.data.source.kind !== 'user') return
-      const id = `task-index:${binding.taskId}`, row = store.readDocument(id)
-      const value = row?.value as { title?: string } | undefined
-      const title = event.data.content.filter(block => block.type === 'text').map(block => block.text).join(' ').trim().replace(/\s+/g, ' ').slice(0, 160)
-      if (row && value?.title === '对话任务' && title) store.writeDocument(id, row.revision, { ...value, title })
     }))
     this.#dispose.push(ctx.on('session/event', (session, event) => {
       if (event.type !== 'turn/end') return
@@ -1055,8 +1013,6 @@ export class FusionCoordinator {
     const next = this.store.append(id, state.revision, [event])
     const parent = this.ctx.agents.get(NativeSessionId(next.parent))
     if (parent && this.scopes.get(parent)?.binding.taskId === id) this.scopes.refreshTools(parent)
-    if (next.control.mode !== 'running' || next.control.budgetBlocked || next.control.recovering
-      || next.control.outcomeUnknown || next.control.pendingApprovalIds.length) void this.keepalive?.stopTask(id, 'task-gated')
     return next
   }
 
@@ -1194,7 +1150,6 @@ export class FusionCoordinator {
     if (!binding?.selected) return
     if (agent.status !== 'idle') throw new Error('Stop the current turn before changing the execution profile')
     this.modelControl.cancel(binding, 'Fusion 已退出')
-    await this.keepalive.stopTask(binding.taskId, 'selection-cleared')
     await this.#backgroundStops.get(binding.taskId)
     await agent.runMaintenance(async () => {
       const state = this.state(binding.taskId)
@@ -3628,7 +3583,6 @@ export class FusionCoordinator {
     if (!binding?.selected) throw new Error('Fusion is not selected')
     if (this.state(binding.taskId).control.mode === 'completed') return
     this.append(binding.taskId, 'task/stop-requested', { intent: 'pause' })
-    const auxiliaryStopped = this.keepalive.stopTask(binding.taskId, 'pause')
     await this.team.stopTask(binding.taskId)
     agent.cancel({ kind: 'user' }, { keepInbox: true })
     await agent.whenIdle()
@@ -3642,7 +3596,6 @@ export class FusionCoordinator {
       if (this.store.readDocument(`runtime:${binding.taskId}`)) this.#saveRuntime({ ...this.#runtime(binding.taskId), background: false })
     }
     if (this.state(binding.taskId).control.mode !== 'paused') this.append(binding.taskId, 'task/paused', { reason: 'User paused Fusion' })
-    await auxiliaryStopped
     // Stopping a continuable child can wake its parent with a settlement
     // notice. Drain that wake under the paused gate before returning control.
     await agent.whenIdle()
@@ -3652,7 +3605,6 @@ export class FusionCoordinator {
   async resume(agent: Agent, authorizationId: string): Promise<void> {
     const binding = this.bindings.read(agent.id)?.binding
     if (!binding?.selected) throw new Error('Fusion is not selected')
-    await this.keepalive.stopTask(binding.taskId, 'resume')
     await this.#backgroundStops.get(binding.taskId)
     await agent.whenIdle()
     await agent.runMaintenance(async () => {
@@ -3678,7 +3630,6 @@ export class FusionCoordinator {
   async reconcile(agent: Agent, inspection: { commandId: string; note: string; effectsStopped?: boolean }): Promise<void> {
     const binding = this.bindings.read(agent.id)?.binding
     if (!binding?.selected || inspection.note.trim().length < 12 || !inspection.commandId) throw new Error('Record what interrupted file/process effects you inspected; no automatic replay is performed')
-    await this.keepalive.stopTask(binding.taskId, 'reconcile')
     await this.#backgroundStops.get(binding.taskId)
     await agent.whenIdle()
     await agent.runMaintenance(async () => {
@@ -4150,7 +4101,6 @@ export class FusionCoordinator {
     this.#statusAbort.abort()
     await this.modelControl.close()
     this.#closing = true
-    const auxiliaryStopped = this.keepalive.close()
     for (const binding of this.bindings.selected()) {
       const parent = this.ctx.agents.get(NativeSessionId(binding.sessionId))
       await this.team.stopTask(binding.taskId)
@@ -4177,7 +4127,6 @@ export class FusionCoordinator {
       this.scopes.detach(parent)
     }
     await Promise.all(this.#backgroundStops.values())
-    await auxiliaryStopped
     await this.activity.close()
     for (const dispose of this.#dispose.reverse()) dispose()
   }

@@ -3,7 +3,6 @@ import { FusionError, TASK_BUSY, TASK_NOT_FOUND } from './errors.js'
 import { DeletionBlocked } from './task/deletion.js'
 import { TaskId } from './contracts.js'
 import { collaborationView } from './host/collaboration-view.js'
-import { backfillHistory, readHistory } from './host/history.js'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -23,10 +22,6 @@ import type { FusionModelEntry } from './host/native-selection.js'
 import type { ResolvedProfile } from './profile/resolve.js'
 import { choiceFromProfile, modelProfileFromChoice, validatePairChoice, type PairChoice } from './host/settings.js'
 import { MAX_PAIRS, choiceFromStoredProfile, modelOfProfileId, profileIdOf, readPairs, validatePairs, writePairs } from './host/pairs.js'
-import { CachePolicy, cacheView, type CachePairRoutes } from './host/cache-policy.js'
-import { CACHE_DEFAULTS_CHECKED } from './host/cache-defaults.js'
-import { PRICE_OVERRIDES_DOCUMENT, readPriceSettings, writePriceSettings } from './host/price-settings.js'
-import { PRICE_CARDS_CHECKED, cardForModel, pricedModels } from './usage/price-cards.js'
 import { loadJsonObject, resolveProfile } from './profile/resolve.js'
 import { profileRoutes } from './profile/compactor.js'
 import { loadModelPromptBundle, loadPromptBundle } from './prompts.js'
@@ -38,7 +33,7 @@ import { adjustmentPolicy, saveAdjustmentPolicy } from './host/local-adjustment.
 import { FusionCoordinator } from './host/coordinator.js'
 import { authorizeConfiguredPair, NativeRequestBudget } from './host/native-budget.js'
 import { installExactRoutes, json, readJson, trustedRequest } from './host/http.js'
-import { readFusionStatus, readFusionStatusAsync } from './host/status.js'
+import { readFusionStatusAsync } from './host/status.js'
 import { readHistoricalFusionActivity } from './host/native-activity.js'
 import { nativeShellTool } from './host/shell.js'
 import { adoptLegacyStateDirectory } from './store-migration.js'
@@ -105,8 +100,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   // 0.2.1 release does not ship, so it is resolved once here, before any Agent exists.
   await prepareToolSeam(ctx)
   const store = new SqliteFusionStore(database), bindings = new BindingRepository(store)
-  const cachePolicy = new CachePolicy(store)
-  backfillHistory(store)
   const budget = new NativeRequestBudget(store, config.authorizationPath)
   const physicalCatalog = (): Promise<ModelCatalog> => readPhysicalModelCatalog(ctx)
   /**
@@ -314,15 +307,11 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
             return json(res, 400, { error: 'Invalid collaboration query' })
           }
           const taskId = TaskId(rawId)
-          const result = await store.statusSnapshotAsync(index => {
-            const task = store.load(taskId)
-            if (!task || task.parent !== parent) return null
-            const view = collaborationView(store, taskId, cursor === null ? undefined : Number(cursor))
-            return { taskId, sessionId: parent, view: view ?? null, helpers: index.read(taskId).usage.helpers ?? {} }
-          })
-          return result ? json(res, 200, result) : json(res, 404, { error: 'Task not found' })
+          const task = store.load(taskId)
+          if (!task || task.parent !== parent) return json(res, 404, { error: 'Task not found' })
+          const view = collaborationView(store, taskId, cursor === null ? undefined : Number(cursor))
+          return json(res, 200, { taskId, sessionId: parent, view: view ?? null })
         }
-        if (url.searchParams.get('view') === 'history') return json(res, 200, readHistory(store, url.searchParams.get('cursor') ?? ''))
         if (url.searchParams.get('view') === 'activity') return json(res, 200, await readHistoricalFusionActivity(ctx, store,
           url.searchParams.get('sessionId') ?? '', url.searchParams.get('callId') ?? '', Number(url.searchParams.get('after') ?? -1)))
         if (url.searchParams.get('view') === 'status') {
@@ -337,25 +326,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         }
         if (url.searchParams.get('view') === 'catalog') {
           return json(res, 200, await readModelCatalog(ctx))
-        }
-        if (url.searchParams.get('view') === 'cache') {
-          let pairs: CachePairRoutes[] = []
-          try { pairs = [...(await knownCombos()).profiles.values()].map(profile => ({ lead: profile.profile.lead,
-            worker: profile.profile.worker, cacheKeepalive: profile.profile.cacheKeepalive,
-            workflowPolicy: profile.profile.workflowPolicy })) } catch { pairs = [] }
-          return json(res, 200, { checked: CACHE_DEFAULTS_CHECKED, models: cacheView(cachePolicy, pairs) })
-        }
-        if (url.searchParams.get('view') === 'prices') {
-          // The seeded rates plus every saved override, so the panel can show both
-          // what a model is priced at and whether that came from the user.
-          const overrides = readPriceSettings(store)
-          const document = store.readDocument(PRICE_OVERRIDES_DOCUMENT)
-          return json(res, 200, { checked: PRICE_CARDS_CHECKED, revision: document?.revision ?? 0,
-            models: pricedModels(overrides).map(model => {
-              const card = cardForModel(model, overrides)
-              return { model, input: card?.input ?? null, cacheRead: card?.cacheRead ?? null, output: card?.output ?? null,
-                overridden: Object.hasOwn(overrides, model), unpriced: card === undefined }
-            }) })
         }
         if (url.searchParams.get('view') === 'settings') {
           // Resolved fresh: the revision a save sends must match the one shown.
@@ -491,28 +461,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         const saved = saveAdjustmentPolicy(store, Number(body.revision), body.enabled)
         return saved ? json(res, 200, saved) : json(res, 409, { error: 'Adjustment policy changed. Reload settings.' })
       }
-      if (body.action === 'cache-setting') {
-        if (typeof body.provider !== 'string' || typeof body.model !== 'string' || !body.provider || !body.model) throw new Error(bi('请选择模型', 'Choose a model'))
-        const setting = body.reset === true ? null : {
-          ...(body.mode === undefined || body.mode === null ? {} : { mode: body.mode as 'auto' | 'on' | 'off' }),
-          ...(body.intervalSeconds === undefined || body.intervalSeconds === null ? {} : { intervalSeconds: Number(body.intervalSeconds) }) }
-        cachePolicy.save(body.provider, body.model, setting)
-        return json(res, 200, { ok: true })
-      }
-      if (body.action === 'price-setting') {
-        if (!Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error(bi('价目表版本无效，请刷新后重试', 'Invalid price revision; refresh and retry'))
-        if (typeof body.model !== 'string' || !body.model.trim()) throw new Error(bi('请选择模型', 'Choose a model'))
-        const current = readPriceSettings(store)
-        const key = body.model.trim().toLowerCase()
-        // `reset` returns the model to the seeded rate; `null` records that this
-        // model should not be priced at all, which is different from leaving it out.
-        const next: Record<string, unknown> = { ...current }
-        if (body.reset === true) delete next[key]
-        else if (body.unpriced === true) next[key] = null
-        else next[key] = { input: body.input, cacheRead: body.cacheRead, output: body.output }
-        const revision = writePriceSettings(store, Number(body.revision), next)
-        return json(res, 200, { ok: true, revision })
-      }
       if (body.action === 'configure') {
         if (!Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error(bi('配置版本无效，请刷新后重试', 'Invalid settings revision; refresh and retry'))
         const catalog = await physicalCatalog(), current = readPairs(store)
@@ -560,18 +508,9 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           const controller = await getRuntime({ profile: binding.profile, prompts: binding.prompts })
           const state = store.load(binding.taskId)!
           const unfinishedEffects = controller.effects.pending(binding.taskId).map(({ record }) => ({ role: record.role, tool: record.toolName }))
-          const usage = store.listDocumentIds(`usage:${state.taskId}:`).map(id => store.readDocument(id)!.value as { purpose?: string })
           return { kind: 'success', text: JSON.stringify({ taskId: state.taskId, phase: state.phase, verification: state.verification,
-            control: state.control, workerId: state.acceptedChild, modelCalls: usage.length,
-            cacheKeepaliveCalls: usage.filter(row => row.purpose === 'cache-keepalive').length,
-            compactionCalls: usage.filter(row => row.purpose === 'compaction').length,
-            unfinishedEffects, ...(unfinishedEffects.length ? { recoveryHint: bi('请核对中断的工具操作，确认对应命令及子进程已停止；Host 退出不代表这些操作已结束。', 'Check the interrupted tool operations and confirm their commands and child processes stopped; a Host exit does not end them.') } : {}),
-            ...(() => {
-              // The same money the panel shows, so `/fusion status` and the panel
-              // never disagree. Read-only: this never starts an agent or a model call.
-              const status = readFusionStatus(store, invocation.agent.id)
-              return status.task?.cost ? { cost: status.task.cost } : {}
-            })() }, null, 2) }
+            control: state.control, workerId: state.acceptedChild,
+            unfinishedEffects, ...(unfinishedEffects.length ? { recoveryHint: bi('请核对中断的工具操作，确认对应命令及子进程已停止；Host 退出不代表这些操作已结束。', 'Check the interrupted tool operations and confirm their commands and child processes stopped; a Host exit does not end them.') } : {}) }, null, 2) }
         }
         const controller = await getRuntime({ profile: binding.profile, prompts: binding.prompts })
         if (action === 'pause') { controller.modelControl.cancel(binding); await controller.pause(invocation.agent) }

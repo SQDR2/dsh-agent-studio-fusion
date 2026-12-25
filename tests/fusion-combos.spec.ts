@@ -29,10 +29,6 @@ function stub(posts: unknown[]) {
       posts.push(JSON.parse(init.body ?? '{}'))
       return { ok: true, json: async () => ({ ok: true, revision: 4 }) }
     }
-    if (url.includes('view=cache')) return { ok: true, json: async () => ({ checked: '2026-11-01', models: [] }) }
-    if (url.includes('view=history')) return { ok: true, json: async () => ({ totalTasks: 0,
-      totals: { calls: 0, final: 0, provisional: 0, unreported: 0, input: { known: 0, reported: 0 }, output: { known: 0, reported: 0 }, reasoning: { known: 0, reported: 0 }, totalOutput: { known: 0, reported: 0 }, cacheRead: { known: 0, reported: 0 } },
-      tasks: [], groups: [] }) }
     return { ok: true, json: async () => settings() }
   }))
 }
@@ -126,10 +122,6 @@ describe('FusionSettings combo list', () => {
         posts.push(JSON.parse(init.body ?? '{}'))
         return { ok: true, json: async () => ({ ok: true, revision: 4 }) }
       }
-      if (url.includes('view=cache')) return { ok: true, json: async () => ({ checked: '2026-11-01', models: [] }) }
-      if (url.includes('view=history')) return { ok: true, json: async () => ({ totalTasks: 0,
-        totals: { calls: 0, final: 0, provisional: 0, unreported: 0, input: { known: 0, reported: 0 }, output: { known: 0, reported: 0 }, reasoning: { known: 0, reported: 0 }, totalOutput: { known: 0, reported: 0 }, cacheRead: { known: 0, reported: 0 } },
-        tasks: [], groups: [] }) }
       return { ok: true, json: async () => ({ ...settings(), pairs: [
         { id: 'auto', name: '快', pair: pair('deepseek-v4'), authorized: true },
         { id: 'pair-a1b2c3d4', name: '稳', authorized: false,

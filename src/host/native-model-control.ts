@@ -233,7 +233,6 @@ interface Callbacks {
   pause(agent: Agent): Promise<void>
   resume(agent: Agent): Promise<void>
   settled(binding: SessionBinding): boolean
-  stopAuxiliary(binding: SessionBinding): void
 }
 
 /** Durable local controls. No provider polling, synthetic user identity, or silent routing fallback. */
@@ -398,7 +397,6 @@ export class NativeModelControl {
       ...(ms !== undefined && Number.isFinite(ms) && ms >= 0 && ms < 8.64e15 - Date.now()
         ? { retryNotBefore: new Date(Date.now() + ms).toISOString() } : {}) } },
       ...(view.schedule ? { schedule: { ...view.schedule, state: 'cancelled', reason: bi('模型仍不可用；不会重复自动请求', 'The model is still unavailable; no further automatic request') } } : {}) })
-    this.callbacks.stopAuxiliary(binding)
     this.clearTimer(binding.sessionId)
   }
   private require(sessionId: string, taskId: string, revision: number) {

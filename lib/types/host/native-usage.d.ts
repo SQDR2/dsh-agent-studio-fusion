@@ -4,7 +4,6 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm';
 import type { Role, TaskId } from '../contracts.js';
 import type { CanonicalBill, UsageLedgerV2 } from '../usage/ledger.js';
 import type { SqliteFusionStore } from '../task/sqlite-store.js';
-import type { NativeAuxiliaryRequests } from './native-auxiliary.js';
 export interface UsageOwner {
     readonly taskId: TaskId;
     readonly role: Role;
@@ -46,4 +45,4 @@ export interface NativeUsageRecord {
     apiEquivalentCostUsd: null;
 }
 /** Read-only stream observer. It neither changes requests nor orchestrates agents. */
-export declare function observeNativeUsage(ctx: Context, store: SqliteFusionStore, ownerOf: (agent: Agent) => UsageOwner | undefined, auxiliary?: NativeAuxiliaryRequests): () => void;
+export declare function observeNativeUsage(ctx: Context, store: SqliteFusionStore, ownerOf: (agent: Agent) => UsageOwner | undefined): () => void;

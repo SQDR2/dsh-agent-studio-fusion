@@ -35,10 +35,6 @@ function stub() {
         permissionMode: 'skip', auth: { phase: 'idle' }, poolAuth: { phase: 'idle' }, pool: { accounts: [] },
         catalog: { source: 'fallback', count: 0, lastError: null }, catalogModels: [], hiddenModels: [], lastRun: null }) }
     }
-    if (url.includes('view=cache')) return { ok: true, json: async () => ({ checked: '2026-11-01', models: [] }) }
-    if (url.includes('view=history')) return { ok: true, json: async () => ({ totalTasks: 0,
-      totals: { calls: 0, final: 0, provisional: 0, unreported: 0, input: { known: 0, reported: 0 }, output: { known: 0, reported: 0 }, reasoning: { known: 0, reported: 0 }, totalOutput: { known: 0, reported: 0 }, cacheRead: { known: 0, reported: 0 } },
-      tasks: [], groups: [] }) }
     return { ok: true, json: async () => settings() }
   }))
 }

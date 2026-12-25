@@ -1,6 +1,5 @@
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { StatusIndex, StatusDataError, StatusPending } from './status-index.js'
-import { taskSummary } from '../host/history.js'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -33,12 +32,12 @@ function processAlive(pid: number): boolean {
  */
 const TASK_DOCUMENT_FAMILIES = [
   'acceptance-amendment', 'adjustment-origin', 'activity', 'activity-link', 'brief', 'check', 'check-invocation', 'collaboration',
-  'context-recovery', 'context-request', 'direct-dimensions', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'implementation-deferred', 'worker-goal', 'keepalive',
+  'context-recovery', 'context-request', 'direct-dimensions', 'effects', 'effects-receipt', 'implementation-plan', 'implementation-review', 'implementation-revision', 'implementation-deferred', 'worker-goal',
   'lead-direct', 'lead-evidence', 'lead-takeover', 'memory', 'native-approval', 'native-effect', 'native-usage', 'progress',
   'restore-index', 'runtime', 'scope-expansion', 'task-activity', 'task-checkpoint', 'task-compaction',
-  'task-context', 'task-index', 'task-origin', 'team', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
+  'task-context', 'task-origin', 'team', 'text', 'worker-delivery', 'worker-notice', 'worker-request',
   'workflow-check-repair', 'workflow-diagnostics', 'workflow-effect-denied', 'workflow-progress', 'workflow-replan', 'workflow-stop',
-  'workflow-worker-resume', 'usage', 'usage-index',
+  'workflow-worker-resume', 'usage',
 ] as const
 
 /** Durable Host backend. Every read is fresh; CAS and outbox writes share one transaction. */
@@ -373,11 +372,6 @@ export class SqliteFusionStore implements FusionStore {
   #write(taskId: TaskId, persisted: PersistedTask, artifacts: readonly ArtifactRecord[]): void {
     const snapshot: DiskSnapshot = { projectionVersion: STORE_PROJECTION_VERSION, persisted, artifacts, checksum: digestOf({ persisted, artifacts }) }
     this.#db.prepare('INSERT INTO tasks VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET snapshot=excluded.snapshot').run(taskId, JSON.stringify(snapshot))
-    const indexId = `task-index:${taskId}`
-    const prior = this.readDocument(indexId), summary = taskSummary(persisted.state, persisted.events[0]!.createdAt, persisted.events.at(-1)!.createdAt)
-    const priorTitle = (prior?.value as { title?: unknown } | undefined)?.title
-    if (!persisted.state.currentWorkOrder && typeof priorTitle === 'string') summary.title = priorTitle
-    this.#writeDocument(indexId, prior?.revision ?? 0, summary)
   }
 
   #transaction<T>(body: () => T): T {

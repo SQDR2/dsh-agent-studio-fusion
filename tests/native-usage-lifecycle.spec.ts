@@ -58,8 +58,8 @@ describe('bounded compaction observer lifecycle', () => {
   })
 
   it('propagates final persistence failure without fabricating a completed durable record', async () => {
-    const { stream, rows, store } = setup(), write = store.writeDocuments.bind(store)
-    vi.spyOn(store, 'writeDocuments').mockImplementationOnce(write).mockImplementation(() => { throw new Error('synthetic disk failure') })
+    const { stream, rows, store } = setup(), write = store.writeDocument.bind(store)
+    vi.spyOn(store, 'writeDocument').mockImplementationOnce(write).mockImplementation(() => { throw new Error('synthetic disk failure') })
     await expect((async () => { for await (const _ of stream(async function* () {})) {} })()).rejects.toThrow('synthetic disk failure')
     expect(rows()).toHaveLength(1); expect(rows()[0]).toMatchObject({ outcome: 'entered', endedAt: null })
     expect(store.statusSnapshot(index => index.read('t')).requests[0].outcome).toBe('entered')

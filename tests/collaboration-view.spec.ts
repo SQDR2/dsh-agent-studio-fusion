@@ -29,7 +29,7 @@ it('switches between latest event, standard and expanded evidence without model 
   let root!: ReactTestRenderer
   const at = '2026-12-22T10:00:00Z'
   await act(async () => { root = create(React.createElement(FusionCollaboration, {
-    lang: 'en', count: () => 'n/a',
+    lang: 'en',
     view: { helperCount: 1, helpers: [{ childId: 'helper-123456', role: 'worker', route: { model: 'analyst', provider: 'test' }, status: 'running', startedAt: at }],
       nextBefore: null, events: [{ seq: 1, at, kind: 'checkpoint.due', text: 'Check filter' }, { seq: 2, at, kind: 'reviewed', verdict: 'redirect', text: 'Use server query', replyTo: 1, snapshot: 'snapshot-id' }] },
   })) })
@@ -53,7 +53,7 @@ it('pages backwards by exclusive event id and returns to the live view without r
   vi.stubGlobal('fetch', fetch)
   try {
     await act(async () => { root = create(React.createElement(CollaborationPages, {
-      lang: 'en', taskId: 'task', sessionId: 'session', live: { view: page(21), helpers: {} },
+      lang: 'en', taskId: 'task', sessionId: 'session', live: { view: page(21) },
     })) })
     expect(fetch).not.toHaveBeenCalled()
     await act(async () => root.root.findByType('button').props.onClick())
@@ -166,7 +166,7 @@ it('exposes terminal state and renders paired replies, passes and modified evide
   let root!: ReactTestRenderer
   const at = '2026-12-22T10:00:00Z'
   await act(async () => { root = create(React.createElement(FusionCollaboration, {
-    lang: 'en', count: () => 'n/a',
+    lang: 'en',
     view: { helperCount: 0, helpers: [], nextBefore: null, terminal: true, verification: 'verified',
       events: [
         { seq: 1, at, kind: 'question', text: 'Keep the dot?', paired: { seq: 2, kind: 'answer', at, text: 'No, use offline.' } },
@@ -187,7 +187,7 @@ it('shows a same-page reply once in the history log and avoids repeating a pass 
   let root!: ReactTestRenderer
   const at = '2026-12-22T10:00:00Z'
   await act(async () => { root = create(React.createElement(FusionCollaboration, {
-    lang: 'en', count: () => 'n/a',
+    lang: 'en',
     view: { helperCount: 0, helpers: [], nextBefore: null,
       events: [
         { seq: 1, at, kind: 'question', text: 'Keep the dot?', paired: { seq: 2, kind: 'answer', at, text: 'No, use offline.' } },

@@ -5,7 +5,6 @@ import type { PhysicalRoute, Role, TokenMeasurement } from '../contracts.js';
 import type { SqliteFusionStore } from '../task/sqlite-store.js';
 import type { SessionBinding } from './bindings.js';
 import { type NativeTaskContext } from './native-task-context.js';
-import type { NativeAuxiliaryRequests } from './native-auxiliary.js';
 /** Observe the live role's window, not cumulative usage. The native pre-step
  * compactor remains the only automatic compaction owner in model-like mode. */
 export declare function contextLoad(ctx: Context, agent: Agent, route: PhysicalRoute): {
@@ -22,7 +21,7 @@ interface ContextCheck {
     route: PhysicalRoute;
     measurement: TokenMeasurement;
     budget: number;
-    purpose: GenerateOptions['purpose'] | 'conversation' | 'cache-keepalive';
+    purpose: GenerateOptions['purpose'] | 'conversation';
     logRevision: number;
     nativeBaseline: string;
     minimumRetainedInputTokens: number;
@@ -35,9 +34,8 @@ export declare class NativeContextGuard {
     readonly owner: (agent: Agent) => Owner | undefined;
     readonly blocked: (owner: Owner, reason: string) => void;
     readonly taskContext?: NativeTaskContext | undefined;
-    readonly auxiliary?: NativeAuxiliaryRequests | undefined;
     readonly route?: ((binding: SessionBinding, role: Role) => PhysicalRoute) | undefined;
-    constructor(ctx: Context, store: SqliteFusionStore, owner: (agent: Agent) => Owner | undefined, blocked: (owner: Owner, reason: string) => void, taskContext?: NativeTaskContext | undefined, auxiliary?: NativeAuxiliaryRequests | undefined, route?: ((binding: SessionBinding, role: Role) => PhysicalRoute) | undefined);
+    constructor(ctx: Context, store: SqliteFusionStore, owner: (agent: Agent) => Owner | undefined, blocked: (owner: Owner, reason: string) => void, taskContext?: NativeTaskContext | undefined, route?: ((binding: SessionBinding, role: Role) => PhysicalRoute) | undefined);
     measure(agent: Agent, owner: Owner, request: GenerateOptions): Promise<ContextCheck>;
     install(admit: (agent: Agent, owner: Owner, request: GenerateOptions) => void, ready: (agent: Agent, request: GenerateOptions) => void): () => void;
 }
