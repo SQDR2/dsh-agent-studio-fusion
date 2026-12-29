@@ -47,11 +47,15 @@ export class NativeWorkerNotices {
     // Keep the entire original, including failure detail and closing blocks,
     // available through owned evidence. This projection claims no task success.
     const artifact = this.store.putArtifact(binding.taskId, Buffer.from(JSON.stringify(original)), 'application/vnd.dsh-fusion.worker-notice+json')
-    const submitted = Boolean((this.store.readDocument(`runtime:${binding.taskId}`)?.value as { submitted?: unknown } | undefined)?.submitted)
+    const submitted = Boolean((this.store.readDocument(`runtime:${task.taskId}`)?.value as { submitted?: unknown } | undefined)?.submitted)
     const wait = readModelControl(this.store, binding)?.waits.worker
     const failureCode = wait?.taskId === task.taskId ? wait.code : undefined
-    const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: source.summary },
-      content: [{ type: 'text', text: `${source.summary}\n${workerSettlementGuidance(submitted, failureCode)} Closing transcript is archived rather than repeated here. For missing failure details use fusion_read_evidence with id ${artifact.id}.\n${JSON.stringify({ childId: source.senderSessionId, originalMessageId: original.id, artifact })}` }] })
+    // DSH also maps a denied post-report step to refusal. Preserve the raw
+    // settlement in evidence, but don't infer intent from that stop reason.
+    const summary = submitted && source.summary.endsWith(' declined the task.')
+      ? 'Worker stopped; a structured report is on record.' : source.summary
+    const message = createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary },
+      content: [{ type: 'text', text: `${summary}\n${workerSettlementGuidance(submitted, failureCode)} Closing transcript is archived rather than repeated here. For missing failure details use fusion_read_evidence with id ${artifact.id}.\n${JSON.stringify({ childId: source.senderSessionId, originalMessageId: original.id, artifact })}` }] })
     this.store.writeDocument(id, 0, { schemaVersion: 1, taskId: binding.taskId, parentId: agent.id,
       childId: source.senderSessionId, originalMessageId: original.id, originalDigest, artifact, message } satisfies NoticeProjection)
     return message

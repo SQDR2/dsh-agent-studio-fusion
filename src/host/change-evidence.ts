@@ -21,6 +21,8 @@ export interface ChangeBase {
   unavailable?: readonly string[]
 }
 
+export class EvidenceSnapshotMismatch extends Error {}
+
 /** Read only the exact leaf described by the snapshot, never its symlink target. */
 function readEntry(snapshot: WorkspaceSnapshot, entry: WorkspaceEntry): Buffer {
   if (realpathSync.native(snapshot.root) !== snapshot.root) throw new Error('Evidence workspace root changed')
@@ -51,7 +53,7 @@ function readEntry(snapshot: WorkspaceSnapshot, entry: WorkspaceEntry): Buffer {
   const after = lstatSync(path)
   if (after.ino !== before.ino || after.dev !== before.dev || after.mtimeMs !== before.mtimeMs
     || (entry.kind === 'file' && Boolean(after.mode & 0o111) !== entry.executable)
-    || sha256Hex(bytes) !== entry.digest) throw new Error('Evidence bytes do not match the frozen snapshot')
+    || sha256Hex(bytes) !== entry.digest) throw new EvidenceSnapshotMismatch('Evidence bytes do not match the frozen snapshot')
   // Recheck parents after reading; a replacement must never become trusted evidence.
   workspacePath(snapshot.root, dirname(entry.path))
   if (realpathSync.native(snapshot.root) !== snapshot.root) throw new Error('Evidence workspace root changed')

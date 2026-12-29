@@ -79,7 +79,11 @@ export interface CollaborationRecord { id: string; at: string; stage: string; su
 
 export interface CollaborationView {
   attempts?: { role: Role; status: string; title: string; model: string }[]
-  milestones?: { at: string; kind: 'start' | 'accept' | 'rework' }[]
+  reportCount?: number
+  milestones?: ({ at: string } & (
+    | { kind: 'start' | 'resume' | 'accept' | 'rework' | 'validated' | 'stale' | 'saved' | 'requested' }
+    | { kind: 'submitted'; number: number; status: 'completed' | 'blocked' | 'needs-decision'; summary: string }
+  ))[]
   nextBefore: number | null
   helperCount: number
   helpers: { childId: string; role: Role; route: PhysicalRoute; status: string; startedAt: string; endedAt?: string; activations?: number; summary?: string; title?: string }[]

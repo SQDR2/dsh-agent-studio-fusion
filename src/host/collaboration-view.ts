@@ -1,3 +1,4 @@
+import { reduce } from '../task/reducer.js'
 import type { TaskId } from '../contracts.js'
 import type { CollaborationView } from '../status.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
@@ -80,7 +81,7 @@ export function collaborationView(store: SqliteFusionStore, taskId: TaskId, befo
     if (e.kind === 'reviewed' && e.verdict === 'continue') {
       if (passRow && pendingCheckpoint) { passRow.passes = (passRow.passes ?? 1) + 1; pendingCheckpoint = false; continue }
       pendingCheckpoint = false
-      const event = { seq: e.seq, kind: e.kind, at: e.createdAt, text: preview(e.text), verdict: e.verdict, snapshot: e.snapshotId, evidence: e.evidenceId, passes: 1 } as CollaborationView['events'][number]
+      const event = { seq: e.seq, kind: e.kind, at: e.createdAt, text: preview(e.text), replyTo: e.replyTo, verdict: e.verdict, snapshot: e.snapshotId, evidence: e.evidenceId, passes: 1 } as CollaborationView['events'][number]
       mapped.push(event)
       passRow = event
       continue
@@ -105,6 +106,10 @@ export function collaborationView(store: SqliteFusionStore, taskId: TaskId, befo
     if (e.kind === 'reviewed' && e.verdict === 'redirect' && modifiedAfter(e)) event.modified = true
     mapped.push(event)
   }
+  // A merged verdict is still on this page, not an off-page reply.
+  for (const event of mapped) {
+    if (event.paired && event.paired.seq > after && event.paired.seq < end && event.paired.verdict === 'continue') delete event.paired
+  }
   const attempts = store.listDocumentIds(`team-attempt:${taskId}:`).flatMap(id => {
     const row = store.readDocument(id)?.value as { taskId: string; role: 'lead' | 'worker'; title: string; route: { model: string }; status: string }
     return row.taskId !== taskId || row.status === 'started' ? [] : [{ role: row.role, status: row.status, title: preview(row.title), model: row.route.model }]
@@ -119,13 +124,34 @@ export function collaborationView(store: SqliteFusionStore, taskId: TaskId, befo
   const state = store.load(taskId)
   if (!mapped.length && !helpers.length && !attempts.length && !state?.acceptedChild) return undefined
   const milestones: NonNullable<CollaborationView['milestones']> = []
-  if (state?.acceptedChild && before === undefined) for (const e of store.events(taskId)) {
-    if (e.type === 'child/accepted') milestones.push({ at: e.createdAt, kind: 'start' })
+  // Use half-open time ranges so a milestone appears on exactly one page.
+  // Count submissions before filtering to keep report numbers stable across pages.
+  const from = after ? raw[0]?.createdAt : undefined
+  const until = before === undefined ? undefined : readEvent(end)?.createdAt
+  let number = 0, starts = 0
+  // A stale digest can later be validated again. Replay only affected tasks
+  // to attribute the stale outcome to its exact event, not every matching report.
+  let replay: ReturnType<typeof reduce> | undefined
+  if (state?.acceptedChild) for (const e of store.events(taskId)) {
+    const staleBefore = replay?.staleValidations.length ?? 0
+    if (state.staleValidations?.length) replay = reduce(replay, e)
+    if (e.type === 'report/submitted') number++
+    if (e.type === 'child/accepted') starts++
+    const at = e.createdAt
+    if ((from && at < from) || (until && at >= until)) continue
+    if (e.type === 'report/submitted') {
+      const { status, summary } = e.payload.report
+      milestones.push({ at, kind: 'submitted', number, status, summary: preview(summary) })
+    }
+    if (e.type === 'report/validated') milestones.push({ at, kind: (replay?.staleValidations.length ?? 0) > staleBefore ? 'stale' : 'validated' })
+    if (e.type === 'checkpoint/committed') milestones.push({ at, kind: 'saved' })
+    if (e.type === 'review/requested') milestones.push({ at, kind: 'requested' })
+    if (e.type === 'child/accepted') milestones.push({ at, kind: starts === 1 ? 'start' : 'resume' })
     if (e.type === 'review/completed' && e.payload.binding?.protocolValid && (e.payload.decision === 'rework'
       || (e.payload.decision === 'accept' && state.acceptedReview?.ticket.id === e.payload.binding.ticketId))) {
       milestones.push({ at: e.createdAt, kind: e.payload.decision })
     }
   }
-  return { events: mapped, attempts, milestones, helpers: helpers.slice(0, 32), helperCount: helpers.length, nextBefore: after ? after + 1 : null,
+  return { events: mapped, attempts, milestones, reportCount: milestones.filter(m => m.kind === 'submitted').length, helpers: helpers.slice(0, 32), helperCount: helpers.length, nextBefore: after ? after + 1 : null,
     ...(state ? { verification: state.verification, terminal: state.phase === 'COMPLETED' || state.phase === 'CANCELLED' } : {}) }
 }

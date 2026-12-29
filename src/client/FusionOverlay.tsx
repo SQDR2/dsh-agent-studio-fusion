@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import type { CollaborationView, FusionStatus } from '../status.js'
+import type { FusionStatus } from '../status.js'
 import { tr, useLang } from './i18n.js'
 import { useFusionStatus } from './status-polling.js'
 import { PendingPlan, usePlanAnchor } from './FusionPlanCard.js'
 import { FusionRecovery } from './FusionRecovery.js'
-import { CollaborationPages, HelperActivity } from './FusionCollaboration.js'
+import { CollaborationPages } from './FusionCollaboration.js'
 import { FUSION_API_PATH } from '../identity.js'
 import type { CollaborationRecord } from '../status.js'
 
@@ -18,42 +18,6 @@ const css = `
 .fusion-progress summary{cursor:pointer}.fusion-progress article,.fusion-progress>details{padding-block:8px;border-top:1px solid var(--dsw-alias-border-l2)}
 .fusion-progress small{color:var(--dsw-alias-label-secondary)}.fusion-progress :is(fieldset,select,input){min-width:0;max-width:100%}
 `
-
-export function progressRows(view?: CollaborationView) {
-  const events = view?.events ?? []
-  // Replies and the questions they answer. Pairing comes from the Host's real
-  // replyTo link, including across pages (`paired`); older Hosts without
-  // `paired` fall back to pairing replies on the same page by replyTo.
-  const isReply = (e: CollaborationView['events'][number]) => e.kind === 'answer' || e.kind === 'reviewed' || e.kind === 'checkpoint.stale'
-  const localReply = new Map<number, CollaborationView['events'][number]>()
-  for (const e of events) if (isReply(e) && e.replyTo !== undefined && !localReply.has(e.replyTo)) localReply.set(e.replyTo, e)
-  const rows: { event: CollaborationView['events'][number]; answer?: CollaborationView['events'][number] }[] = []
-  const shown = new Set<number>()
-  for (const e of events) {
-    if (e.kind === 'answer') continue
-    if (!['question', 'proposal', 'blocked', 'reviewed', 'checkpoint.stale'].includes(e.kind)) continue
-    if (e.kind === 'reviewed' && e.verdict === 'continue' && events.some(x => x.seq > e.seq && x.verdict === 'continue')) continue
-    if (shown.has(e.seq)) continue
-    shown.add(e.seq)
-    const reply = e.paired ?? localReply.get(e.seq)
-    rows.push({ event: e, answer: reply && (reply.kind === 'answer' || reply.kind === 'reviewed') ? reply : undefined })
-  }
-  // An answer folds into its question row when that question is visible; when
-  // the question lives on another page it is shown once here with the answer,
-  // and an unlinked answer stays its own row.
-  for (const e of events) {
-    if (e.kind !== 'answer') continue
-    if (e.replyTo !== undefined && shown.has(e.replyTo)) continue
-    if (e.paired && shown.has(e.paired.seq)) continue
-    if (e.paired && !isReply(e.paired)) {
-      shown.add(e.paired.seq)
-      rows.push({ event: e.paired, answer: e })
-      continue
-    }
-    rows.push({ event: e, answer: undefined })
-  }
-  return rows.sort((a, b) => (a.answer?.seq ?? a.event.seq) - (b.answer?.seq ?? b.event.seq)).slice(-6)
-}
 
 type DisplayTask = Pick<Task, 'id' | 'stage' | 'attention' | 'detail'> & Partial<Task>
 function Progress({ sessionId, task, records, historical }: { sessionId: string; task: DisplayTask; records?: CollaborationRecord[]; historical: boolean }) {
@@ -76,7 +40,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   // Some DSH shells lack the Popover API; the panel is then a plain positioned
   // element toggled by state, never invisible and never a second dialog.
   const [nativePopover, setNativePopover] = useState(false)
-  const rows = progressRows(task.collaboration)
   const stage = lang === 'en' ? task.stageEn ?? task.stage : task.stage
   const detail = lang === 'en' ? task.detailEn : task.detail
   const phase = pending ? tr(lang, '待确认', 'Review plan') : task.attention ? tr(lang, '需要处理', 'Needs attention')
@@ -178,14 +141,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
       document.removeEventListener('mousedown', onPointer, true)
     }
   }, [opened])
-  const labels: Record<string, string> = {
-    question: tr(lang, 'Sidekick 主动提问', 'Sidekick question'), answer: tr(lang, 'Lead 已答复', 'Lead answer'),
-    reviewed: tr(lang, 'Lead 审核', 'Lead review'), blocked: tr(lang, 'Sidekick 请求帮助', 'Sidekick needs help'),
-    proposal: tr(lang, 'Sidekick 提出方案', 'Sidekick proposal'), 'checkpoint.stale': tr(lang, '需要重新审核', 'Review required'),
-    'checkpoint.due': tr(lang, '发起巡检', 'Review requested'), 'progress.due': tr(lang, '进展复盘', 'Progress check'),
-  }
-  const verdicts: Record<string, string> = { redirect: tr(lang, '已要求修改', 'Changes requested'), continue: tr(lang, '通过', 'Passed'),
-    pause: tr(lang, '已暂停', 'Paused'), escalate: tr(lang, '需要决定', 'Decision needed'), advise: tr(lang, '提出建议', 'Advice') }
   return <>
     <style>{css}</style>
     <button ref={trigger} type="button" className="fusion-chip" title={label} aria-controls={id} aria-expanded={opened}
@@ -205,14 +160,7 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
         : pending ? opened && !anchor && <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} /> : <>
         <strong>{stage}</strong>{detail && <p>{detail}</p>}
         {task.models && <p>Lead · {task.models.lead.model}{task.workerId && <><br/>Sidekick · {task.models.worker.model}</>}</p>}
-        {task.collaboration && <HelperActivity lang={lang} view={task.collaboration} />}
-        {rows.map(({ event, answer }) => <article key={event.seq}>
-          <strong>{labels[event.kind] ?? event.kind}</strong>{event.verdict && ` · ${verdicts[event.verdict] ?? ''}`}
-          {event.modified && ` · ${tr(lang, '已修改', 'Modified')}`}
-          <div>{event.text}</div>
-          {answer ? <div><strong>{answer.kind === 'reviewed' ? labels.reviewed : labels.answer}</strong> · {answer.text}</div>
-            : ['question', 'proposal', 'blocked'].includes(event.kind) && <small>{tr(lang, '等待 Lead 答复', 'Awaiting Lead response')}</small>}
-        </article>)}
+        {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}
         {task.modelControl && task.attention && <details><summary>{tr(lang, '恢复选项', 'Recovery options')}</summary>
           {opened && <FusionRecovery sessionId={sessionId} task={task as Task} />}</details>}
       </>}

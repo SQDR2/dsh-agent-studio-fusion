@@ -128,10 +128,17 @@ export interface CollaborationView {
         title: string;
         model: string;
     }[];
-    milestones?: {
+    reportCount?: number;
+    milestones?: ({
         at: string;
-        kind: 'start' | 'accept' | 'rework';
-    }[];
+    } & ({
+        kind: 'start' | 'resume' | 'accept' | 'rework' | 'validated' | 'stale' | 'saved' | 'requested';
+    } | {
+        kind: 'submitted';
+        number: number;
+        status: 'completed' | 'blocked' | 'needs-decision';
+        summary: string;
+    }))[];
     nextBefore: number | null;
     helperCount: number;
     helpers: {

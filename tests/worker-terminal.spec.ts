@@ -15,6 +15,8 @@ describe('settled Worker terminal status', () => {
   it('matches the settlement notice to whether a report was persisted', () => {
     expect(workerSettlementGuidance(false)).toContain('worker ended without submitting a report')
     expect(workerSettlementGuidance(false)).toContain('WORKFLOW_INCOMPLETE')
+    expect(workerStopExplanation('UNKNOWN').reasonCode).toBe('worker-turn-error')
+    expect(workerSettlementGuidance(false, 'UNKNOWN')).not.toContain('unavailable')
     expect(workerSettlementGuidance(false, 'TIMEOUT')).toContain('transient')
     expect(workerSettlementGuidance(false, 'TIMEOUT')).not.toContain('WORKFLOW_INCOMPLETE')
     expect(workerSettlementGuidance(false, 'QUOTA')).not.toContain('not a provider')

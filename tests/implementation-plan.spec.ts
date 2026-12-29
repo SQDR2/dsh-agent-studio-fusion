@@ -219,8 +219,9 @@ it('shows important collaboration events in the frame overlay', async () => {
   await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
   roots.push(root)
   await act(async () => {})
-  expect(root.root.findAll(node => node.children.includes('Sidekick 主动提问'))).not.toHaveLength(0)
-  expect(root.root.findAll(node => node.children.includes('Lead 已答复'))).not.toHaveLength(0)
+  const titles = root.root.findAllByType('summary').map(node => node.children.join(''))
+  expect(titles).toContainEqual(expect.stringContaining('Sidekick · 主动提问'))
+  expect(titles).toContainEqual(expect.stringContaining('Lead · 技术答复'))
 })
 
 it('keeps one shared in-flight decision per full identity when the fallback unmounts mid-POST', async () => {
@@ -322,7 +323,7 @@ it('pairs a cross-page answer in the overlay and falls back to a hidden panel wi
   await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId })) })
   roots.push(root)
   await act(async () => {})
-  // The answer is folded into the paired question row, not duplicated.
+  // The answer appears once in the live timeline.
   expect(root.root.findAll(node => node.children.includes('按离线状态显示。')).length).toBeGreaterThan(0)
   // Without the Popover API the panel is hidden until opened and carries no popover attribute.
   const panel = root.root.findByProps({ className: 'fusion-progress' })
@@ -359,16 +360,19 @@ it('shows an answer-only page paired with its question once, and falls back to r
 })
 
 it('pairs a same-page question and answer without Host `paired` (older Host fallback)', async () => {
-  const { progressRows } = await import('../src/client/FusionOverlay.js')
+  const { FusionCollaboration } = await import('../src/client/FusionCollaboration.js')
   const at = new Date().toISOString()
   const view = { helperCount: 0, helpers: [], nextBefore: null, events: [
     { seq: 1, kind: 'question', at, text: 'Keep the dot?' },
     { seq: 2, kind: 'answer', at, text: 'No, use offline.', replyTo: 1 },
   ] }
-  const rows = progressRows(view as never)
-  expect(rows).toHaveLength(1)
-  expect(rows[0]!.event.seq).toBe(1)
-  expect(rows[0]!.answer?.seq).toBe(2)
+  let root!: ReactTestRenderer
+  await act(async () => { root = create(React.createElement(FusionCollaboration, { lang: 'en', view })) })
+  roots.push(root)
+  const text = JSON.stringify(root.toJSON())
+  expect(text.split('No, use offline.')).toHaveLength(2)
+  expect(text).toContain('Reply to')
+  expect(text).not.toContain('Unanswered')
 })
 
 it('recovers automatically by GET when a new card mounts before the in-flight POST fails', async () => {

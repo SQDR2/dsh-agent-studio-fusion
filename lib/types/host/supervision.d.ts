@@ -66,6 +66,8 @@ export interface ReviewPacket {
         truncated: boolean;
     };
 }
+export declare class ReviewScopeConflict extends Error {
+}
 /** Reuse the same durable, digest-checked before/after bytes as final review.
  * A change since the baseline is not proof that the Worker authored it. */
 export declare function captureReview(store: SqliteFusionStore, task: TaskId, previous: ReviewBase, current: WorkspaceSnapshot, allowed: readonly string[], correctionPath?: string): ReviewPacket | undefined;

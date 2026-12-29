@@ -18,6 +18,10 @@ const css = `
 .fusion-log p{white-space:pre-wrap;margin:2px 0 6px}.fusion-log small{font-variant-numeric:tabular-nums}
 .fusion-log .fusion-paired{margin-block:6px;padding-inline-start:10px;border-inline-start:2px solid var(--dsw-alias-border-l2)}
 .fusion-log .fusion-paired strong{font-weight:600}
+.fusion-log .fusion-counts{display:flex;flex-wrap:wrap;gap:3px 14px;color:var(--dsw-alias-label-secondary);margin:6px 0 10px;font-size:12px}
+.fusion-counts b{color:var(--dsw-alias-label-primary)}
+.fusion-log .fusion-step{padding-block:5px}
+.fusion-log .fusion-row[data-report=true]{border-inline-start:2px solid var(--dsw-alias-brand-primary);padding-inline-start:6px;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 5%,transparent)}
 `
 
 interface Page { taskId: string; sessionId: string; view: CollaborationView | null }
@@ -58,34 +62,36 @@ export function CollaborationPages({ lang, taskId, sessionId, live }: {
   </div>
 }
 
-export function HelperActivity({ lang, view }: { lang: Lang; view: CollaborationView }) {
-  const t = (zh: string, en: string) => tr(lang, zh, en)
-  const labels: Record<string, string> = {
-    requested: t('已请求', 'Requested'), queued: t('排队中', 'Queued'), unauthorized: t('未授权', 'Not authorized'),
-    unsupported: t('后端不支持', 'Unsupported backend'), unregistered: t('未注册', 'Not registered'), unverified: t('目录未核实', 'Unverified catalog'),
-    limited: t('限流', 'Rate limited'), mismatch: t('模型不匹配', 'Model mismatch'), failed: t('失败', 'Failed'), cancelled: t('已取消', 'Cancelled'),
-    running: t('执行中', 'Running'), completed: t('已完成', 'Completed'), interrupted: t('中断', 'Interrupted'),
-    start: t('Sidekick 开始处理', 'Sidekick started'), accept: t('Lead 已接受', 'Lead accepted'), rework: t('Lead 要求返工', 'Lead requested rework'),
-  }
-  return <>
-    {view.attempts?.map((a, i) => <p key={i}>{a.role === 'lead' ? 'Lead' : 'Sidekick'} · {a.model} · {t('助手未启动', 'Helper not started')} · {labels[a.status]}<br/>{a.title}</p>)}
-    {view.helpers.map(h => <p key={h.childId}>{h.role === 'lead' ? 'Lead' : 'Sidekick'} · {h.route.model} · {labels[h.status]}<br/>{h.title}</p>)}
-    {view.milestones?.map((m, i) => <p key={i}><time dateTime={m.at}>{new Date(m.at).toLocaleTimeString()}</time> · {labels[m.kind]}</p>)}
-  </>
-}
-
 export function FusionCollaboration({ lang, view }: { lang: Lang; view: CollaborationView }) {
   const [mode, setMode] = useState('standard')
   const t = (zh: string, en: string) => tr(lang, zh, en)
   const labels: Record<string, string> = {
-    'user.note': t('定向意见', 'Directed feedback'), question: t('技术咨询', 'Question'), proposal: t('方案建议', 'Proposal'), blocked: t('阻塞求助', 'Blocked'), answer: t('技术答复', 'Answer'),
+    requested: t('已请求', 'Requested'), queued: t('排队中', 'Queued'), unauthorized: t('未授权', 'Not authorized'),
+    unsupported: t('后端不支持', 'Unsupported backend'), unregistered: t('未注册', 'Not registered'), unverified: t('目录未核实', 'Unverified catalog'),
+    limited: t('限流', 'Rate limited'), mismatch: t('模型不匹配', 'Model mismatch'),
+    'user.note': t('定向意见', 'Directed feedback'), question: t('主动提问', 'Question'), proposal: t('方案建议', 'Proposal'), blocked: t('阻塞求助', 'Blocked'), answer: t('技术答复', 'Answer'),
     'checkpoint.stale': t('快照已变，重新巡检', 'Snapshot changed; rechecking'),
-    'progress.due': t('进展复盘', 'Progress check'), 'checkpoint.due': t('发起巡检', 'Review requested'), reviewed: t('代码巡检', 'Code review'),
+    'progress.due': t('自动进展复盘', 'Automatic progress check'), 'checkpoint.due': t('自动发起巡检', 'Automatic review request'), reviewed: t('代码巡检', 'Code review'),
     continue: t('继续', 'Continue'), advise: t('建议', 'Advice'), redirect: t('要求修正', 'Correction required'), pause: t('暂停', 'Paused'), escalate: t('需要决策', 'Decision needed'),
     starting: t('启动中', 'Starting'), running: t('执行中', 'Running'), completed: t('完成', 'Completed'), cancelled: t('已取消', 'Cancelled'), failed: t('失败', 'Failed'), interrupted: t('已中断', 'Interrupted'),
   }
   const detailed = mode === 'detailed'
-  const events = view.events.slice(mode === 'compact' ? -1 : undefined).reverse()
+  const steps = {
+    start: t('Sidekick · 开始处理', 'Sidekick · Started'),
+    resume: t('Sidekick · 继续处理', 'Sidekick · Resumed'),
+    stale: t('Host · 校验已过期，未采用', 'Host · Stale validation ignored'),
+    validated: t('Host · 已校验报告', 'Host · Report checked'),
+    saved: t('Host · 已保存检查点', 'Host · Checkpoint saved'),
+    requested: t('Host · 已请求 Lead 验收', 'Host · Requested Lead review'),
+    accept: t('Lead · 已接受', 'Lead · Accepted'), rework: t('Lead · 要求返工', 'Lead · Requested rework'),
+  }
+  const reports = { completed: t('报告状态：完成', 'Reported complete'), blocked: t('遇到阻塞', 'Blocked'), 'needs-decision': t('需要决策', 'Decision needed') }
+  const milestones = view.milestones ?? []
+  const timeline = [...view.events, ...milestones].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+  const rows = mode === 'compact' ? timeline.slice(-1) : timeline
+  const clock = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : 'zh-CN', { timeStyle: 'medium', hour12: false })
+  const count = (kind: string) => view.events.filter(e => e.kind === kind).length
+  const attempts = view.attempts?.length ?? 0
   // A redirect shows "modified" only when the Host recorded real change evidence
   // after it (a later changed checkpoint or review), never by inference. The
   // pass count replaces the verdict word rather than repeating it ("Passed · Passed ×2").
@@ -100,39 +106,55 @@ export function FusionCollaboration({ lang, view }: { lang: Lang; view: Collabor
         <option value="compact">{t('简洁', 'Compact')}</option><option value="standard">{t('标准', 'Standard')}</option><option value="detailed">{t('详细', 'Detailed')}</option>
       </select>
     </header>
-    <HelperActivity lang={lang} view={view} />
-    {view.helperCount > 0 && <details open={detailed || undefined}>
-      <summary>{t('辅助团队', 'Helpers')} · {view.helperCount}</summary>
+    <div className="fusion-counts">
+      <span>{t('本页 · 主动提问', 'This page · Questions')} <b>{count('question')}</b></span>
+      <span>{t('提案', 'Proposals')} <b>{count('proposal')}</b></span>
+      <span>{t('求助', 'Help')} <b>{count('blocked')}</b></span>
+      {view.reportCount !== undefined && <span>{t('提交报告', 'Reports')} <b>{view.reportCount}</b></span>}
+    </div>
+    {(view.helperCount > 0 || attempts > 0) && <details>
+      <summary>{t('辅助团队', 'Helpers')} · {view.helperCount}{attempts > 0 && t(` · ${attempts} 次未启动`, ` · ${attempts} not started`)}</summary>
+      {view.attempts?.map((a, i) => <p key={i}>{a.role === 'lead' ? 'Lead' : 'Sidekick'} · {a.model} · {t('助手未启动', 'Helper not started')} · {labels[a.status]}<br/>{a.title}</p>)}
       {(['lead', 'worker'] as const).map(role => {
         const children = view.helpers.filter(h => h.role === role)
         return children.length > 0 && <div key={role}><strong>{role === 'lead' ? 'Lead' : 'Sidekick'}</strong>
           {children.map(h => (
             <details key={h.childId} className="fusion-branch"><summary>{h.route.model} · {labels[h.status] ?? h.status}</summary>
               <small>{h.route.provider} · {h.activations ?? 1} {t('次激活', 'activations')}{h.endedAt && ` · ${Math.round((Date.parse(h.endedAt) - Date.parse(h.startedAt)) / 1000)}s`}</small>
+              {h.title && <p>{h.title}</p>}
               {h.summary && <p>{h.summary}</p>}
             </details>
           ))}</div>
       })}
       {view.helperCount > view.helpers.length && <small>{t('仅显示最近的 32 名助手', 'Showing the latest 32 helpers')}</small>}
     </details>}
-    {events.map(e => {
+    {rows.map((e, i) => {
+      const time = <time dateTime={e.at}>{clock.format(new Date(e.at))}</time>
+      if (!('seq' in e)) return <div className="fusion-row" key={`${mode}:${e.kind}:${e.at}:${i}`} data-report={e.kind === 'submitted'}>
+        {time}
+        {e.kind === 'submitted' ? <details open={detailed || (mode === 'standard' && e.status !== 'completed') || undefined}>
+          <summary><strong>Sidekick · {t('提交工作报告', 'Submitted report')} #{e.number}</strong> · {reports[e.status]}</summary>
+          <p>{e.summary}</p>
+        </details> : <span className="fusion-step">{steps[e.kind]}</span>}
+      </div>
+      const origin = e.paired?.kind ?? view.events.find(other => other.seq === e.replyTo)?.kind
+      const label = e.kind === 'answer' && origin === 'progress.due' ? t('复盘指导', 'Progress guidance') : labels[e.kind] ?? e.kind
       const important = ['redirect', 'pause', 'escalate'].includes(e.verdict ?? '') || e.kind === 'blocked'
-      const source = e.kind === 'user.note' ? `${t('用户', 'User')} → ${e.target === 'worker' ? 'Sidekick' : t('助手', 'Helper')}` : e.kind.endsWith('.due') || e.kind === 'checkpoint.stale' ? 'Host' : e.replyTo || e.kind === 'reviewed' ? 'Lead' : 'Sidekick'
+      const source = e.kind === 'user.note' ? `${t('用户', 'User')} → ${e.target === 'worker' ? 'Sidekick' : t('助手', 'Helper')}` : e.kind.endsWith('.due') || e.kind === 'checkpoint.stale' ? 'Host' : e.kind === 'answer' || e.kind === 'reviewed' ? 'Lead' : 'Sidekick'
       // A paired counterpart on the same page is already its own row: embed it
       // only when it lives on another page (older Hosts omit `paired` entirely,
       // and then the same-page reply row is the only place it appears).
       const paired = e.paired && !view.events.some(other => other.seq === e.paired!.seq) ? e.paired : undefined
       return <div key={`${mode}:${e.seq}`} className="fusion-row" data-important={important}>
-        <time dateTime={e.at}>{new Date(e.at).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'zh-CN', { hour12: false })}</time>
-        <details open={detailed || (mode === 'standard' && important) || undefined}>
-          <summary>{source} · {labels[e.kind] ?? e.kind}{status(e) && ` · ${status(e)}`} #{e.seq}</summary>
+        {time}
+        <details open={detailed || (mode === 'standard' && (important || e.kind === 'question' || e.kind === 'answer')) || undefined}>
+          <summary>{source} · {label}{status(e) && ` · ${status(e)}`} #{e.seq}{e.replyTo && <small> · {t('回应', 'Reply to')} #{e.replyTo}</small>}</summary>
           <p>{e.text}</p>
           {e.path && <small>{e.path} · {e.files} {t('个文件', 'files')}</small>}
           {paired && <div className="fusion-paired">
-            <strong>{labels[paired.kind] ?? paired.kind}{paired.verdict && ` · ${labels[paired.verdict] ?? paired.verdict}`} #{paired.seq}</strong>
+            <strong>{e.kind === 'progress.due' && paired.kind === 'answer' ? t('Lead · 复盘指导', 'Lead · Progress guidance') : labels[paired.kind] ?? paired.kind}{paired.verdict && ` · ${labels[paired.verdict] ?? paired.verdict}`} #{paired.seq}</strong>
             <p>{paired.text}</p>
           </div>}
-          {e.replyTo && !e.paired && <small>{t('回应', 'Responds to')} #{e.replyTo}</small>}
           {!e.paired && ['question', 'proposal', 'blocked'].includes(e.kind) && !view.events.some(r => r.replyTo === e.seq) && <small>{t('未答复', 'Unanswered')}</small>}
         </details>
       </div>

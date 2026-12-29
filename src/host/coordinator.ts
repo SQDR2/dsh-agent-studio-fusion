@@ -24,7 +24,7 @@ import { appendCapturedReviewResult, persistReviewRequest } from '../review/disp
 import { classifyReview } from '../review/protocol.js'
 import { assertCurrentSubject } from '../review/ticket.js'
 import { StatusPending } from '../task/status-index.js'
-import { StaleCheckpoint, afterReview, captureReview, checkpointReason, recordStep, reviewedBase, supervisionClock, type ReviewBase } from './supervision.js'
+import { ReviewScopeConflict, StaleCheckpoint, afterReview, captureReview, checkpointReason, recordStep, reviewedBase, supervisionClock, type ReviewBase } from './supervision.js'
 import { notes, remember, workMemory } from './task-memory.js'
 import { NativeTeam } from './native-team.js'
 import { importCleanup } from './supervision.js'
@@ -59,13 +59,13 @@ import { NativeWorkerTransport } from './native-worker.js'
 import { NativeFusionActivity } from './native-activity.js'
 import { captureCrossCheck, captureExploration, citedEvidenceChanged } from './native-exploration.js'
 import { workspaceWriterDenial } from './workspace-guard.js'
-import { absentWorkerOutcome, boundedWorkerText, workerNoReportCause, workerStopExplanation, workerUnreachableFor, workerUnreachableReply } from './worker-terminal.js'
+import { absentWorkerOutcome, boundedWorkerText, transientWorkerWait, workerNoReportCause, workerStopExplanation, workerUnreachableFor, workerUnreachableReply } from './worker-terminal.js'
 import { parseTextReport, textReportInstruction, textReportRepair } from './text-report.js'
 import { resolveModelOutputLimits } from './model-output.js'
 import { assertWorkerBriefRequest, captureWorkerBrief, workerToolBriefProblem } from './native-worker-brief.js'
 import { changedPaths, grantOf, pathAllowed, snapshotWorkspace, workspacePath, workspaceRelative } from './workspace.js'
 import type { WorkspaceSnapshot } from './workspace.js'
-import { captureChangeBase, captureLaterChangeBase, saveChangeManifest } from './change-evidence.js'
+import { EvidenceSnapshotMismatch, captureChangeBase, captureLaterChangeBase, saveChangeManifest } from './change-evidence.js'
 import type { ChangeBase } from './change-evidence.js'
 import { evidencePage } from './evidence-page.js'
 import { readNativeEvidence } from './native-evidence.js'
@@ -153,7 +153,8 @@ interface RuntimeRecord {
   /** A quiescent Worker cannot admit more requests for this frozen order. */
   workerStepStop?: { workOrderId: WorkOrderId; requests: number; limit: number }
   workerFailure?: { workOrderId: WorkOrderId; childId: string; eventSeq: number; userSeq: number;
-    category: 'quota-exhausted' | 'provider-error'; code?: string }
+    category: 'quota-exhausted' | 'provider-error' | 'turn-error'; code?: string }
+  reviewConflict?: 'outside-scope' | 'snapshot-mismatch'
   /** A user-authorized retry must not rediscover the same retained native error. */
   workerFailureClearedThrough?: { childId: string; eventSeq: number }
   /**
@@ -1627,7 +1628,8 @@ export class FusionCoordinator {
     const quota = ['QUOTA', 'INSUFFICIENT_QUOTA', 'BILLING_HARD_LIMIT_REACHED'].includes(code?.toUpperCase() ?? '')
       || code === 'RATE_LIMIT' && /insufficient_quota|billing_hard_limit_reached|\bquota\s+(?:exceeded|exhausted)\b|Token Plan 用量上限/i.test(error.message)
     this.#saveRuntime({ ...runtime, workerFailure: { workOrderId: state.currentWorkOrder.id, childId: child.id,
-      eventSeq: end.seq, userSeq: this.#latestUserSeq(agent), category: quota ? 'quota-exhausted' : 'provider-error', ...(code ? { code } : {}) } })
+      eventSeq: end.seq, userSeq: this.#latestUserSeq(agent), category: quota ? 'quota-exhausted'
+        : code && (transientWorkerWait(code) || ['AUTH', 'AUTHENTICATION', 'PROVIDER_ERROR', 'MODEL_NOT_FOUND', 'API_ERROR'].includes(code)) ? 'provider-error' : 'turn-error', ...(code ? { code } : {}) } })
   }
 
   #workerQuotaStop(taskId: TaskId): RuntimeRecord['workerFailure'] | undefined {
@@ -1840,6 +1842,10 @@ export class FusionCoordinator {
     if (blocked) {
       this.#noteGatedEffect(exec, binding, role, readOnly)
       return blocked
+    }
+    if (role === 'worker' && !replayed && this.#runtime(binding.taskId).reviewConflict
+      && !['fusion_submit_result', 'fusion_ask_lead', 'job_output', 'job_kill'].includes(exec.name)) {
+      return 'Direction review blocked. Submit a blocked report with fusion_submit_result before further work.'
     }
     if (role === 'lead' && roleSeparated(binding) && !replayed) {
       const stop = this.#planStop.get(binding.taskId)
@@ -2309,13 +2315,28 @@ export class FusionCoordinator {
     signal.throwIfAborted()
     const order = this.state(binding.taskId).currentWorkOrder!
     const clock = supervisionClock(this.store, binding.taskId, order.id)
+    const conflictNotice = (conflict: NonNullable<RuntimeRecord['reviewConflict']>) => createUserMessage({
+      source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: 'Direction review blocked' },
+      content: [{ type: 'text', text: `Review blocked: ${conflict === 'outside-scope' ? 'changes outside the approved scope' : 'evidence differs from the frozen snapshot'}. No review was accepted. Stop editing. Use fusion_submit_result with status blocked and describe the conflict in unresolved so the Lead can reconcile it.` }],
+    })
+    if (runtime.reviewConflict) return conflictNotice(runtime.reviewConflict)
     const firstRequired = !runtime.reviewed && Boolean(runtime.firstSlice || clock.value.promoted)
     const sample = { ...clock.value, firstRequired, changed: 0 }
     const pending = this.collaboration.pending(scope).find(e => e.kind === 'checkpoint.due' || e.kind === 'progress.due')
     if (!pending && !firstRequired && !clock.value.requiresCorrection && !checkpointReason(sample)) return
     const previous = runtime.reviewed ?? { base: runtime.base, changeBase: runtime.changeBase }
-    const packet = pending?.kind === 'checkpoint.due' ? pending.packet : pending ? undefined
-      : captureReview(this.store, binding.taskId, previous, snapshotWorkspace(runtime.root), order.allowedPaths, clock.value.correction?.path)
+    let packet = pending?.kind === 'checkpoint.due' ? pending.packet : undefined
+    if (!pending) {
+      try {
+        packet = captureReview(this.store, binding.taskId, previous, snapshotWorkspace(runtime.root), order.allowedPaths, clock.value.correction?.path)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!(error instanceof ReviewScopeConflict || error instanceof EvidenceSnapshotMismatch)) throw error
+        const reviewConflict = error instanceof ReviewScopeConflict ? 'outside-scope' : 'snapshot-mismatch'
+        this.#saveRuntime({ ...runtime, reviewConflict })
+        return conflictNotice(reviewConflict)
+      }
+    }
     const reason = checkpointReason({ ...sample, changed: packet?.changed ?? 0 })
     if (!pending && firstRequired && packet && !sample.manual && !sample.requiresCorrection && !checkpointReason(sample) && importCleanup(packet)) return
     const key = `checkpoint:${scope.orderId}:${scope.briefRevision}:${clock.value.lastRequest}:${clock.expectedRevision}`
@@ -3329,7 +3350,7 @@ export class FusionCoordinator {
       const payload = this.store.putArtifact(binding.taskId, Buffer.from(message), 'text/plain')
       this.store.writeDocument(deliveryId, 0, { schemaVersion: 1, taskId: binding.taskId, childId: state.acceptedChild,
         workOrderId: state.currentWorkOrder.id, state: 'prepared', briefRevision, delivery, feedbackKind, payloadRef: payload.id, causeId: exec.callId })
-      this.#saveRuntime({ ...runtime, briefRevision, reviewHold: undefined, background: !block, takeover: false,
+      this.#saveRuntime({ ...runtime, briefRevision, reviewHold: undefined, reviewConflict: undefined, background: !block, takeover: false,
         submitted: undefined, stageHandoff: undefined, textReport: undefined, explorationSubmitted: undefined, verification: undefined, verificationReasons: undefined, workerFailure: undefined,
         reworkRounds: runtime.reworkRounds + (feedbackKind === 'rework' ? 1 : 0),
         continuationRounds: continuationRounds + (feedbackKind === 'continuation' ? 1 : 0) })
@@ -3397,6 +3418,11 @@ export class FusionCoordinator {
       }
       const failure = runtime.workerFailure
       if (failure?.workOrderId === order.id && failure.childId === state.acceptedChild) {
+        if (failure.category === 'turn-error' || failure.category === 'provider-error' && (!failure.code || failure.code === 'UNKNOWN')) {
+          return JSON.stringify({ status: 'needs-decision', reasonCode: 'worker-turn-error', childId: state.acceptedChild,
+            workerRunning: false, failureCode: failure.code, reason: 'Worker stopped without fusion_submit_result; provider failure is not established.',
+            next: 'Inspect Worker diagnostics and workspace changes before deciding whether to retry. Do not claim completion.' })
+        }
         const quota = failure.category === 'quota-exhausted'
         return JSON.stringify({ status: 'needs-decision', reasonCode: quota ? 'worker-quota-exhausted' : 'worker-provider-error',
           reason: 'Worker stopped without fusion_submit_result because its provider request failed', childId: state.acceptedChild,
@@ -3846,6 +3872,9 @@ export class FusionCoordinator {
         }, output: textOutput,
         execute: async (args, exec) => {
           const binding = this.#binding(agent, role), runtime = this.#runtime(binding.taskId)
+          if (role === 'worker' && runtime.reviewConflict && args.status !== 'blocked') {
+            throw new Error('Direction review blocked. Only a blocked report is allowed until reconciliation.')
+          }
           if (role === 'lead' && (!runtime.takeover || !this.state(binding.taskId).currentWorkOrder)) throw new Error('Lead submission requires takeover of an existing work order')
           if (this.effects.pending(binding.taskId).length) {
             const order = this.state(binding.taskId).currentWorkOrder

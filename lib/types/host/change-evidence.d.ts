@@ -14,6 +14,8 @@ export interface ChangeBase {
      */
     unavailable?: readonly string[];
 }
+export declare class EvidenceSnapshotMismatch extends Error {
+}
 export declare function captureChangeBase(store: SqliteFusionStore, taskId: TaskId, base: WorkspaceSnapshot, allowed: readonly string[]): ChangeBase;
 /**
  * The same base bytes, for paths the Lead adds to the frozen scope after a report. A file the

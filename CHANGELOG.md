@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.11.0 — 2026-12-29
+
+- Live and historical collaboration cards now show a timeline of Sidekick questions, automatic Host checks, Lead guidance, numbered reports, resumed work and acceptance. Auxiliary helpers appear separately.
+- Preserve blocked handoffs on snapshot or scope conflicts, avoid repeated review attempts, and distinguish worker stops with a recorded report from provider failures. Clarify evidence offset errors.
+- Validated with type checking, 828 unit tests, targeted native regressions and read-only replay of task #355. Eight full native-suite failures also reproduced on the unchanged baseline. Authenticated browser rendering was not verified.
+
 ## 1.10.0 — 2026-12-25
 
 - Add on-demand collaboration, same-model helpers, review checkpoints and session history. Restore the Lead scope before follow-up turns.

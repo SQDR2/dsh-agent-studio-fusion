@@ -82,13 +82,15 @@ export interface ReviewPacket {
   evidence?: { id: string; path: string; patch: string; truncated: boolean }
 }
 
+export class ReviewScopeConflict extends Error {}
+
 /** Reuse the same durable, digest-checked before/after bytes as final review.
  * A change since the baseline is not proof that the Worker authored it. */
 export function captureReview(store: SqliteFusionStore, task: TaskId, previous: ReviewBase,
   current: WorkspaceSnapshot, allowed: readonly string[], correctionPath?: string): ReviewPacket | undefined {
   const changes = changedPaths(previous.base, current)
   if (!changes.length) return undefined
-  if (changes.some(path => !pathAllowed(path, allowed))) throw new Error('Review requires reconciliation: changes outside the approved scope')
+  if (changes.some(path => !pathAllowed(path, allowed))) throw new ReviewScopeConflict('Review requires reconciliation: changes outside the approved scope')
   if (correctionPath && !changes.includes(correctionPath)) return undefined
   const manifest = saveChangeManifest(store, task, previous.base, current, previous.changeBase)
   const { diffs } = readManifest(store, task, manifest.id)

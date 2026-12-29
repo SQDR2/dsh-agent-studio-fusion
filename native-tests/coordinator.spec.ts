@@ -575,6 +575,9 @@ describe('read-only exploration before a Lead plan', () => {
       content: [{ type: 'text', text: 'legacy-closing-private' }, { type: 'reasoning', text: 'legacy-worker-reasoning' },
         { type: 'tool-call', id: ToolCallId('legacy-worker-call'), name: 'fusion_submit_result', arguments: '{}' }] })
     const original = parent.session.append('user/message', raw, { surfaceOp: 'append' })
+    const refusal = createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: SessionId(childId),
+      summary: 'Background subagent agent-1 declined the task.' }, content: [{ type: 'text', text: 'declined the task.' }] })
+    parent.session.append('user/message', refusal, { surfaceOp: 'append' })
     await coordinator.close()
     const restored = new FusionCoordinator(ctx, store, coordinator.options)
     cleanups.push(async () => restored.close())
@@ -597,6 +600,8 @@ describe('read-only exploration before a Lead plan', () => {
     expect(summaryRequest).toBeDefined()
     expect(JSON.stringify(summaryRequest.messages)).not.toContain('legacy-worker-reasoning')
     expect(JSON.stringify(summaryRequest.messages)).toContain('Worker failed before it finished.')
+    expect(JSON.stringify(summaryRequest.messages)).not.toContain('declined the task.')
+    expect(JSON.stringify(summaryRequest.messages)).toContain('Worker stopped; a structured report is on record.')
     expect(parent.session.eventAt(original.seq)?.data).toEqual(raw)
     expect(parent.session.snapshotEvents().some(event => event.type === 'user/message'
       && event.sourceEventSeqs?.includes(original.seq) && isFusionSourceKind(event.data.source?.kind))).toBe(true)
@@ -1803,6 +1808,34 @@ describe('Worker provider failure', () => {
     })).toHaveLength(3)
     expect(coordinator.state(taskId)).toMatchObject({ acceptedChild: childId, phase: 'COMPLETED', verification: 'verified' })
     expect(store.readDocument(`runtime:${taskId}`)?.value).not.toHaveProperty('workerFailure')
+  })
+
+  it('does not attribute UNKNOWN turn errors to a provider', async () => {
+    const { parent } = await setup([delegate(), textResponse('Inspect the interruption.')],
+      [[{ type: 'finish', reason: { kind: 'error', failure: { code: 'UNKNOWN', message: 'private-marker' } } }]])
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix addition.' }] }))
+    await parent.whenIdle()
+    const results = JSON.stringify(toolResults(parent))
+    expect(results).toContain('worker-turn-error')
+    expect(results).not.toContain('private-marker')
+  })
+
+  it('allows only a blocked report when first-slice supervision detects outside changes', async () => {
+    const { parent, workspace, store, taskId } = await setup([toolCallResponse('delegate', 'fusion_delegate', {
+      requirements: ['addition'], goal: 'Correct addition', brief: 'Fix addition.', firstSlice: 'Review addition',
+      allowedPaths: ['calc.py'], constraints: [], checks: [{ command: 'git diff --check' }],
+    }), textResponse('Inspect the workspace.')], [() => {
+      writeFileSync(join(workspace, 'outside.txt'), 'external')
+      return toolCallResponse('read', 'read', { file_path: 'calc.py' })
+    }, edit(), report(), toolCallResponse('blocked', 'fusion_submit_result', {
+      status: 'blocked', summary: 'Reconcile outside.txt', unresolved: ['outside.txt'],
+    })], { files: true, modelLike: true, enforcedWorkflow: 'enforced-v3', goals: true })
+    const before = readFileSync(join(workspace, 'calc.py'), 'utf8')
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    expect(store.readDocument(`runtime:${taskId}`)?.value, JSON.stringify(toolResults(parent))).toMatchObject({ submitted: { status: 'blocked' } })
+    expect(readFileSync(join(workspace, 'calc.py'), 'utf8')).toBe(before)
+    expect(JSON.stringify(toolResults(parent))).toContain('outside.txt')
   })
 
   it('does not confuse a transient rate limit with exhausted quota or expose raw provider text', async () => {

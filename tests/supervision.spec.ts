@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { captureChangeBase } from '../src/host/change-evidence.js'
+import { captureChangeBase, EvidenceSnapshotMismatch } from '../src/host/change-evidence.js'
 import { snapshotWorkspace } from '../src/host/workspace.js'
 import { afterReview, captureReview, checkpointReason, intervals, recordStep, reviewedBase, supervisionClock, type ReviewBase } from '../src/host/supervision.js'
 import { SqliteFusionStore } from '../src/task/sqlite-store.js'
@@ -30,6 +30,13 @@ beforeEach(() => {
   original = { base, changeBase: captureChangeBase(store, TASK, base, allowed) }
 })
 afterEach(() => { store.close(); rmSync(dir, { recursive: true }) })
+
+it('rejects changed evidence bytes even when the file size remains stable', () => {
+  write('first')
+  const current = snapshotWorkspace(project)
+  write('other')
+  expect(() => captureReview(store, TASK, original, current, allowed)).toThrow(EvidenceSnapshotMismatch)
+})
 
 it('requests direction review immediately and bounds silent runs even at light supervision', () => {
   const sample = { level: 'light', firstRequired: true, steps: 1, changed: 0 } as const

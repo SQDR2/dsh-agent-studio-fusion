@@ -38,6 +38,10 @@ export function transientWorkerWait(code: string): boolean {
  * WORKFLOW_INCOMPLETE and NO_PROGRESS are missing work, not an unavailable provider.
  */
 export function workerStopExplanation(code: string): { reasonCode: string; next: string } {
+  if (code === 'UNKNOWN') return {
+    reasonCode: 'worker-turn-error',
+    next: 'The turn ended for an unknown reason. Inspect the recorded failure and reconcile workspace changes before retrying. Do not infer a provider outage or quota limit.',
+  }
   if (code === 'WORKFLOW_INCOMPLETE') return {
     reasonCode: 'workflow-incomplete',
     next: 'The required report or workflow transition is missing. This is not a provider outage or quota limit. Do not tell the user the Sidekick or its model is unavailable. Explain the unfinished report and await a user decision.',

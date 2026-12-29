@@ -28,6 +28,7 @@ describe('bounded evidence paging', () => {
 
   it('rejects invalid ranges and offsets that split an existing surrogate pair', () => {
     const bytes = Buffer.from('a🙂b')
+    expect(() => evidencePage(bytes, 6)).toThrow(/4 UTF-16 code units.*nextOffset/)
     for (const offset of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 99, 2]) expect(() => evidencePage(bytes, offset)).toThrow()
     for (const limit of [0, 1, 1.5, -1, 24001, NaN, Infinity]) expect(() => evidencePage(bytes, 0, limit)).toThrow()
     expect(evidencePage(bytes, 0, 2)).toMatchObject({ text: 'a', nextOffset: 1 })

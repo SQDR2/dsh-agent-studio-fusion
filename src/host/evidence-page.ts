@@ -12,7 +12,7 @@ export function evidencePage(bytes: Uint8Array, offset = 0, limit = 24_000) {
   const decoded = evidenceText(bytes)
   const encoding = decoded === undefined ? 'base64' : 'utf-8'
   const content = decoded ?? Buffer.from(bytes).toString('base64')
-  if (offset > content.length) throw new Error('Evidence offset exceeds the artifact text length')
+  if (offset > content.length) throw new Error(`Evidence offset exceeds the artifact text length (${content.length} UTF-16 code units). Use nextOffset, not the byte count.`)
   const splitsPair = (at: number) => at > 0 && at < content.length
     && content.charCodeAt(at - 1) >= 0xd800 && content.charCodeAt(at - 1) <= 0xdbff
     && content.charCodeAt(at) >= 0xdc00 && content.charCodeAt(at) <= 0xdfff

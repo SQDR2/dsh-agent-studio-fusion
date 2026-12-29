@@ -206,3 +206,45 @@ it('shows a same-page reply once in the history log and avoids repeating a pass 
     expect(content).not.toContain('Passed · Passed')
   } finally { await act(async () => root.unmount()) }
 })
+
+it('orders reports, checks and resumed work around automatic guidance, not a worker question', async () => {
+  const store = new SqliteFusionStore(':memory:')
+  let root!: ReactTestRenderer
+  try {
+    const at = (n: number) => new Date(n * 1000).toISOString()
+    vi.spyOn(store, 'load').mockReturnValue({ acceptedChild: {}, acceptedReview: { ticket: { id: 'final' } } } as never)
+    const report = { status: 'completed', summary: 'password=never-show' }
+    vi.spyOn(store, 'events').mockReturnValue([
+      { type: 'child/accepted', createdAt: at(1) },
+      { type: 'report/submitted', createdAt: at(2), payload: { report } },
+      { type: 'report/validated', createdAt: at(3) },
+      { type: 'child/accepted', createdAt: at(4) },
+      { type: 'report/submitted', createdAt: at(7), payload: { report } },
+      { type: 'report/validated', createdAt: at(8) },
+      { type: 'review/completed', createdAt: at(9), payload: { decision: 'accept', binding: { protocolValid: true, ticketId: 'final' } } },
+    ] as never)
+    const prefix = `collaboration:${TASK}:`
+    store.writeDocument(prefix + 'head', 0, { seq: 2 })
+    store.writeDocument(prefix + 'event:1', 0, { taskId: TASK, seq: 1, createdAt: at(5), kind: 'progress.due', text: 'Check progress' })
+    store.writeDocument(prefix + 'event:2', 0, { taskId: TASK, seq: 2, createdAt: at(6), kind: 'answer', replyTo: 1, text: 'Adjust scope' })
+    const view = collaborationView(store, TASK)!
+    expect(JSON.stringify(view)).not.toContain('never-show')
+    expect(view.reportCount).toBe(2)
+    await act(async () => { root = create(React.createElement(FusionCollaboration, { lang: 'en', view })) })
+    const rows = root.root.findAllByProps({ className: 'fusion-row' })
+    expect(rows.map(row => row.findByType('time').props.dateTime)).toEqual(Array.from({ length: 9 }, (_, i) => at(i + 1)))
+    expect(rows[3]!.findByType('span').children).toContain('Sidekick · Resumed')
+    expect(rows[5]!.findByType('summary').children.join('')).toContain('Lead · Progress guidance')
+    expect(rows[8]!.findByType('span').children).toContain('Lead · Accepted')
+    expect(root.root.findAllByType('b').map(n => n.children.join(''))).toEqual(['0', '0', '0', '2'])
+    for (let seq = 3; seq <= 21; seq++) store.writeDocument(prefix + 'event:' + seq, 0, { taskId: TASK, seq, createdAt: at(seq + 7), kind: 'question', text: 'Later' })
+    store.writeDocument(prefix + 'head', 1, { seq: 21 })
+    const latest = collaborationView(store, TASK)!
+    const earlier = collaborationView(store, TASK, latest.nextBefore!)!
+    expect([...(earlier.milestones ?? []), ...(latest.milestones ?? [])]).toEqual(view.milestones)
+    expect(latest.milestones?.[0]).toMatchObject({ kind: 'submitted', number: 2 })
+  } finally {
+    if (root) await act(async () => root.unmount())
+    store.close()
+  }
+})
