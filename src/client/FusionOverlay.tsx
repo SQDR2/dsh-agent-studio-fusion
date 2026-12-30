@@ -48,6 +48,7 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   const locate = () => {
     const row = anchor?.current
     if (!row) return
+    close(false)
     row.open = true
     row.scrollIntoView({ block: 'center' })
     row.querySelector('summary')?.focus({ preventScroll: true })
@@ -75,9 +76,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   useEffect(() => {
     setNativePopover(typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype.togglePopover === 'function')
   }, [])
-  useEffect(() => {
-    if (pending && opened && anchor) { close(false); locate() }
-  }, [anchor, opened, pending?.id])
   useEffect(() => {
     const element = panel.current
     if (!element) return
@@ -145,7 +143,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
     <button ref={trigger} type="button" className="fusion-chip" title={label} aria-controls={id} aria-expanded={opened}
       aria-haspopup="dialog"
       onClick={() => {
-        if (pending && anchor?.current) { locate(); return }
         if (nativePopover) { panel.current?.togglePopover?.(); return }
         setOpened(!opened)
       }}>{label}</button>
@@ -156,7 +153,14 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
         {older.map(r => <option key={r.id} value={r.id}>{new Date(r.at).toLocaleString()} · {r.summary || tr(lang, '协作', 'Collaboration')}</option>)}
       </select>}
       {historical || previous ? opened && <CollaborationPages key={previous ?? task.id} lang={lang} sessionId={sessionId} taskId={previous ?? task.id} />
-        : pending ? opened && !anchor && <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} /> : <>
+        : pending ? opened && <>
+          {pending.chatConfirmation && <p>{tr(lang, '回复“开始执行”或点击计划上的“确认并执行”，任选一种即可。', 'Reply “approve and run” or use the plan button. Only one confirmation is needed.')}</p>}
+          {anchor ? <>
+            <p>{tr(lang, '实施计划待确认', 'Implementation plan awaiting approval')} · v{pending.revision}</p>
+            <button type="button" onClick={locate}>{tr(lang, '查看对话中的计划', 'View plan in chat')}</button>
+          </> : <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} />}
+          {task.collaboration && <CollaborationPages lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}
+        </> : <>
         <strong>{stage}</strong>{detail && <p>{detail}</p>}
         {task.models && <p>Lead · {task.models.lead.model}{task.workerId && <><br/>Sidekick · {task.models.worker.model}</>}</p>}
         {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}

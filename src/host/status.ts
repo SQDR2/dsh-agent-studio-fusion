@@ -154,11 +154,11 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
       queued: Boolean(supervisionClock(store, taskId, state.currentWorkOrder.id).value.manual) } : undefined
   // Never put the plan body or the approval digest into the polling response.
   const head = store.readDocument(`implementation-revision:${taskId}`)
-  const plan = head?.value as { sessionId?: string; taskId?: string; id?: string; revision?: number; text?: string; expiresAt?: number } | undefined
+  const plan = head?.value as { sessionId?: string; taskId?: string; id?: string; revision?: number; text?: string; deferred?: boolean; expiresAt?: number } | undefined
   const pendingPlan = state.control.mode === 'running' && !state.control.recovering && !state.control.outcomeUnknown
     && (plan?.expiresAt === undefined || plan.expiresAt > Date.now())
     && plan?.sessionId === sessionId && plan.taskId === taskId && plan.id && plan.text && plan.revision && plan.revision === head?.revision
-    && !store.readDocument(`implementation-review:${taskId}:${plan.id}`) ? { id: plan.id, revision: plan.revision } : undefined
+    && !store.readDocument(`implementation-review:${taskId}:${plan.id}`) ? { id: plan.id, revision: plan.revision, ...(plan.deferred ? { chatConfirmation: true } : {}) } : undefined
   return { ...base, task: { id: taskId, revision: state.revision, ...stage, stageEn: english(stage.stage)!,
     detailEn: 'detailEn' in stage && stage.detailEn ? stage.detailEn : english(stage.detail) ?? null, ...(modelControl ? { modelControl } : {}), verification: state.verification,
     ...(pendingPlan ? { pendingPlan, attention: true } : {}),

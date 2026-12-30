@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.12.1 — 2026-12-30
+
+- Fix duplicate approval requests for deferred bridge plans. Reply “开始执行” or “approve and run” in chat, or use the plan card. A repeated delegation uses the saved plan, not a replacement scope. Changed instructions and workspace drift still invalidate approval.
+- Keep the collaboration panel open when the chat plan mounts. The header now opens the panel consistently and offers a separate link to the plan in chat.
+- Validated with type checking, unit tests and native coordinator approval regressions. Authenticated browser rendering was not tested.
+
 ## 1.12.0 — 2026-12-30
 
 - **Migration:** The `/fusion` command and the recovery panel have been removed. Send a message in the original chat or use the native Continue action to resume a settled pause. Select a regular model to leave the combo. Permission requests and uncertain operations still require separate checks.

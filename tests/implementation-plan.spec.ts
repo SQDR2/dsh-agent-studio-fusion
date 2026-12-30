@@ -169,7 +169,7 @@ it('recovers a missing chat approval on demand and yields to late chat replay', 
   setup()
   vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }))
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.includes('view=status')
-    ? { schemaVersion: 1, selected: true, sessionId: plan.sessionId, task: { id: plan.taskId, stage: '分析', attention: true, pendingPlan: { id: plan.id, revision: plan.revision } } }
+    ? { schemaVersion: 1, selected: true, sessionId: plan.sessionId, task: { id: plan.taskId, stage: '分析', attention: true, pendingPlan: { id: plan.id, revision: plan.revision, chatConfirmation: true } } }
     : { status: 'pending', card: plan } })))
   let root!: ReactTestRenderer
   await act(async () => { root = create(React.createElement(FusionOverlay, { sessionId: plan.sessionId })) })
@@ -180,6 +180,9 @@ it('recovers a missing chat approval on demand and yields to late chat replay', 
   const chat = await mount()
   expect(chat.root.findAllByType('fieldset')).toHaveLength(1)
   expect(root.root.findAllByType('fieldset')).toHaveLength(0)
+  expect(root.root.findByProps({ className: 'fusion-chip' }).props['aria-expanded']).toBe(true)
+  expect(JSON.stringify(root.toJSON())).toContain('回复“开始执行”')
+  expect(JSON.stringify(root.toJSON())).toContain('查看对话中的计划')
   const duplicate = await mount()
   expect(duplicate.root.findAllByType('fieldset')).toHaveLength(0)
   await act(async () => root.update(React.createElement(FusionOverlay, { sessionId: 'different' })))

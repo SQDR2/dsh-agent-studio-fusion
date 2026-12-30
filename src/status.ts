@@ -17,7 +17,7 @@ export interface FusionStatus {
     stageEn?: string
     detailEn?: string | null
     attention: boolean
-    pendingPlan?: { id: string; revision: number }
+    pendingPlan?: { id: string; revision: number; chatConfirmation?: boolean }
     verification: VerificationLevel
     workerId: string | null
     collaboration?: CollaborationView

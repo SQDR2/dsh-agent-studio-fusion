@@ -254,7 +254,7 @@ export declare class FusionCoordinator {
     /** A browser request schedules inspection, never grants authority or interrupts a live tool. */
     requestCheckpoint(sessionId: string, taskId: string, orderId: string, briefRevision: number): "unavailable" | "queued" | "expired" | "merged";
     wait(agent: Agent, exec: ToolRunContext): Promise<string>;
-    decideDeferred(body: Record<string, unknown>): {
+    decideDeferred(body: Record<string, unknown>, inChat?: boolean): {
         status: 'pending' | 'expired' | 'approved' | 'feedback' | 'cancelled';
     } | undefined;
     delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode?: 'explore' | 'implement' | 'text', approved?: PlanIdentity): Promise<string>;

@@ -28,7 +28,7 @@ import { ReviewScopeConflict, StaleCheckpoint, afterReview, captureReview, check
 import { notes, remember, workMemory } from './task-memory.js'
 import { NativeTeam } from './native-team.js'
 import { importCleanup } from './supervision.js'
-import { approvedActivity, confirmsExistingPlan } from './native-plan.js'
+import { approvedActivity, confirmsExecution, confirmsExistingPlan } from './native-plan.js'
 import { Collaboration, type CollaborationScope } from './collaboration.js'
 import type { SqliteFusionStore } from '../task/sqlite-store.js'
 import type { TaskState } from '../task/state.js'
@@ -536,6 +536,11 @@ export class FusionCoordinator {
           await this.#prepareChat(agent, binding, signal, messages.filter(explicitContinuation))
         }
         await this.#prepareStatus(binding.taskId, signal)
+        if (role === 'lead' && roleSeparated(binding) && messages.some(confirmsExecution)
+          && this.deferred.current(binding.taskId, agent.id)?.record.status === 'pending') {
+          return createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: 'Implementation confirmation' },
+            content: [{ type: 'text', text: 'Call fusion_wait once to dispatch the saved plan. The Host verifies confirmation. Do not resubmit or ask for another click.' }] })
+        }
         if (role === 'worker' && enforcedWorkflow(binding) && !this.#accessBlocked(agent, binding, role)) {
           return this.#superviseWorker(agent, binding, signal)
         }
@@ -838,7 +843,15 @@ export class FusionCoordinator {
       // A human message or pending steering that may change the plan scope
       // invalidates an unconsumed approval; a progress-only question does not.
       if (roleSeparated(binding) && human.some(humanPlanMessage)) {
-        this.deferred.invalidate(binding.taskId, session.id)
+        // Inbox insertion is provisional. Only a committed human message can approve.
+        if (!human.every(confirmsExecution)) this.deferred.invalidate(binding.taskId, session.id)
+        else if (event.type === 'user/message') {
+          const agent = ctx.agents.get(NativeSessionId(session.id))
+          const record = this.deferred.current(binding.taskId, session.id)?.record
+          if (agent && record?.status === 'pending' && this.#chatConfirmation(agent, record.card, record.fence.userSeq)) {
+            this.decideDeferred({ ...record.card, decision: 'approve' }, true)
+          }
+        }
         const plan = readPlanState(store, binding.taskId)
         if (!plan?.approved || plan.pending || !human.filter(humanPlanMessage).every(confirmsExistingPlan)) invalidatePlanForHumanChange(store, binding.taskId)
       }
@@ -1853,7 +1866,7 @@ export class FusionCoordinator {
     if (!state.approved) {
       return 'Plan mode ended without an approved plan. Re-enter planning with fusion_plan and submit the complete plan through exit_plan_mode for explicit user approval before any implementation, exploration, rework, takeover or direct write.'
     }
-    if (exec.name === 'fusion_delegate') return undefined
+    if (exec.name === 'fusion_delegate' || exec.name === 'fusion_wait' && this.deferred.current(binding.taskId, binding.sessionId)?.record.status === 'approved') return undefined
     return 'Use fusion_delegate to request separate execution confirmation for this plan. Other effects remain unavailable.'
   }
 
@@ -1948,7 +1961,7 @@ export class FusionCoordinator {
     }
     if (role === 'lead' && roleSeparated(binding) && !replayed) {
       const stop = this.#planStop.get(binding.taskId)
-      if (stop && !isRead(exec) && !readOnly && !(stop.status === 'approved' && exec.name === 'fusion_wait') && !(stop.status === 'feedback' && ['fusion_delegate', 'fusion_rework'].includes(exec.name))) {
+      if (stop && !isRead(exec) && !readOnly && !(stop.status === 'approved' && ['fusion_wait', 'fusion_delegate', 'fusion_rework'].includes(exec.name)) && !(stop.status === 'feedback' && ['fusion_delegate', 'fusion_rework'].includes(exec.name))) {
         return 'Implementation plan was not approved. Stop until the user provides new instructions.'
       }
       const planActive = planning(this.ctx, exec.agent)
@@ -2699,18 +2712,39 @@ export class FusionCoordinator {
     throw new Error(`Acceptance commands use programs this host's check shell cannot find: ${hints.join('; ')}. Checks and the Worker run in the same non-interactive shell with the Host's PATH (a desktop app started from the Dock gets only the system PATH). Retry fusion_delegate with commands that exist here, using the absolute path shown when one is installed off PATH, and tell the Worker to use the same path.`)
   }
 
+  // The confirmation must follow this exact published card, not an earlier
+  // revision or a queued message written before the plan was available.
+  #chatConfirmation(agent: Agent, card: PlanIdentity, since: number) {
+    let published = false, confirmed = false
+    for (const event of agent.session.snapshotEvents()) {
+      if (event.seq <= since) continue
+      if (String(event.type) === 'plugin:dsh-agent-studio-fusion/plan') {
+        const data = event.data as unknown as PlanIdentity
+        published = data?.id === card.id && data.digest === card.digest
+        confirmed = false
+      }
+      const messages = event.type === 'user/message' ? [event.data] : event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+      for (const message of messages.filter(isHumanMessage)) {
+        if (!published || !confirmsExecution(message)) return false
+        if (event.type === 'user/message') confirmed = true
+      }
+    }
+    return confirmed
+  }
+
   /** Recheck the live task independently of the persisted display card. */
-  #approvalFence(agent: Agent, binding: SessionBinding): ReviewFence {
+  #approvalFence(agent: Agent, binding: SessionBinding, review?: { card: PlanIdentity; fence: ReviewFence }): ReviewFence {
     const selected = this.bindings.read(agent.id), state = this.state(binding.taskId), userSeq = humanSeq(agent)
     if (!selected?.binding.selected || selected.binding.taskId !== binding.taskId || agent.session.header.parentSession
       || userSeq === undefined || state.parent !== SessionId(agent.id) || state.control.mode !== 'running' || state.control.recovering
       || state.control.outcomeUnknown || state.control.budgetBlocked || state.control.pendingApprovalIds.length
       || state.lease || !agent.session.header.cwd) throw new Error('Implementation approval requires a stable, quiescent task')
     return { sessionId: agent.id, taskId: binding.taskId, profileDigest: binding.profile.digest, bindingRevision: selected.revision,
-      taskSeq: state.seq, userSeq, baseline: snapshotWorkspace(agent.session.header.cwd).id }
+      taskSeq: state.seq, userSeq: review && this.#chatConfirmation(agent, review.card, review.fence.userSeq)
+        ? review.fence.userSeq : userSeq, baseline: snapshotWorkspace(agent.session.header.cwd).id }
   }
 
-  decideDeferred(body: Record<string, unknown>): { status: 'pending' | 'expired' | 'approved' | 'feedback' | 'cancelled' } | undefined {
+  decideDeferred(body: Record<string, unknown>, inChat = false): { status: 'pending' | 'expired' | 'approved' | 'feedback' | 'cancelled' } | undefined {
     if (typeof body.sessionId !== 'string' || typeof body.taskId !== 'string' || typeof body.id !== 'string') return
     const record = this.deferred.current(body.taskId, body.sessionId)?.record
     if (!record || record.card.id !== body.id) return
@@ -2720,12 +2754,12 @@ export class FusionCoordinator {
     if (!agent || !binding?.selected || binding.taskId !== body.taskId) return { status: 'expired' }
     if (record.status !== 'pending') return { status: record.status === 'claimed' ? 'approved' : record.status }
     let valid = false
-    try { valid = digestOf(this.#approvalFence(agent, binding)) === digestOf(record.fence) } catch { /* stale */ }
+    try { valid = digestOf(this.#approvalFence(agent, binding, record)) === digestOf(record.fence) } catch { /* stale */ }
     const decision = body.decision === 'approve' ? 'approved' : body.decision === 'feedback' ? 'feedback' : body.decision === 'cancel' ? 'cancelled' : undefined
     if (!decision) throw new Error('Invalid review decision')
     const status = this.deferred.decide(record.card, valid ? decision : 'expired', typeof body.feedback === 'string' ? body.feedback : undefined)
     this.#planStop.set(binding.taskId, { seq: humanActivity(agent).seq, status })
-    if ((status === 'approved' || status === 'feedback') && !this.#issuing.has(record.card.id)) {
+    if (!inChat && (status === 'approved' || status === 'feedback') && !this.#issuing.has(record.card.id)) {
       const text = status === 'approved' ? 'The Host recorded approval. Call fusion_wait once to dispatch the exact saved plan. Do not reissue fusion_delegate.'
         : `Revise the implementation plan using this feedback (not new authority): ${body.feedback}`
       agent.send(createUserMessage({ source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: 'Implementation decision' },
@@ -2746,7 +2780,7 @@ export class FusionCoordinator {
       const current = this.deferred.current(task, agent.id)?.record
       const text = implementationText(visible, brief)
       if (!current || current.card.text !== text || current.card.amendment !== amendment) throw new Error('Approved plan changed before dispatch')
-      this.deferred.claim(approved, this.#approvalFence(agent, binding))
+      this.deferred.claim(approved, this.#approvalFence(agent, binding, current))
       if (!amendment) this.store.writeDocument(`implementation-plan:${task}:${order.id}`, 0, { operationId: order.operationId, digest: digestOf(text), text })
       this.#planStop.delete(task)
       return
@@ -2768,7 +2802,7 @@ export class FusionCoordinator {
       }
       if (immediate?.status !== 'pending') return JSON.stringify({ status: immediate?.status ?? 'expired', workerStarted: false, feedback: immediate?.feedback })
       return JSON.stringify({ status: 'awaiting-approval', workerStarted: false, revision: card.revision,
-        next: 'Tell the user to review the plan in Fusion. End this turn now. Do not poll or resubmit.' })
+        next: 'The user can reply “开始执行” or “approve and run” OR use the plan card. One confirmation suffices. On confirmation call fusion_wait, never resubmit. End this turn now.' })
     }
     const reviewRemaining = bridgeRemaining(this.#bridgeStarts.get(exec.token), BRIDGE_REVIEW_CAP_MS)
     const result = await this.implementationReviews.review(agent, visible, brief, !!nativeWorkerGoals(this.ctx), exec.signal, amendment,
@@ -2787,8 +2821,10 @@ export class FusionCoordinator {
   }
 
   async delegate(agent: Agent, args: DelegateInput, exec: ToolRunContext, mode: 'explore' | 'implement' | 'text' = 'implement', approved?: PlanIdentity): Promise<string> {
-    const originalInput = args
     const binding = await this.#readyBinding(agent, 'lead', exec.signal)
+    const saved = mode === 'implement' && !args.dryRun ? this.deferred.current(binding.taskId, agent.id)?.record : undefined
+    if (!approved && saved?.status === 'approved') return this.wait(agent, exec)
+    const originalInput = args
     if (mode === 'text' && this.modelControl.waiting(binding, 'worker')) {
       const evidence = this.#deliveryEvidence(binding)
       if (evidence) return JSON.stringify(evidence)
@@ -2886,13 +2922,13 @@ export class FusionCoordinator {
     // Single-file local work and greenfield tasks do not need a ceremonial check.
     const requiresCheck = roleSeparated(binding) && explored && Boolean(firstSlice || priorState.exploration!.sources.length >= 4)
     const hasCheck = crossCheck && crossCheck.snapshot === base.id && crossCheck.sessionId === agent.id
-      && crossCheck.reportId === reportId && crossCheck.userSeq === humanActivity(agent).seq
+      && crossCheck.reportId === reportId && crossCheck.userSeq === (approved && saved ? saved.fence.userSeq : humanActivity(agent).seq)
     if (requiresCheck && (!hasCheck || !args.crossCheck?.trim())) {
       problems.push('Before promoting broad exploration, use fusion_cross_check to inspect the decisive path and a counterexample outside Sidekick excerpts. Summarize the result in crossCheck.')
     } else if (args.crossCheck && (!hasCheck || args.crossCheck.length > 1600)) problems.push('Provide a current fusion_cross_check and a conclusion of at most 1600 characters')
     if (args.crossCheck) args = { ...args, brief: `${args.brief}\n\nLead cross-check: ${args.crossCheck}` }
     const origin = this.store.readDocument(`task-origin:${binding.taskId}`)?.value as { firstSeq: number } | undefined
-    const source = agent.session.snapshotEvents().findLast(event => event.seq >= (origin?.firstSeq ?? 0) && event.type === 'user/message'
+    const source = agent.session.snapshotEvents().findLast(event => (!approved || !saved || event.seq <= saved.fence.userSeq) && event.seq >= (origin?.firstSeq ?? 0) && event.type === 'user/message'
       && (event.data.source === undefined || event.data.source.kind === 'user'))
     if (!source || source.type !== 'user/message') throw new Error('No native user instruction source')
     // The user's own words for this task (every user message since the task began).
@@ -3340,6 +3376,7 @@ export class FusionCoordinator {
 
   async rework(agent: Agent, feedback: string, exec: ToolRunContext, block = true, checks?: readonly CheckDefinition[], addAllowedPaths?: readonly string[], sliceImmediately = false, parallelWork?: string, approved?: PlanIdentity, resumeIntent?: { operationId: string }): Promise<string> {
     const binding = await this.#readyBinding(agent, 'lead', exec.signal), state = this.state(binding.taskId)
+    if (!approved && this.deferred.current(binding.taskId, agent.id)?.record.status === 'approved') return this.wait(agent, exec)
     if (this.#questions(binding).length && state.acceptedChild && this.ctx.agents.get(NativeSessionId(state.acceptedChild))?.status === 'running') {
       throw new Error('Answer pending consultations with fusion_answer before changing the active brief')
     }

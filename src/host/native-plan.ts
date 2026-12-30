@@ -128,9 +128,16 @@ export function humanActivity(agent: Agent): HumanActivity {
   return { seq, steering: digestOf(pending) }
 }
 
+/** Only a standalone instruction from the user, never a notice or a generic retry. */
+export function confirmsExecution(message: Parameters<typeof isRecoveryMessage>[0]) {
+  const blocks = message?.content
+  return message?.source?.kind === 'user' && blocks?.length === 1 && blocks[0]?.type === 'text'
+    && /^(?:(?:好(?:的)?|可以|同意|确认)[，,、\s]*)?(?:请)?(?:开始执行|确认执行|按计划执行|按原计划执行|执行计划|执行吧)[。！!\s]*$|^(?:approve and run|start execution|execute the plan|proceed with the plan)[.!\s]*$/i.test(blocks[0].text?.trim() ?? '')
+}
+
 export function confirmsExistingPlan(message: Parameters<typeof isRecoveryMessage>[0]) {
   const content = message?.content
-  return content?.length === 1 && content[0]?.type === 'text' && /^都同意[。！!\s]*$/.test(content[0].text?.trim() ?? '')
+  return confirmsExecution(message) || content?.length === 1 && content[0]?.type === 'text' && /^都同意[。！!\s]*$/.test(content[0].text?.trim() ?? '')
 }
 
 export function approvedActivity(agent: Agent, approved?: ApprovedPlanReceipt): HumanActivity {

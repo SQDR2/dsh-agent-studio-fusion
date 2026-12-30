@@ -19,6 +19,7 @@ export interface FusionStatus {
         pendingPlan?: {
             id: string;
             revision: number;
+            chatConfirmation?: boolean;
         };
         verification: VerificationLevel;
         workerId: string | null;
