@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.12.2 — 2026-12-30
+
+- Keep implementation plans visible in chat when DSH folds completed work. The plan now sits outside the process disclosure, including when replaying a session.
+- Keep approval controls in the conversation. The collaboration panel shows status and history without duplicating the plan or linking to a hidden row.
+- Validated with type checking, unit tests and native DSH folding, replay and approval regressions. Authenticated browser rendering was not tested.
+
 ## 1.12.1 — 2026-12-30
 
 - Fix duplicate approval requests for deferred bridge plans. Reply “开始执行” or “approve and run” in chat, or use the plan card. A repeated delegation uses the saved plan, not a replacement scope. Changed instructions and workspace drift still invalidate approval.

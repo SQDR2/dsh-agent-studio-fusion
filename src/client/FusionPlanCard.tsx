@@ -36,26 +36,26 @@ export const planDefinition: ConversationNodeDefinition<ImplementationPlan> = {
   buildViewNode(context) {
     const start = context.start
     if (!start || !context.state) return null
-    return { key: context.key, kind: 'fusion-implementation-plan', target: 'chat', id: context.id,
+    // Keep the decision outside both step groups and the completed turn disclosure.
+    return { key: context.key, kind: 'fusion-implementation-plan', target: 'chat', id: context.id, groupTree: 'turn',
       anchorSeq: start.event.seq, location: start.location, visibility: 'visible', data: context.state } satisfies ChatNode<'fusion-implementation-plan'>
   },
 }
 
 // Elect one mounted chat anchor before paint, including overlapping virtual rows.
-// Only the elected row fetches the decision or offers actions. The header uses
-// the public identity; the digest stays in the bound card and its decision POST.
-const anchors = new Map<string, Set<{ current: HTMLDetailsElement | null }>>()
+// Only one chat row offers actions for a given revision.
+const anchors = new Map<string, Set<symbol>>()
 const observers = new Set<() => void>()
 function subscribe(notify: () => void) { observers.add(notify); return () => { observers.delete(notify) } }
 function anchorKey(plan: ImplementationPlan | ReviewIdentityWithoutDigest) {
   return JSON.stringify([plan.sessionId, plan.taskId, plan.id, plan.revision])
 }
-export function usePlanAnchor(identity: ReviewIdentityWithoutDigest) {
+function usePlanAnchor(identity: ReviewIdentityWithoutDigest) {
   const key = anchorKey(identity)
   return useSyncExternalStore(subscribe, () => anchors.get(key)?.values().next().value, () => undefined)
 }
 function ChatPlan({ plan }: { plan: Review }) {
-  const key = anchorKey(plan), ref = useRef<HTMLDetailsElement>(null)
+  const key = anchorKey(plan), [ref] = useState(() => Symbol())
   const owner = usePlanAnchor(plan)
   useLayoutEffect(() => {
     const rows = anchors.get(key) ?? new Set<typeof ref>()
@@ -68,41 +68,13 @@ function ChatPlan({ plan }: { plan: Review }) {
       observers.forEach(notify => notify())
     }
   }, [key])
-  return owner === ref ? <Plan plan={plan} anchor={ref} /> : null
+  return owner === ref ? <Plan plan={plan} /> : null
 }
 export function FusionPlanCard({ node }: { node: ChatNode<'fusion-implementation-plan'> }) {
   const plan = node.data
   return canReview(plan) ? <ChatPlan key={`${anchorKey(plan)}:${plan.digest}`} plan={plan} /> : <Plan plan={plan} />
 }
 
-/** On-demand fallback independent of chat replay. */
-export function PendingPlan({ sessionId, taskId, id, revision }: ReviewIdentityWithoutDigest) {
-  const lang = useLang()
-  const [card, setCard] = useState<Review>()
-  const [retry, setRetry] = useState(0)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    const controller = new AbortController()
-    const query = new URLSearchParams({ view: 'implementation-plan', sessionId, taskId, id, card: '1' })
-    const timer = setTimeout(() => controller.abort(), 10000)
-    let live = true
-    setFailed(false)
-    void fetch(`${FUSION_API_PATH}?${query}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
-      .then(async response => {
-        if (!response.ok) throw new Error('Unavailable')
-        const { status, card } = await response.json()
-        if (status !== 'pending' || !card || !canReview(card) || card.sessionId !== sessionId || card.taskId !== taskId
-          || card.id !== id || card.revision !== revision || typeof card.text !== 'string' || typeof card.goals !== 'boolean') throw new Error('Expired')
-        if (live) setCard(card)
-      }).catch(() => { if (live) setFailed(true) }).finally(() => clearTimeout(timer))
-    return () => { live = false; clearTimeout(timer); controller.abort() }
-  }, [sessionId, taskId, id, revision, retry])
-  if (card && card.id === id && card.sessionId === sessionId && card.taskId === taskId && card.revision === revision) {
-    return <Plan key={id} plan={card} />
-  }
-  return <div role="status">{tr(lang, 'Fusion · 等待确认', 'Fusion · Awaiting approval')} · v{revision} {failed &&
-    <button type="button" onClick={() => setRetry(n => n + 1)}>{tr(lang, '计划已变化或暂时不可用，重试', 'Plan changed or unavailable. Retry')}</button>}</div>
-}
 type ReviewIdentityWithoutDigest = Omit<ReviewIdentity, 'digest'> & { id: string }
 
 /**
@@ -219,7 +191,7 @@ function PlanText({ text }: { text: string }) {
   return <div className="fusion-plan-rendered">{blocks}</div>
 }
 
-function Plan({ plan, anchor }: { plan: ImplementationPlan; anchor?: { current: HTMLDetailsElement | null } }) {
+function Plan({ plan }: { plan: ImplementationPlan }) {
   const lang = useLang()
   const [open, setOpen] = useState(true)
   const [feedback, setFeedback] = useState('')
@@ -335,7 +307,7 @@ function Plan({ plan, anchor }: { plan: ImplementationPlan; anchor?: { current: 
     : status ? labels[status] : tr(lang, '读取中…', 'Loading…')
   const button = { padding: '7px 12px', font: 'inherit', color: 'inherit', background: 'var(--dsw-alias-button-elevated-fill)',
     border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 6, cursor: 'pointer' }
-  return <details ref={anchor} open={open} onToggle={event => setOpen(event.currentTarget.open)}
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}
     style={{ marginBlock: 12, padding: 12, border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8 }}>
     <style>{`
       .fusion-plan-rendered{overflow-wrap:anywhere;line-height:1.65;font-size:14px}

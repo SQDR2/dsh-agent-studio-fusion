@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { FusionStatus } from '../status.js'
 import { tr, useLang } from './i18n.js'
 import { useFusionStatus } from './status-polling.js'
-import { PendingPlan, usePlanAnchor } from './FusionPlanCard.js'
 import { CollaborationPages } from './FusionCollaboration.js'
 import { FUSION_API_PATH } from '../identity.js'
 import type { CollaborationRecord } from '../status.js'
@@ -24,7 +23,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   const pending = historical ? undefined : task.pendingPlan
   const [previous, setPrevious] = useState<string>()
   const [choices, setChoices] = useState<CollaborationRecord[]>([])
-  const anchor = usePlanAnchor({ sessionId, taskId: task.id, id: pending?.id ?? '', revision: pending?.revision ?? 0 })
   const [opened, setOpened] = useState(false)
   useEffect(() => {
     if (!opened || records || pending) return
@@ -41,25 +39,17 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   const [nativePopover, setNativePopover] = useState(false)
   const stage = lang === 'en' ? task.stageEn ?? task.stage : task.stage
   const detail = lang === 'en' ? task.detailEn : task.detail
-  const phase = pending ? tr(lang, '待确认', 'Review plan')
+  const phase = pending ? tr(lang, '待确认', 'Awaiting approval')
     : task.stage === '完成' ? tr(lang, '已完成', 'Completed') : task.stage === '已取消' ? tr(lang, '已取消', 'Cancelled')
     : task.stage === '历史' ? tr(lang, '历史', 'History') : lang === 'zh' && ['执行', '分析'].includes(stage) ? `${stage}中` : stage
   const label = `${tr(lang, '协作', 'Collaboration')} · ${phase}`
-  const locate = () => {
-    const row = anchor?.current
-    if (!row) return
-    close(false)
-    row.open = true
-    row.scrollIntoView({ block: 'center' })
-    row.querySelector('summary')?.focus({ preventScroll: true })
-  }
   const close = (restoreFocus: boolean) => {
     const element = panel.current
     // Programmatic close must not be mistaken for user dismissal by the native
     // toggle event, which would otherwise move focus back to the trigger.
     closing.current = true
     // The native toggle event may be queued, so remember the decision until it
-    // arrives: an outside/Escape close never steals focus from the located row.
+    // arrives: an outside click should not move focus back to the trigger.
     skipReturn.current = !restoreFocus
     if (nativePopover) element?.hidePopover?.()
     closing.current = false
@@ -87,8 +77,7 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
       setOpened(open)
       if (open) { skipReturn.current = false; return }
       // Native light dismiss/Escape closes without our handler: return focus
-      // only for a genuine user dismissal, never after a programmatic close
-      // (which may have located and focused the chat row instead).
+      // only for a genuine user dismissal, never after a programmatic close.
       if (closing.current || skipReturn.current) { skipReturn.current = false; return }
       if (trigger.current && !panel.current?.contains(document.activeElement)) trigger.current.focus()
     }
@@ -153,15 +142,9 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
         {older.map(r => <option key={r.id} value={r.id}>{new Date(r.at).toLocaleString()} · {r.summary || tr(lang, '协作', 'Collaboration')}</option>)}
       </select>}
       {historical || previous ? opened && <CollaborationPages key={previous ?? task.id} lang={lang} sessionId={sessionId} taskId={previous ?? task.id} />
-        : pending ? opened && <>
-          {pending.chatConfirmation && <p>{tr(lang, '回复“开始执行”或点击计划上的“确认并执行”，任选一种即可。', 'Reply “approve and run” or use the plan button. Only one confirmation is needed.')}</p>}
-          {anchor ? <>
-            <p>{tr(lang, '实施计划待确认', 'Implementation plan awaiting approval')} · v{pending.revision}</p>
-            <button type="button" onClick={locate}>{tr(lang, '查看对话中的计划', 'View plan in chat')}</button>
-          </> : <PendingPlan sessionId={sessionId} taskId={task.id} {...pending} />}
-          {task.collaboration && <CollaborationPages lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}
-        </> : <>
-        <strong>{stage}</strong>{detail && <p>{detail}</p>}
+        : <>
+          {pending ? <strong>{tr(lang, '等待对话中的计划确认', 'Awaiting plan approval in chat')} · v{pending.revision}</strong>
+            : <><strong>{stage}</strong>{detail && <p>{detail}</p>}</>}
         {task.models && <p>Lead · {task.models.lead.model}{task.workerId && <><br/>Sidekick · {task.models.worker.model}</>}</p>}
         {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}
       </>}
