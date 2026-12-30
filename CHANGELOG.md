@@ -20,6 +20,13 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.12.0 — 2026-12-30
+
+- **Migration:** The `/fusion` command and the recovery panel have been removed. Send a message in the original chat or use the native Continue action to resume a settled pause. Select a regular model to leave the combo. Permission requests and uncertain operations still require separate checks.
+- Recognize signal-terminated shell checks as stopped, not successful or unknown. Match historical signal records to the exact session and invocation. Keep unresolved effects blocked and avoid replaying interrupted deliveries.
+- Shorten the Chinese and English quick starts, move technical details into advanced guides and add `llms.txt` for tool discovery.
+- Validated with type checking, unit tests, native coordinator regressions and package-content checks. Authenticated browser rendering and a live out-of-memory workload were not tested.
+
 ## 1.11.0 — 2026-12-29
 
 - Live and historical collaboration cards now show a timeline of Sidekick questions, automatic Host checks, Lead guidance, numbered reports, resumed work and acceptance. Auxiliary helpers appear separately.

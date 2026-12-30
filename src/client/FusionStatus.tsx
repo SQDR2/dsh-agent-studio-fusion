@@ -1,6 +1,5 @@
 import { FusionNote } from './FusionNote.js'
 import { CollaborationPages } from './FusionCollaboration.js'
-import { FusionRecovery } from './FusionRecovery.js'
 import { FUSION_API_PATH } from '../identity.js'
 import { useState } from 'react'
 import { useFusionStatus } from './status-polling.js'
@@ -14,8 +13,6 @@ const styles = `
 .fusion-status>summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}
 .fusion-status .fusion-status-label{font-weight:600}.fusion-status .fusion-status-count{margin-left:auto;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .fusion-status .fusion-status-detail{max-height:320px;overflow:auto;padding:4px 4px 12px 0;scrollbar-gutter:stable}
-.fusion-status .fusion-recovery fieldset{border:0;padding:0;display:flex;flex-direction:column;gap:10px}.fusion-recovery :is(button,select,input){font:inherit;color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:7px;max-width:100%}.fusion-recovery :is(select,input,option,optgroup){background-color:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);color-scheme:inherit}.fusion-recovery button{cursor:pointer;background-color:var(--dsw-alias-button-elevated-fill)}.fusion-recovery :is(button,input,select):focus-visible{outline:2px solid var(--dsw-alias-brand-primary)}.fusion-recovery [role=alert]{color:var(--dsw-alias-state-error-primary)}
-.fusion-status:has(.fusion-recovery) .fusion-status-detail{max-height:min(65vh,640px)}.fusion-recovery details>summary{padding:8px 0;cursor:pointer}
 .fusion-status p{margin:4px 0 12px}.fusion-status h3{font-size:13px;margin:16px 0 4px;font-weight:600}
 .fusion-status dl{margin:0;display:grid;grid-template-columns:minmax(72px,auto) minmax(0,1fr);gap:4px 12px}
 .fusion-status dt{color:var(--dsw-alias-label-secondary)}.fusion-status dd{margin:0;min-width:0}
@@ -47,7 +44,7 @@ export function CheckpointButton({ sessionId, task, lang }: { sessionId: string;
       setState(result.status === 'merged' ? 'merged' : result.status === 'queued' ? 'queued' : 'error')
     } catch { setState('error') }
   }
-  return <div className="fusion-recovery">
+  return <div className="fusion-checkpoint">
     <button type="button" disabled={state === 'sending' || control.queued} onClick={() => void submit()}>
       {tr(lang, '请求 Lead 巡检', 'Request Lead review')}
     </button>
@@ -66,7 +63,7 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
   const [expandedTask, setExpandedTask] = useState<string>()
   const snapshot = useFusionStatus(sessionId, expandedTask, attentionOnly)
   if (!snapshot || snapshot.sessionId !== sessionId) return attentionOnly ? null : <p style={noteStyle} role="status">{tr(lang, '正在读取 Fusion 状态…', 'Loading Fusion status…')}</p>
-  if (snapshot.failed) return attentionOnly ? null : <p style={noteStyle} role="status">{tr(lang, 'Fusion 状态暂时无法更新，恢复连接后会重试。可用 /fusion status 查看。', 'Fusion status cannot update right now; it retries when reconnected. Use /fusion status.')}</p>
+  if (snapshot.failed) return attentionOnly ? null : <p style={noteStyle} role="status">{tr(lang, 'Fusion 状态暂时无法更新，恢复连接后会重试。', 'Fusion status cannot update right now; it retries when reconnected.')}</p>
   const task = snapshot.status?.task
   if (!snapshot.status?.selected || !task) return null
   if (attentionOnly && !task.attention) return null
@@ -79,11 +76,10 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
     <style>{styles}</style>
     <summary aria-label={tr(lang, 'Fusion 需要处理', 'Fusion needs attention')} data-ud-check="fusion-status-summary">
       <span className="fusion-status-label" role="status">{tr(lang, '需要处理', 'Action needed')} · {stage}</span>
-      <span className="fusion-status-detail-label">{tr(lang, '查看恢复操作', 'View recovery')}</span>
+      <span>{tr(lang, '查看详情', 'View details')}</span>
     </summary>
-    <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 恢复详情', 'Fusion recovery details')}>
-      <p>{detail ?? tr(lang, '任务需要处理，请查看原因并继续。', 'This task needs attention. Review the reason and continue.')}</p>
-      {task.modelControl && task.stage !== '完成' && <FusionRecovery sessionId={sessionId} task={task} />}
+    <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 任务详情', 'Fusion task details')}>
+      <p>{detail ?? tr(lang, '任务状态已更新。', 'Task status updated.')}</p>
     </div>
   </details>
   return <details className="fusion-status" key={task.id} onToggle={event => setExpandedTask(event.currentTarget.open ? task.id : undefined)}>
@@ -94,7 +90,6 @@ export function FusionStatus({ sessionId, attentionOnly = false }: { sessionId: 
     </summary>
     <div className="fusion-status-detail" tabIndex={0} aria-label={tr(lang, 'Fusion 任务详情', 'Fusion task details')} data-ud-check="fusion-status-detail">
       <p>{detail ?? (task.stage === '完成' ? tr(lang, `本轮任务已结束 · ${verification}`, `This task has finished · ${verification}`) : tr(lang, `本轮任务 · ${verification}`, `This task · ${verification}`))}</p>
-      {task.modelControl && task.stage !== '完成' && <FusionRecovery sessionId={sessionId} task={task} />}
       {task.supervision && <CheckpointButton key={`${task.id}:${task.supervision.briefRevision}:${task.collaboration?.events.at(-1)?.seq}`} sessionId={sessionId} task={task} lang={lang} />}
       {task.supervision && <FusionNote key={`${task.id}:${task.supervision.orderId}:${task.supervision.briefRevision}`} sessionId={sessionId} task={task} lang={lang} />}
       {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}

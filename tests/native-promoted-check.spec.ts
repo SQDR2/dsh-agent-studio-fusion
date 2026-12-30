@@ -58,7 +58,45 @@ describe('parsePromotedExitCode', () => {
   })
 })
 
-describe('native acceptance checks on DSH 0.3.0 promoted jobs', () => {
+describe('native acceptance check settlement', () => {
+  it.each(['foreground', 'promoted'])('records a %s SIGABRT as cancelled without requesting effect recovery', async kind => {
+    const { dir, store, order, checks, report, exec } = makeFixture()
+    const text = 'FATAL ERROR: JavaScript heap out of memory'
+    const execute = async () => ({ isError: false, content: [], value: kind === 'promoted' ? { kind, jobId: 'oom' } : {
+      kind, exitCode: null, signal: 'SIGABRT', timedOut: false, aborted: false, stdout: { text: '' }, stderr: { text },
+    } })
+    const job = { status: 'killed', detail: 'signal: SIGABRT' }
+    const jobs = {
+      wait: async () => job, read: () => ({ chunks: [{ channel: 'stderr', text }], lossy: false, job }),
+      kill: vi.fn(), remove: vi.fn(),
+    }
+    const uncertain = vi.fn()
+    const result = await runNativeChecks({
+      ctx: { tools: { execute }, get: () => jobs } as never, store, exec: exec as never, root: dir, order, report, checks,
+      authorizeNested: () => () => {}, uncertain,
+    })
+    expect(uncertain).not.toHaveBeenCalled()
+    expect(result.verdict.verification).not.toBe('verified')
+    const evidence = result.receipts[0]!.evidence
+    expect(evidence).toMatchObject({ state: 'cancelled', exitCode: null })
+    const stderr = Buffer.from(store.readArtifact(order.taskId, evidence.stderr.id)).toString('utf8')
+    expect(stderr).toContain('heap out of memory')
+    expect(stderr).toContain('SIGABRT')
+  })
+
+  it('still requires recovery when foreground has neither an exit code nor a signal', async () => {
+    const { dir, store, order, checks, report, exec } = makeFixture()
+    const execute = async () => ({ isError: false, content: [], value: {
+      kind: 'foreground', exitCode: null, signal: null, timedOut: false, aborted: false, stderr: { text: 'SIGABRT' },
+    } })
+    const uncertain = vi.fn()
+    await expect(runNativeChecks({
+      ctx: { tools: { execute } } as never, store, exec: exec as never, root: dir, order, report, checks,
+      authorizeNested: () => () => {}, uncertain,
+    })).rejects.toThrow('Acceptance command outcome is unknown')
+    expect(uncertain).toHaveBeenCalledWith(expect.objectContaining({ state: 'outcome-unknown' }))
+  })
+
   it('passes explicit timeoutMs even when nativeTimeout is set and collects promoted jobs to completion', async () => {
     const { dir, store, order, checks, report, exec } = makeFixture(300)
     const execute = vi.fn(async () => ({
@@ -91,6 +129,22 @@ describe('native acceptance checks on DSH 0.3.0 promoted jobs', () => {
     const stdout = Buffer.from(store.readArtifact(order.taskId, result.receipts[0]!.evidence.stdout.id)).toString('utf8')
     expect(stdout).toContain('building...')
     expect(stdout).toContain('done!')
+  })
+
+  it.each(['failed', 'stopping', 'running'])('requires recovery if stopping a promoted check leaves status %s', async status => {
+    const { dir, store, order, checks, report, exec } = makeFixture()
+    const execute = async () => ({ isError: false, content: [], value: { kind: 'promoted', jobId: 'still-live' } })
+    const jobs = {
+      wait: vi.fn().mockResolvedValueOnce({ status: 'running' }).mockResolvedValue({ status }),
+      read: () => ({ chunks: [], lossy: false, job: { status } }), kill: vi.fn(), remove: vi.fn(),
+    }
+    const uncertain = vi.fn()
+    await expect(runNativeChecks({
+      ctx: { tools: { execute }, get: () => jobs } as never, store, exec: exec as never, root: dir, order, report, checks,
+      authorizeNested: () => () => {}, uncertain,
+    })).rejects.toThrow('Acceptance command outcome is unknown')
+    expect(uncertain).toHaveBeenCalledWith(expect.objectContaining({ state: 'outcome-unknown' }))
+    expect(jobs.remove).not.toHaveBeenCalled()
   })
 
   it('kills and records cancelled (not outcome-unknown) when a promoted check exceeds its full budget', async () => {

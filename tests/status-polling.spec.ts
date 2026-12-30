@@ -2,7 +2,6 @@ import React from 'react'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { create, act, type ReactTestRenderer } from 'react-test-renderer'
 import { FusionStatus } from '../src/client/FusionStatus.js'
-vi.mock('../src/client/FusionRecovery.js', () => ({ FusionRecovery: () => null }))
 const subtotal = { totalRequests: 0, reportedRequests: 0, knownTokens: 0 }
 const role = { calls: 0, input: subtotal, output: subtotal, cacheRead: subtotal }
 const status = { schemaVersion: 1, sessionId: 's', selected: true, task: { id: 't', attention: false, stage: '执行', verification: 'unverified',

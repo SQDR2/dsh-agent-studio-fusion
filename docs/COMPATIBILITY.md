@@ -276,11 +276,10 @@ These show up next to Fusion's own gates. Fusion does not patch the host to remo
   A Sidekick that has already been disposed has no session left to update; the next delegation seeds a new one.
 - **Reload recovery after a quota stop.** A Worker that stops on provider quota often leaves its `native-worker` outbox
   row `accepted` because no report was acknowledged. The next host start treats that row like any other unacknowledged
-  dispatch and sets `recovering`. Continue and role switch both run only after `settled()`, which requires
-  `recovering` to be clear, and the route is not written if that check fails. That inspection stays: Fusion cannot see
-  host file or process effects that were not in its own journal. Use `/fusion recover <inspection note>`, then continue
-  or switch the Sidekick from the recovery panel. Saving a new pair in Settings changes the default for new
-  conversations only.
+  dispatch and sets `recovering`. Ask to continue in ordinary chat. Fusion cannot infer that a process stopped
+  from a host exit or that an operation failed from a missing report. A chat message does not authorize replay
+  of an unresolved operation. The Lead checks available evidence and asks about any remaining business decision
+  in the conversation. Saving a new pair in Settings changes the default for new conversations only.
 - **Natural Worker disposal.** On the supported 0.2.1 releases the settlement flushes the child log and then closes the
   persistence handle, so `fusion_wait` reads the persisted task when that handle is already gone. It asks for recovery
   only when a native effect is still pending or the outcome is unknown. An ended Worker with no report is

@@ -13,10 +13,10 @@ import { BindingRepository } from './bindings.js'
 /** English copies of the stage and detail texts; the client shows them when DSH runs in English. */
 const EN: Record<string, string> = {
   '正在停止': 'Stopping', '正在等待已启动的操作收尾。': 'Waiting for started operations to finish.',
-  '等待检查': 'Needs inspection', '请先核对中断的操作，再使用 /fusion recover 提交检查记录。': 'Check the interrupted operations, then record the inspection with /fusion recover.',
+  '等待检查': 'Needs inspection', '上次操作的结果尚未确认，不会自动重复执行。': 'The previous result is uncertain. Nothing will be replayed automatically.',
   '已取消': 'Cancelled', '等待确认': 'Waiting for approval', '请在 DSH 的权限提示中处理待确认操作。': 'Handle the pending approval in DSH\'s permission prompt.',
-  '等待额度': 'Waiting for quota', '请在左侧边栏的 Fusion 面板查看额度，处理后使用 /fusion resume。': 'See the Fusion panel in the left sidebar for the quota, then use /fusion resume.',
-  '已暂停': 'Paused', '使用 /fusion status 查看状态，确认后可用 /fusion resume 继续。': 'Check /fusion status, then continue with /fusion resume.',
+  '等待额度': 'Waiting for quota', '调用额度不足，进度已保留。': 'The request limit was reached. Progress is saved.',
+  '已暂停': 'Paused', '进度已保留。': 'Progress is saved.',
   'Lead 正在等待 Sidekick 执行完毕。': 'Lead is waiting for Sidekick to finish.',
   '完成': 'Done', '验证': 'Verifying',
   'Worker 模型服务提示额度已耗尽，当前任务和文件已保留。恢复额度后发送消息继续。': 'The Sidekick provider reported exhausted quota; the task and files are kept. Send a message to continue once quota is back.',
@@ -24,12 +24,12 @@ const EN: Record<string, string> = {
   '就绪': 'Ready', '探索尚未完成，请查看会话中的阻塞说明；补充信息后会继续原 Worker。': 'Exploration is unfinished: see the blocker in the conversation; the same Sidekick continues once you add the information.',
   '分析': 'Analysing', '执行': 'Working', '修改': 'Revising', '审查': 'Reviewing',
   '请处理 DSH 的待确认操作。': 'Handle the pending DSH approval.', '请查看会话中的问题或阻塞说明。': 'See the question or blocker in the conversation.',
-  '请在左侧边栏的 Fusion 面板查看调用额度。': 'See the Fusion panel in the left sidebar for the request quota.', '请查看 /fusion status 并核对中断的操作。': 'Check /fusion status and the interrupted operations.',
-  '确认任务状态后，使用 /fusion resume 继续。': 'Confirm the task state, then continue with /fusion resume.',
-  '未完成': 'Unfinished', '请查看会话中的错误和 /fusion status。': 'See the error in the conversation and /fusion status.',
-  '完成状态尚未确认，请查看 /fusion status。': 'Completion is unconfirmed; see /fusion status.',
+  '请在左侧边栏的 Fusion 面板查看调用额度。': 'See the Fusion panel in the left sidebar for the request quota.', '上次操作的结果尚待确认。': 'The previous result is unconfirmed.',
+  '可以发送新消息继续。': 'Send a message to continue.',
+  '未完成': 'Unfinished', '请查看会话中的错误。': 'See the error in the conversation.',
+  '完成状态尚未确认。': 'Completion is unconfirmed.',
   '需要调整做法': 'Needs a different approach', '等待模型': 'Waiting for the model',
-  '继续消息的投递结果尚未确认。检查会话后使用 /fusion recover 提交检查记录。': 'Delivery of the continuation is unconfirmed. Check the conversation, then use /fusion recover.',
+  '上次消息的投递结果尚未确认，不会自动重发。': 'Delivery is unconfirmed. Nothing will be resent automatically.',
 }
 const english = (text: string | null | undefined) => text == null ? text : EN[text] ?? text
 
@@ -49,11 +49,11 @@ export function taskStage(state: TaskState, checking: boolean, workerStepLimitRe
   const control = state.control
   const value = (stage: string, detail: string | null = null, attention = false) => ({ stage, detail, attention })
   if (control.mode === 'stop-requested') return value('正在停止', '正在等待已启动的操作收尾。', true)
-  if (control.recovering || control.outcomeUnknown) return value('等待检查', '请先核对中断的操作，再使用 /fusion recover 提交检查记录。', true)
+  if (control.recovering || control.outcomeUnknown) return value('等待检查', '上次操作的结果尚未确认，不会自动重复执行。', true)
   if (control.mode === 'cancelled') return value('已取消')
   if (control.pendingApprovalIds.length) return value('等待确认', '请在 DSH 的权限提示中处理待确认操作。', true)
-  if (control.budgetBlocked) return value('等待额度', '请在左侧边栏的 Fusion 面板查看额度，处理后使用 /fusion resume。', true)
-  if (control.mode === 'paused') return value('已暂停', '使用 /fusion status 查看状态，确认后可用 /fusion resume 继续。', true)
+  if (control.budgetBlocked) return value('等待额度', '调用额度不足，进度已保留。', true)
+  if (control.mode === 'paused') return value('已暂停', '进度已保留。', true)
   if (control.mode === 'completed' && state.phase === 'COMPLETED') return value('完成')
   if (checking) return value('验证')
   if (workerQuotaExhausted && ['WORKER_RUNNING', 'REWORK', 'PLANNING', 'NEEDS_DECISION'].includes(state.phase)) {
@@ -72,12 +72,12 @@ export function taskStage(state: TaskState, checking: boolean, workerStepLimitRe
     case 'WAITING_APPROVAL': return value('等待确认', '请处理 DSH 的待确认操作。', true)
     case 'WAITING_USER': case 'NEEDS_DECISION': return value('等待反馈', '请查看会话中的问题或阻塞说明。', true)
     case 'WAITING_BUDGET': return value('等待额度', '请在左侧边栏的 Fusion 面板查看调用额度。', true)
-    case 'RECOVERING': return value('等待检查', '请查看 /fusion status 并核对中断的操作。', true)
-    case 'PAUSED': return value('已暂停', '确认任务状态后，使用 /fusion resume 继续。', true)
+    case 'RECOVERING': return value('等待检查', '上次操作的结果尚待确认。', true)
+    case 'PAUSED': return value('已暂停', '可以发送新消息继续。', true)
     case 'STOPPING': return value('正在停止', null, true)
-    case 'FAILED': return value('未完成', '请查看会话中的错误和 /fusion status。', true)
+    case 'FAILED': return value('未完成', '请查看会话中的错误。', true)
     case 'CANCELLED': return value('已取消')
-    case 'COMPLETED': return value('等待检查', '完成状态尚未确认，请查看 /fusion status。', true)
+    case 'COMPLETED': return value('等待检查', '完成状态尚未确认。', true)
   }
 }
 
@@ -118,10 +118,10 @@ function readStatus(store: SqliteFusionStore, sessionId: string, index: StatusIn
   const waiting = modelControl && Object.entries(modelControl.waits).filter(([, wait]) => wait?.taskId === taskId)
   const modelStage = waiting?.length && state.control.mode !== 'completed' && state.control.mode !== 'cancelled' && !state.control.budgetBlocked && !checking && !state.control.recovering && !state.control.outcomeUnknown && !state.control.pendingApprovalIds.length
     ? { stage: waiting.some(([, wait]) => ['NO_PROGRESS', 'WORKFLOW_INCOMPLETE'].includes(wait!.code)) ? '需要调整做法' : '等待模型',
-      detail: `${waiting.map(([role]) => role === 'lead' ? 'Lead' : 'Sidekick').join('、')} 已暂停。请查看原因后继续。`,
-      detailEn: `${waiting.map(([role]) => role === 'lead' ? 'Lead' : 'Sidekick').join(' and ')} paused. See the reason, then continue.`, attention: true } : {}
+      detail: `${waiting.map(([role]) => role === 'lead' ? 'Lead' : 'Sidekick').join('、')} 已暂停，进度已保留。`,
+      detailEn: `${waiting.map(([role]) => role === 'lead' ? 'Lead' : 'Sidekick').join(' and ')} paused. Progress is saved.`, attention: true } : {}
   const pendingDelivery = modelControl?.operation && ['prepared', 'dispatching'].includes(modelControl.operation.state)
-    ? { stage: '等待检查', detail: '继续消息的投递结果尚未确认。检查会话后使用 /fusion recover 提交检查记录。', attention: true } : {}
+    ? { stage: '等待检查', detail: '上次消息的投递结果尚未确认，不会自动重发。', attention: true } : {}
   const stage = { ...taskStage(state, checking, workerStepLimitReached, workerQuotaExhausted), ...modelStage, ...pendingDelivery }
   if (stage.stage === '执行' && state.phase === 'WORKER_RUNNING' && roleSeparated(binding) && !runtime?.takeover) {
     const recent = collaboration?.events.at(-1)

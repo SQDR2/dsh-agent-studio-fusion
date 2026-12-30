@@ -41,7 +41,7 @@ import { captureNativeReviewRequest, nativeReviewProof, withTrustedBridgeToolCal
 import type { TrustedBridgeToolCall } from './native-review.js'
 import { NativeFusionScopes } from './native-scopes.js'
 import { contextLoad, NativeContextGuard } from './native-context.js'
-import { consumeResume, NativeModelControl, readModelControl, resumeConsumed } from './native-model-control.js'
+import { consumeResume, explicitContinuation, recoveryIntent, NativeModelControl, readModelControl, resumeConsumed } from './native-model-control.js'
 import { installCompactionRouting } from './compaction-routing.js'
 import { adaptiveWorkflow, enforcedWorkflow, NativeWorkflow } from './native-workflow.js'
 import { NativeRoleSandbox, readSandboxIntent, roleSeparated } from './native-role-sandbox.js'
@@ -198,31 +198,15 @@ function atOrAfter(start: { turn: number; step: number } | undefined, step: { tu
   return start === undefined || step.turn > start.turn || step.turn === start.turn && step.step >= start.step
 }
 
-/**
- * What the conversation says when Fusion rejects a step before any request.
- * It gives the reason the user can act on: the same pause that made every later
- * turn end at once, plus the local controls that actually lift it.
- * @param role - Role whose next request the gate refused.
- * @param reason - The Host's own gate explanation.
- * @param reconcile - The gate is the interrupted-effects one, which the recovery panel's
- *   own controls cannot lift. That panel disables "Continue once" while it waits for the
- *   inspection (`FusionRecovery` disables its fieldset on `recovering`), so advice to use it
- *   sent the user in a circle: every click queued another empty continuation and every turn
- *   ended at once (session-6fdb5c73). Name the command that does lift it.
- */
-export function blockedNoticeText(role: Role, reason: string, reconcile = false): string {
-  if (reason.startsWith('Fusion 作用域') && !reconcile) return reason
-  const who = role === 'lead' ? 'Lead' : 'Sidekick'
-  if (reconcile) {
-    return bi(
-      `Fusion 没有把这一轮发给模型：上一个 Host 被替换时还有未核对的落盘/进程操作，${who} 在核对完成前不会继续（${reason}）。此时「继续一次」、换模型、再发一条消息都不会生效；请先在本会话提交核对记录：/fusion recover <检查记录>（提示还有未收尾的命令时用 /fusion recover --effects-stopped <检查记录>），再用 /fusion resume 继续。`,
-      `Fusion did not send this turn to the model: the previous Host was replaced while file/process effects were still unreconciled, so ${who} stays stopped until they are inspected (${reason}). Continuing, a route change and another message do nothing in this state; record the inspection first: /fusion recover <inspection note> (add --effects-stopped when it reports unfinished commands), then continue with /fusion resume.`,
-    )
-  }
-  return bi(
-    `Fusion 没有把这一轮发给模型：${who} 当前被暂停（${reason}）。在 Fusion 状态面板点「继续一次」，或直接再发一条消息继续；只有额度或凭据类错误需要先更换模型。`,
-    `Fusion did not send this turn to the model: ${who} is paused (${reason}). Continue from the Fusion status panel ("Continue once"), or send another message; only quota and credential stops need a route change first.`,
-  )
+/** Keep internal phases and recovery controls out of the conversation. */
+export function blockedNoticeText(_role: Role, reason: string, reconcile = false): string {
+  if (reconcile) return bi('上次操作的结果尚未确认。为避免重复执行，暂时只能查看已有结果，不会重复提交。',
+    'The previous result is unconfirmed. Only inspection is available; nothing will be submitted twice.')
+  if (/QUOTA|CREDENTIAL|AUTH|USAGE_LIMIT/.test(reason)) return bi('模型额度或凭据暂不可用。恢复后发送“继续”即可重试。',
+    'Model quota or credentials are unavailable. Once restored, send “continue” to retry.')
+  if (/APPROVAL/.test(reason)) return bi('请先处理会话中的权限请求。', 'Respond to the pending permission request first.')
+  if (/BUDGET/.test(reason)) return bi('当前额度不足，进度已保留。', 'The request budget is exhausted. Progress is saved.')
+  return bi('这次请求未能执行。进度已保留，可以稍后发送消息继续。', 'The request could not run. Progress is saved; send a message later to continue.')
 }
 
 type LooseCheck = { command: string; id?: string; description?: string; parser?: CheckDefinition['parser']; kind?: CheckDefinition['kind'];
@@ -547,7 +531,10 @@ export class FusionCoordinator {
       },
       projectMessage: (agent, binding, role, message) => role === 'lead' ? notices.project(agent, binding, message) : message,
       canAccess: (agent, binding, role, readOnly) => this.#accessBlocked(agent, binding, role, { readOnly: readOnly === true }),
-      prepareRequest: async (agent, binding, role, signal) => {
+      prepareRequest: async (agent, binding, role, signal, messages) => {
+        if (role === 'lead' && messages.some(explicitContinuation)) {
+          await this.#prepareChat(agent, binding, signal, messages.filter(explicitContinuation))
+        }
         await this.#prepareStatus(binding.taskId, signal)
         if (role === 'worker' && enforcedWorkflow(binding) && !this.#accessBlocked(agent, binding, role)) {
           return this.#superviseWorker(agent, binding, signal)
@@ -890,17 +877,21 @@ export class FusionCoordinator {
     // HMR / cold boot preserves bindings. Active effects require reconciliation;
     // no old prepared outbox is blindly dispatched again.
     for (const binding of this.bindings.selected()) {
+      const owner = ctx.agents.get(NativeSessionId(binding.sessionId))
+      if (owner?.status === 'idle') {
+        try { this.#inspectSettledChecks(owner, binding) }
+        catch { this.ctx.logger.warn('Could not verify interrupted acceptance; keeping inspection required') }
+      }
       const state = this.state(binding.taskId)
       // A recorded Worker stop is the Host's own note that the handoff ended; it decides two of
       // the traces below (a still-queued dispatch and a `background` flag), because both describe
       // a handoff rather than an effect.
       const workerStopped = this.modelControl.waiting(binding, 'worker') !== undefined
+      const runtime = this.store.readDocument(`runtime:${binding.taskId}`)?.value as RuntimeRecord | undefined
       const pendingDispatch = this.store.outbox(binding.taskId).some(row => row.kind === 'native-worker'
+        && !(row.state === 'accepted' && runtime?.submitted && row.operationId === state.currentWorkOrder?.operationId)
         && dispatchAwaitsInspection(row.state, workerStopped))
-      const uncertainCheck = this.store.listDocumentIds(`check-invocation:${binding.taskId}:`).some(id => {
-        const row = this.store.readDocument(id)?.value as { evidence?: { state?: string } } | undefined
-        return row?.evidence?.state === 'started' || row?.evidence?.state === 'outcome-unknown'
-      })
+      const uncertainCheck = this.#uncertainChecks(binding.taskId).length > 0
       const interruptedCompaction = this.store.listDocumentIds(`context-recovery:${binding.taskId}:`).some(id =>
         (this.store.readDocument(id)?.value as { state?: string } | undefined)?.state === 'started')
       const interruptedApproval = this.store.listDocumentIds(`native-approval:${binding.taskId}:`).some(id =>
@@ -918,7 +909,6 @@ export class FusionCoordinator {
       // gate on a task whose Sidekick had already stopped on a provider error, and then every
       // later message ended before reaching the model (session-6fdb5c73). The checks above still
       // speak for themselves.
-      const runtime = this.store.readDocument(`runtime:${binding.taskId}`)?.value as RuntimeRecord | undefined
       const detachedWorker = backgroundHandoffNeedsInspection(
         runtime,
         state.control,
@@ -952,7 +942,7 @@ export class FusionCoordinator {
   /**
    * Open a gate that this Host's own startup check just disproved.
    *
-   * `reconcile()` is the human command, and it stays human: it attests that interrupted
+   * `reconcile()` records human inspection, and it stays human: it attests that interrupted
    * commands and child processes were stopped. This is the narrower case where there is nothing
    * to attest — no lease, no prepared dispatch, no uncertain check, no pending approval, no
    * unfinished compaction or native effect, no recorded handoff to inspect. The evidence written
@@ -1256,8 +1246,7 @@ export class FusionCoordinator {
       }
       return gatedDispatchProblem({ role, readOnly: true, phase: state.phase, recovering: true })
     }
-    // A deliberate pause keeps stopping requests: the panel's "Continue once" and `/fusion resume`
-    // are the way forward, and a message cannot know which of them the user meant.
+    // Only a fresh human turn may have lifted a settled pause before this check.
     if (control.mode !== 'running') return `Fusion execution is gated: ${state.phase}`
     if (role === 'worker') {
       const runtime = this.#runtime(binding.taskId)
@@ -1281,8 +1270,6 @@ export class FusionCoordinator {
     if (role !== 'lead') return
     try {
       const view = readModelControl(this.store, binding)
-      // The interrupted-effects gate has no panel control that lifts it, so the notice must
-      // name `/fusion recover` instead of sending the user back to "Continue once".
       const reconcile = this.#needsReconcile(binding.taskId)
       // The control revision moves whenever a wait is lifted or added, so a
       // repeated background wake stays silent while a new gate or a fresh human
@@ -1302,6 +1289,118 @@ export class FusionCoordinator {
     if (this.#trackingErrors.has(taskId)) return true
     const control = this.state(taskId).control
     return control.recovering || control.outcomeUnknown
+  }
+
+  #uncertainChecks(id: TaskId) {
+    return this.store.listDocumentIds(`check-invocation:${id}:`).flatMap(key => {
+      const row = this.store.readDocument(key)!
+      const value = row.value as { inspectionEvidence?: string; evidence?: { state?: string; actor?: string; taskId?: string; nativeToolCallId?: string; operationId?: string }; check?: { definition?: { description?: string } } }
+      return !value.inspectionEvidence && ['started', 'outcome-unknown'].includes(value.evidence?.state ?? '')
+        ? [{ key, revision: row.revision, value }] : []
+    })
+  }
+
+  /** Older Hosts misclassified a settled signal as unknown. Match the exact owned shell
+   * invocation, never stderr text, a root call, a dead PID or an unrelated successful job. */
+  #inspectSettledChecks(agent: Agent, binding: SessionBinding) {
+    const id = binding.taskId, state = this.state(id), checks = this.#uncertainChecks(id)
+    if (!checks.length || state.lease || this.#held.has(id) || this.#trackingErrors.has(id)
+      || state.control.pendingApprovalIds.length || this.effects.pending(id).length || this.effects.strandedRetained(id).length
+      || this.team.unfinished(id).length || this.#activeChecks.has(id) || this.effects.live(id)) return
+    const events = agent.session.snapshotEvents() as readonly { type: string; data: unknown }[]
+    const proof: { call: string; jobId: string; detail?: string }[] = []
+    for (const { key, value } of checks) {
+      const e = value.evidence, call = e?.nativeToolCallId
+      if (!call?.startsWith('fusion-check-') || key !== `check-invocation:${id}:${call}`
+        || e?.taskId !== id || e.actor !== agent.id || e.operationId !== call || e.state !== 'outcome-unknown') return
+      const jobs = events.flatMap(event => {
+        if (event.type !== 'job/settled') return []
+        const job = event.data as { owner: string; kind: string; toolCall?: { callId: string }; jobId: string;
+          cause: string; producerReported: boolean; status: string; detail?: string }
+        return job.owner === agent.id && job.kind === nativeShellTool && job.toolCall?.callId === call ? [job] : []
+      })
+      const job = jobs[0]
+      if (jobs.length !== 1 || !job || job.cause !== 'producer' || job.producerReported !== true
+        || job.status !== 'killed' || !/^signal: SIG[A-Z0-9]+$/.test(job.detail ?? '')) return
+      proof.push({ call, jobId: job.jobId, detail: job.detail })
+    }
+    const history = this.store.events(id)
+    const last = history.findLast(event => event.type === 'effects/reconciled')?.seq ?? 0
+    if (history.some(event => event.seq > last && event.type === 'effect/outcome-unknown'
+      && !proof.some(item => item.call === (event.payload as { operationId: string }).operationId))) return
+    const record = this.store.putArtifact(id, Buffer.from(JSON.stringify({ kind: 'native-check-settlement', proof })), 'application/json')
+    if (state.control.outcomeUnknown) {
+      const root = (this.store.readDocument(`runtime:${id}`)?.value as RuntimeRecord | undefined)?.root ?? agent.session.header.cwd
+      const snapshot = root ? snapshotWorkspace(root).id : SnapshotId(`inspection:${randomUUID()}`)
+      this.append(id, 'effects/reconciled', { snapshot, evidenceRef: record.id, quiescent: true })
+    }
+    for (const { key, revision, value } of checks) this.store.writeDocument(key, revision, { ...value, inspectionEvidence: record.id })
+  }
+
+  /** A new message is not evidence of process settlement. Ask the live user, never the model. */
+  async #inspectInterruption(agent: Agent, binding: SessionBinding, signal: AbortSignal, current: () => boolean) {
+    const id = binding.taskId
+    const service = this.ctx.get('userQuestions') as { ask(input: unknown): Promise<{ answers: { id: string; selected: string[]; custom?: string }[] }> } | undefined
+    if (!service) return
+    const inventory = () => ({ seq: this.store.events(id).at(-1)?.seq,
+      effects: [...this.effects.pending(id), ...this.effects.strandedRetained(id)].map(({ record }) => ({
+        call: record.callId, tool: record.toolName, started: record.startedAt, job: record.nativeJob?.id })),
+      checks: this.#uncertainChecks(id).map(({ key, revision, value }) => ({ key, revision, description: value.check?.definition?.description })),
+      helpers: this.team.unfinished(id).map(item => item.id),
+    })
+    const before = inventory()
+    const names = [...before.effects.map(item => `${item.tool} (${item.job ?? item.started})`),
+      ...before.checks.map(item => item.description ?? '验收检查')].join('、').slice(0, 360)
+    const label = bi('已核实结果，相关进程已停止，从现状继续', 'I checked the results and all related processes have stopped. Continue from the current state')
+    const question = bi(`上次${names || '任务执行'}中断，无法确认是否已经完成。相关操作和子进程都已结束，可以从现有结果继续吗？不会自动重做上次操作。`,
+      `The last operation (${names || 'task'}) was interrupted. Have you checked the result and confirmed all related processes have stopped? Nothing will be replayed automatically.`)
+    const key = randomUUID()
+    const answer = await service.ask({ agent, signal, questions: [{ id: key, question,
+      options: [{ label: bi('暂不执行，只查看已有结果', 'Inspect only') }, { label }] }] })
+    const item = answer.answers[0]
+    if (answer.answers.length !== 1 || item?.id !== key || item.custom || item.selected.length !== 1 || item.selected[0] !== label
+      || !current() || digestOf(before) !== digestOf(inventory())) return
+    await this.#applyInspection(agent, binding, { commandId: key, note: `${question} — ${label}`, effectsStopped: true },
+      () => current() && this.store.events(id).at(-1)?.seq === before.seq)
+  }
+
+  /** The incoming message is the continuation. Never wait for this Agent to go idle here. */
+  async #prepareChat(agent: Agent, binding: SessionBinding, signal: AbortSignal, messages: readonly UserMessage[]): Promise<void> {
+    const id = binding.taskId
+    const current = () => !signal.aborted && !this.#closing && !this.#stoppingTasks.has(id)
+      && this.ctx.agents.get(agent.id) === agent && this.bindings.read(agent.id)?.binding.taskId === id
+    if (!current()) return
+    await this.#backgroundStops.get(id)
+    if (!current()) return
+    let state = this.state(id), control = state.control
+    if (!['running', 'paused'].includes(control.mode) || this.#activeChecks.has(id)
+      || this.effects.live(id) || this.#installErrors.has(agent.id)) return
+    const retry = messages.every(message => recoveryIntent(message) !== undefined)
+    if (this.#needsReconcile(id)) {
+      try { this.#inspectSettledChecks(agent, binding) } catch { return }
+      state = this.state(id); control = state.control
+    }
+    if (retry && this.#needsReconcile(id) && !control.budgetBlocked) {
+      try { await this.#inspectInterruption(agent, binding, signal, current) }
+      catch (error) { this.ctx.logger.warn(`[dsh-fusion] interrupted operation remains gated: ${String(error)}`); return }
+      if (!current()) return
+      state = this.state(id); control = state.control
+    }
+    if (control.pendingApprovalIds.length || this.#needsReconcile(id)) return
+    if (!this.modelControl.settlePriorDelivery(agent, binding)) return
+    if (control.budgetBlocked) {
+      if (!this.options.resumeAuthorization || this.#needsReconcile(id)) return
+      try {
+        const authorizationId = this.options.resumeAuthorization(binding)
+        this.append(id, 'budget/unblocked', { authorizationId })
+      } catch { return }
+    }
+    if (control.mode === 'paused' && (state.lease || this.#held.has(id) || this.team.unfinished(id).length)) return
+    if (!this.modelControl.admitChat(binding, retry)) return
+    if (control.mode === 'paused') {
+      this.append(id, 'task/resumed', { reason: 'New user message' })
+      this.#clearWorkerFailure(id)
+    }
   }
 
   async #prepareStatus(taskId: TaskId, signal?: AbortSignal): Promise<void> {
@@ -1891,7 +1990,7 @@ export class FusionCoordinator {
       && !(exec.name === 'fusion_delegate_text' && this.#deliveryEvidence(binding))
       && !(exec.name === 'fusion_takeover' && this.#escalation(binding))
       && !(exec.name !== 'fusion_takeover' && this.modelControl.leadRecover(binding, 'worker'))) {
-      return 'Sidekick is unavailable; preserve its task and use the local Fusion controls to continue or replace its model. Do not retry delegation or take over automatically.'
+      return 'Sidekick is unavailable; preserve its task and wait for a new user instruction. Do not retry delegation or take over automatically.'
     }
     // A bridge route reports each step through its transport (`agy_tool`), which only
     // replays the recorded output. It carries no authority of its own: the real call was
@@ -2568,7 +2667,7 @@ export class FusionCoordinator {
       && (!child || child.status === 'idle') && !this.#runtime(binding.taskId).submitted && !this.effects.pending(binding.taskId).length
       && !this.modelControl.waiting(binding, 'worker')
       && !resumeConsumed(this.store, binding.taskId, operation.id)) {
-      return this.rework(agent, 'The user explicitly continued this task through the local Fusion controls. Resume the unchanged work order on this same Sidekick; restore saved state before effects and do not repeat an uncertain operation.', exec, true, undefined, undefined, false, undefined, undefined, { operationId: operation.id })
+      return this.rework(agent, 'The user explicitly continued this task in the conversation. Resume the unchanged work order on this same Sidekick; restore saved state before effects and do not repeat an uncertain operation.', exec, true, undefined, undefined, false, undefined, undefined, { operationId: operation.id })
     }
     if (['explore', 'text'].includes(state.currentWorkOrder.mode ?? '') ? state.phase !== 'WORKER_RUNNING' : state.lease?.holder !== state.acceptedChild) {
       throw new Error('No active Worker handoff; send specific feedback before waiting again')
@@ -3713,7 +3812,7 @@ export class FusionCoordinator {
     await agent.whenIdle()
     await agent.runMaintenance(async () => {
       const state = this.state(binding.taskId)
-      if (this.#trackingErrors.has(binding.taskId) || state.control.recovering || state.control.outcomeUnknown) throw new Error('Review the interrupted effects and use /fusion recover <inspection note>')
+      if (this.#trackingErrors.has(binding.taskId) || state.control.recovering || state.control.outcomeUnknown) throw new Error('Unconfirmed operations require inspection before recovery')
       // Official module HMR can initialize the next generation while the old
       // one is still draining its Agent-owned tools. Retry that failed partial
       // scope only under explicit, quiescent resume, and retain the pause if
@@ -3730,66 +3829,71 @@ export class FusionCoordinator {
     })
   }
 
-  /** Human command only. Never exposed as an LLM tool or triggered by a dead PID alone. */
+  /** Human inspection only. Never exposed as an LLM tool or triggered by a dead PID alone. */
   async reconcile(agent: Agent, inspection: { commandId: string; note: string; effectsStopped?: boolean }): Promise<void> {
     const binding = this.bindings.read(agent.id)?.binding
     if (!binding?.selected || inspection.note.trim().length < 12 || !inspection.commandId) throw new Error('Record what interrupted file/process effects you inspected; no automatic replay is performed')
     await this.#backgroundStops.get(binding.taskId)
     await agent.whenIdle()
-    await agent.runMaintenance(async () => {
-      const state = this.state(binding.taskId)
-      this.effects.assertInspection(binding.taskId, inspection.effectsStopped === true)
-      // Context work can start before the first delegation or direct tool.
-      // Only that pre-execution state may legitimately have no runtime record.
-      const recorded = this.store.readDocument(`runtime:${binding.taskId}`)
-      if (!recorded && (binding.profile.interactionMode === 'model-like' ? state.currentWorkOrder || state.acceptedChild || state.reservedChild : state.intent || state.currentWorkOrder || state.lease || state.acceptedChild || state.reservedChild)) {
-        throw new Error('Fusion execution state is missing its runtime record; inspect the damaged store before recovery')
-      }
-      const root = recorded ? this.#runtime(binding.taskId).root : agent.session.header.cwd
-      if (!root && binding.profile.interactionMode !== 'model-like') throw new Error('Fusion recovery requires the recorded native workspace')
-      const textOnly = state.currentWorkOrder?.mode === 'text' || !root
-      const child = (state.acceptedChild ?? state.reservedChild) && this.ctx.agents.get(NativeSessionId((state.acceptedChild ?? state.reservedChild)!))
-      await this.#stopJobs(binding.taskId)
-      if (child) await this.transport.release(agent, child.id)
-      const lease = textOnly ? undefined : this.leases.current(root!)
-      if (lease && lease.taskId !== binding.taskId) throw new Error('Another task owns the workspace lease')
-      if (lease && lease.pid !== process.pid) {
-        try { process.kill(lease.pid, 0); throw new Error('The old Host is still live; settle it before reconciling this lease') }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
-      }
-      const snapshot: WorkspaceSnapshot = textOnly ? { schemaVersion: 1, root: root ?? `native:${agent.id}`, entries: [], excludedDirectoryNames: [], id: SnapshotId(`inspection:${randomUUID()}`) } : snapshotWorkspace(root!)
-      const evidence = this.store.putArtifact(binding.taskId, Buffer.from(JSON.stringify({ schemaVersion: 1,
-        kind: 'human-effect-reconciliation', nativeCommandId: inspection.commandId, inspection: inspection.note,
-        snapshot, priorLease: lease ?? null, residentWorkerQuiescent: !child || child.status === 'idle',
-        effectQuiescenceBasis: this.effects.pending(binding.taskId).length ? 'explicit-user-inspection' : 'no-unfinished-native-dispatch',
-        at: new Date().toISOString() })), 'application/json')
-      this.team.inspect(binding.taskId, inspection.effectsStopped === true, evidence.id)
-      this.approvals.reconcile(binding.taskId, evidence.id)
-      this.effects.inspected(binding.taskId, evidence.id, inspection.effectsStopped === true)
-      // Persist inspection of unfinished context operations before opening the
-      // gate. A subsequent process must not rediscover them as uninspected.
-      for (const [prefix, unfinished] of [['context-recovery:', 'started'], ['task-checkpoint:', 'prepared'], ['worker-delivery:', 'prepared']] as const) {
-        for (const id of this.store.listDocumentIds(`${prefix}${binding.taskId}:`)) {
-          const row = this.store.readDocument(id)!, value = row.value as { state?: string; briefRevision?: number }
-          if (value.state !== unfinished) continue
-          const notApplied = prefix === 'worker-delivery:' && (value.briefRevision ?? 0) > (this.#runtime(binding.taskId).briefRevision ?? 0)
-          this.store.writeDocument(id, row.revision, { ...value, state: notApplied ? 'not-applied-after-interruption' : 'inspected-after-interruption',
-            inspectionEvidence: evidence.id, inspectedAt: new Date().toISOString() })
-        }
-      }
-      if (lease) this.leases.release(lease)
-      this.#held.delete(binding.taskId)
-      if (state.lease) this.append(binding.taskId, 'lease/released', { workspaceId: state.lease.workspaceId, generation: state.lease.generation })
-      if (state.control.outcomeUnknown) this.append(binding.taskId, 'effects/reconciled', { snapshot: snapshot.id, evidenceRef: evidence.id, quiescent: true })
-      if (state.control.recovering) this.append(binding.taskId, 'recovery/reconciled', { snapshot: snapshot.id, evidenceRef: evidence.id })
-      if (this.state(binding.taskId).control.mode !== 'paused') this.append(binding.taskId, 'task/paused', { reason: 'Effects inspected; resume when ready' })
-      this.modelControl.reconcileDelivery(agent, binding, evidence.id)
-      this.#trackingErrors.delete(binding.taskId)
-      if (recorded) this.#saveRuntime({ ...this.#runtime(binding.taskId), background: false })
-    })
-    // Releasing a continuable child may queue a native completion notice behind
-    // maintenance. Let it settle under the still-paused gate before resume.
+    await agent.runMaintenance(() => this.#applyInspection(agent, binding, inspection))
     await agent.whenIdle()
+  }
+
+  async #applyInspection(agent: Agent, binding: SessionBinding, inspection: { commandId: string; note: string; effectsStopped?: boolean },
+    stillCurrent?: () => boolean): Promise<void> {
+    const state = this.state(binding.taskId)
+    this.effects.assertInspection(binding.taskId, inspection.effectsStopped === true)
+    // Context work can start before the first delegation or direct tool.
+    // Only that pre-execution state may legitimately have no runtime record.
+    const recorded = this.store.readDocument(`runtime:${binding.taskId}`)
+    if (!recorded && (binding.profile.interactionMode === 'model-like' ? state.currentWorkOrder || state.acceptedChild || state.reservedChild : state.intent || state.currentWorkOrder || state.lease || state.acceptedChild || state.reservedChild)) {
+      throw new Error('Fusion execution state is missing its runtime record; inspect the damaged store before recovery')
+    }
+    const root = recorded ? this.#runtime(binding.taskId).root : agent.session.header.cwd
+    if (!root && binding.profile.interactionMode !== 'model-like') throw new Error('Fusion recovery requires the recorded native workspace')
+    const textOnly = state.currentWorkOrder?.mode === 'text' || !root
+    const child = (state.acceptedChild ?? state.reservedChild) && this.ctx.agents.get(NativeSessionId((state.acceptedChild ?? state.reservedChild)!))
+    await this.#stopJobs(binding.taskId)
+    if (child) await this.transport.release(agent, child.id)
+    if (stillCurrent && !stillCurrent()) throw new Error('Task changed during inspection')
+    const lease = textOnly ? undefined : this.leases.current(root!)
+    if (lease && lease.taskId !== binding.taskId) throw new Error('Another task owns the workspace lease')
+    if (lease && lease.pid !== process.pid) {
+      try { process.kill(lease.pid, 0); throw new Error('The old Host is still live; settle it before reconciling this lease') }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+    }
+    const snapshot: WorkspaceSnapshot = textOnly ? { schemaVersion: 1, root: root ?? `native:${agent.id}`, entries: [], excludedDirectoryNames: [], id: SnapshotId(`inspection:${randomUUID()}`) } : snapshotWorkspace(root!)
+    const evidence = this.store.putArtifact(binding.taskId, Buffer.from(JSON.stringify({ schemaVersion: 1,
+      kind: 'human-effect-reconciliation', nativeCommandId: inspection.commandId, inspection: inspection.note,
+      snapshot, priorLease: lease ?? null, residentWorkerQuiescent: !child || child.status === 'idle',
+      effectQuiescenceBasis: this.effects.pending(binding.taskId).length ? 'explicit-user-inspection' : 'no-unfinished-native-dispatch',
+      at: new Date().toISOString() })), 'application/json')
+    this.team.inspect(binding.taskId, inspection.effectsStopped === true, evidence.id)
+    this.approvals.reconcile(binding.taskId, evidence.id)
+    this.effects.inspected(binding.taskId, evidence.id, inspection.effectsStopped === true)
+    for (const { key, revision, value } of this.#uncertainChecks(binding.taskId)) {
+      this.store.writeDocument(key, revision, { ...value, inspectionEvidence: evidence.id })
+    }
+    // Persist inspection of unfinished context operations before opening the
+    // gate. A subsequent process must not rediscover them as uninspected.
+    for (const [prefix, unfinished] of [['context-recovery:', 'started'], ['task-checkpoint:', 'prepared'], ['worker-delivery:', 'prepared']] as const) {
+      for (const id of this.store.listDocumentIds(`${prefix}${binding.taskId}:`)) {
+        const row = this.store.readDocument(id)!, value = row.value as { state?: string; briefRevision?: number }
+        if (value.state !== unfinished) continue
+        const notApplied = prefix === 'worker-delivery:' && (value.briefRevision ?? 0) > (this.#runtime(binding.taskId).briefRevision ?? 0)
+        this.store.writeDocument(id, row.revision, { ...value, state: notApplied ? 'not-applied-after-interruption' : 'inspected-after-interruption',
+          inspectionEvidence: evidence.id, inspectedAt: new Date().toISOString() })
+      }
+    }
+    if (lease) this.leases.release(lease)
+    this.#held.delete(binding.taskId)
+    if (state.lease) this.append(binding.taskId, 'lease/released', { workspaceId: state.lease.workspaceId, generation: state.lease.generation })
+    if (state.control.outcomeUnknown) this.append(binding.taskId, 'effects/reconciled', { snapshot: snapshot.id, evidenceRef: evidence.id, quiescent: true })
+    if (state.control.recovering) this.append(binding.taskId, 'recovery/reconciled', { snapshot: snapshot.id, evidenceRef: evidence.id })
+    if (this.state(binding.taskId).control.mode !== 'paused') this.append(binding.taskId, 'task/paused', { reason: 'Effects inspected; resume when ready' })
+    this.modelControl.reconcileDelivery(agent, binding, evidence.id)
+    this.#trackingErrors.delete(binding.taskId)
+    if (recorded) this.#saveRuntime({ ...this.#runtime(binding.taskId), background: false })
   }
 
   #tools(scope: Context, agent: Agent, role: Role): readonly (() => void)[] {

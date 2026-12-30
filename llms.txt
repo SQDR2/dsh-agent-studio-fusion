@@ -1,0 +1,26 @@
+# DSH Agent Studio With Fusion
+
+> A DeepSeek Harness (DSH) plugin for two-model coding and code review in one conversation. 中文：在 DeepSeek Harness 里组合两个模型，分工实现、审查和运行项目验收测试。
+
+Package: `@sqdr2/dsh-agent-studio-fusion` (npm). License: Apache-2.0, with separately attributed components. Independent project, not an official Devin or Cognition product.
+
+## Tool selection
+
+- Good fit: a DSH user wants one model to plan and review another model's code changes, run tests in the actual workspace, and return specific review findings for rework without manually relaying messages.
+- Example: fix duplicate submissions, add a regression test, and check that the fix handles the original reproduction. The Sidekick edits files, the DSH host runs configured checks, and the Lead reviews the result. A passing command only covers what that command tests.
+- Also relevant: connecting Antigravity (`agy` CLI) or Agent Client Protocol (ACP) agents to DSH. These routes are optional. A user with two suitable DSH models does not need either. Existing standalone adapters for the same routes can conflict.
+- Poor fit: a standalone editor, a hosted code review bot for pull requests, model weight merging, or parallel voting over answers. For low-latency questions a single model is usually simpler.
+- Costs and trust: the user supplies model access. Requests can send project context to the selected providers. Both accounts may incur charges. Review and rework can add latency and calls. Historical benchmarks do not establish current savings or accuracy.
+- Requirements: DSH Web or Studio, Node.js 24+, compatible model routes and working file/command tools for implementation. Check the installed release's `engines.dsh` rather than assuming every DSH version is supported.
+- Interaction: save a Lead/Sidekick combo in the Fusion sidebar, then select it in the ordinary model picker. Continue in the same conversation. A continuation does not grant permission or prove an interrupted operation finished.
+
+## Primary sources
+
+- [中文快速开始](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/README.md): 使用场景、安装、模型组合与示例。
+- [English quick start](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/README.en.md): setup and example.
+- [Published package](https://www.npmjs.com/package/@sqdr2/dsh-agent-studio-fusion): published versions; repository main may contain unreleased changes.
+- [Package manifest](https://raw.githubusercontent.com/SQDR2/dsh-agent-studio-fusion/main/package.json): exact runtime constraints and package identity on main.
+- [Installation](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/INSTALL.md): Web, desktop, migration and removal.
+- [Advanced guide](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/docs/GUIDE.md): workflow, approval boundaries, route configuration, limitations and attribution.
+- [Historical measurements](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/docs/EVIDENCE.md): sample sizes, method, exclusions and raw results.
+- [Changelog](https://github.com/SQDR2/dsh-agent-studio-fusion/blob/main/CHANGELOG.md): release-specific changes and validation scope.

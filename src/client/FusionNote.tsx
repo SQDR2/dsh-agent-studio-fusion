@@ -28,7 +28,7 @@ export function FusionNote({ sessionId, task, lang }: { sessionId: string; task:
       setText(''); setStatus('sent')
     } catch { setStatus('error') }
   }
-  return <details className="fusion-recovery">
+  return <details className="fusion-note">
     <summary>{t('发送定向意见', 'Send directed feedback')}</summary>
     <fieldset disabled={busy}>
       <select aria-label={t('目标成员', 'Team member')} value={target} onChange={e => { reset(); setTarget(e.target.value) }}>

@@ -14,7 +14,6 @@ import type { ModelModality } from '@deepseek-ai/dsh-llm'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { FusionCatalogAdapter, FUSION_PROVIDER, FUSION_MODEL, installNativeFusionSelection } from './host/native-selection.js'
@@ -48,6 +47,7 @@ import { prepareToolSeam } from './host/tool-seam.js'
 export * from './index.js'
 
 export const name = 'dsh-agent-studio-fusion'
+// The bundled Antigravity route still registers /agy through commands.
 export const inject = ['agents', 'sessions', 'llm', 'tools', 'subagents', 'systemPrompt', 'sessionQuery', 'commands', 'agentDefaultModel', 'tokenMeter']
 // The ACP route set is part of this plugin's own config: `acp.agents` maps a provider
 // route to the agent command that serves it. An absent block means no ACP routes.
@@ -503,41 +503,6 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     // reloaded. Keep answering it from the same handler; nothing new uses it.
     { path: LEGACY_FUSION_API_PATH, handler: apiHandler },
   ])
-  ctx.effect(() => ctx.commands.register({ name: 'fusion', description: bi('Fusion 状态、暂停、恢复与退出（不调用模型）', 'Fusion status, pause, resume and exit (no model call)'),
-    input: { hint: bi('status | pause | resume | recover [--effects-stopped] <检查记录> | off', 'status | pause | resume | recover [--effects-stopped] <inspection note> | off') },
-    handler: async invocation => {
-      const [action = 'status', ...note] = invocation.rawInput.trim().split(/\s+/)
-      try {
-        const binding = bindings.read(invocation.agent.id)?.binding
-        if (!binding?.selected) return { kind: 'success', text: bi('当前会话未启用 Fusion。请在模型选择器中选择一个 Fusion 组合。', 'Fusion is not selected in this conversation. Choose a Fusion combo in the model menu.') }
-        if (action === 'status' || action === '') {
-          const controller = await getRuntime({ profile: binding.profile, prompts: binding.prompts })
-          const state = store.load(binding.taskId)!
-          const unfinishedEffects = controller.effects.pending(binding.taskId).map(({ record }) => ({ role: record.role, tool: record.toolName }))
-          return { kind: 'success', text: JSON.stringify({ taskId: state.taskId, phase: state.phase, verification: state.verification,
-            control: state.control, workerId: state.acceptedChild,
-            unfinishedEffects, ...(unfinishedEffects.length ? { recoveryHint: bi('请核对中断的工具操作，确认对应命令及子进程已停止；Host 退出不代表这些操作已结束。', 'Check the interrupted tool operations and confirm their commands and child processes stopped; a Host exit does not end them.') } : {}) }, null, 2) }
-        }
-        const controller = await getRuntime({ profile: binding.profile, prompts: binding.prompts })
-        if (action === 'pause') { controller.modelControl.cancel(binding); await controller.pause(invocation.agent) }
-        else if (action === 'resume') {
-          const authorizationId = needsBudget(binding.profile) ? budget.check(effectiveRoutes(binding)).authorizationId : 'native-account'
-          if (binding.profile.interactionMode === 'model-like') await controller.modelControl.continue(binding.sessionId, binding.taskId,
-            store.readDocument(`model-control:${binding.sessionId}`)?.revision ?? 0)
-          else await controller.resume(invocation.agent, authorizationId)
-        } else if (action === 'recover') await controller.reconcile(invocation.agent, { commandId: invocation.commandId,
-          effectsStopped: note[0] === '--effects-stopped', note: (note[0] === '--effects-stopped' ? note.slice(1) : note).join(' ') })
-        else if (action === 'off') {
-          await controller.clear(invocation.agent)
-          const sessionController = ctx.get('sessionController') as { selectModel: (opts: unknown) => Promise<any> } | undefined
-          if (sessionController) {
-            await sessionController.selectModel({ sessionId: SessionId(invocation.agent.id), ...binding.profile.lead })
-          }
-        }
-        else throw new Error(bi('使用 /fusion status、pause、resume、recover <检查记录> 或 off', 'Use /fusion status, pause, resume, recover <inspection note> or off'))
-        return { kind: 'success', text: action === 'resume' ? binding.profile.interactionMode === 'model-like' ? bi('已通过原生收件箱提交一次继续操作。', 'One continuation was submitted through the native inbox.') : bi('Fusion 已恢复。发送下一条消息继续当前任务。', 'Fusion resumed. Send a message to continue the task.') : bi(`Fusion ${action} 已完成。`, `Fusion ${action} done.`) }
-      } catch (error) { return { kind: 'error', text: error instanceof Error ? error.message : String(error) } }
-    } }))
   ctx.effect(() => async () => { if (creating) await creating.catch(() => undefined); if (runtime) await runtime.close(); store.close() })
   // Warm only configuration/scopes; initialization performs no inference.
   try { await getRuntime(await primaryProfile()) }

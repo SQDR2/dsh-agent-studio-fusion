@@ -89,6 +89,12 @@ describe('pre-rename compatibility', () => {
     expect(FUSION_SOURCE_KINDS).toHaveLength(4)
   })
 
+  it('does not advertise a Fusion slash command in the composer', () => {
+    const host = readFileSync(join(root, 'src/dsh-agent-studio-fusion.ts'), 'utf8')
+    expect(host).not.toMatch(/commands\.register\(\s*\{\s*name:\s*['"]fusion['"]/)
+    expect(host).not.toContain('--effects-stopped')
+  })
+
   it('keeps the previous HTTP path answerable for a tab holding the old bundle', () => {
     const host = readFileSync(join(root, 'src/dsh-agent-studio-fusion.ts'), 'utf8')
     expect(host).toContain('FUSION_API_PATH, handler: apiHandler')

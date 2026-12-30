@@ -2275,6 +2275,57 @@ describe('owned native background commands', () => {
 })
 
 describe('a gated task still answers', () => {
+  it.each([true, false])('checks exact ownership of a historical SIGABRT before resuming: %s', async owned => {
+    const { parent, coordinator, taskId, store } = await setup([textResponse('Checked.')], undefined, { modelLike: true })
+    const callId = 'fusion-check-62d0a003-40dc-443d-8231-da1761aea4cc'
+    const key = `check-invocation:${taskId}:${callId}`
+    store.writeDocument(key, 0, { evidence: { taskId, actor: parent.id, nativeToolCallId: callId, operationId: callId, state: 'outcome-unknown' } })
+    coordinator.append(taskId, 'effect/outcome-unknown', { operationId: callId, reason: 'interrupted check' })
+    parent.session.append('job/settled', { owner: owned ? parent.id : 'another-session', kind: shellTool, jobId: 'job-test',
+      toolCall: { callId, rootCallId: callId }, label: 'test', startedAt: 10, finishedAt: 20, cause: 'producer',
+      status: 'killed', producerReported: true, detail: 'signal: SIGABRT' } as never)
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+    await parent.whenIdle()
+    expect(coordinator.state(taskId).control.outcomeUnknown).toBe(!owned)
+    expect(Boolean((store.readDocument(key)!.value as { inspectionEvidence?: string }).inspectionEvidence)).toBe(owned)
+  })
+
+  it.each(['confirm', 'skip', 'stale'])('uses a scoped native question for uncertain results: %s', async choice => {
+    const { ctx, parent, coordinator, taskId, store } = await setup([textResponse('Checking the previous result.')], undefined, { modelLike: true })
+    coordinator.append(taskId, 'effect/outcome-unknown', { operationId: 'uncertain-op', reason: 'interrupted command' })
+    const ask = vi.fn(async ({ questions: [question] }) => {
+      if (choice === 'stale') coordinator.append(taskId, 'task/paused', { reason: 'a newer stop' })
+      return { answers: [{ id: question.id, selected: choice === 'skip' ? [] : [question.options[1].label] }] }
+    })
+    const get = ctx.get.bind(ctx)
+    const stub = vi.spyOn(ctx, 'get').mockImplementation(((key: string) => key === 'userQuestions' ? { ask } : get(key as never)) as typeof ctx.get)
+    try {
+      parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }))
+      await parent.whenIdle()
+      expect(ask).toHaveBeenCalledOnce()
+      expect(coordinator.state(taskId).control.outcomeUnknown).toBe(choice !== 'confirm')
+      expect(store.events(taskId).filter(event => event.type === 'effects/reconciled')).toHaveLength(choice === 'confirm' ? 1 : 0)
+    } finally { stub.mockRestore() }
+  })
+
+  it('keeps a synthetic wake from resuming a pause', async () => {
+    const { parent, coordinator, adapter, taskId } = await setup([textResponse('Should not run')], undefined, { modelLike: true })
+    await coordinator.pause(parent)
+    parent.followup(createUserMessage({ source: { kind: 'plugin:background', form: 'notice', summary: 'wake' }, content: [{ type: 'text', text: '继续' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests).toHaveLength(0)
+    expect(coordinator.state(taskId).control.mode).toBe('paused')
+  })
+
+  it.each(['user', 'composer-plus-continue', 'plugin:composer-plus-continue'])('resumes once from a fresh %s message without a separate command', async kind => {
+    const { parent, coordinator, adapter, taskId, store } = await setup([textResponse('Ready.')], undefined, { modelLike: true, files: true })
+    await coordinator.pause(parent)
+    parent.followup(createUserMessage({ source: { kind } as never, content: [{ type: 'text', text: kind === 'user' ? '继续，但先解释进度' : '继续' }] }))
+    await parent.whenIdle()
+    expect(adapter.requests).toHaveLength(1)
+    expect(store.events(taskId).filter(event => event.type === 'task/resumed')).toHaveLength(1)
+  })
+
   /**
    * An inspection gate has no panel control that lifts it. Refusing the whole turn gave neither an
    * answer nor a way forward — the model never ran, so the turn ended in milliseconds with nothing
@@ -2309,7 +2360,7 @@ describe('a gated task still answers', () => {
     expect(adapter.requests.length, tail).toBe(before + 2)
     const results = toolResults(parent).slice(-3).map(result => JSON.stringify(result.message.content)).join('\n')
     expect(results).toContain('return a - b')
-    expect(results).toContain('/fusion recover')
+    expect(results).not.toContain('/fusion ')
     expect(results).toContain('execution is gated')
     // Nothing effectful ran and the gate is still closed.
     expect(coordinator.state(taskId).control.recovering).toBe(true)
@@ -2816,7 +2867,7 @@ describe('complete native Fusion workflow', () => {
     await parent.whenIdle()
     expect(adapter.requests).toHaveLength(2)
     if (stage === 'return') await expect(coordinator.reconcile(parent, { commandId: 'insufficient',
-      note: 'The local journal is writable again; the workspace is available.' })).rejects.toThrow('--effects-stopped')
+      note: 'The local journal is writable again; the workspace is available.' })).rejects.toThrow('尚未确认停止')
     await coordinator.reconcile(parent, { commandId: 'inspected-journal-failure', effectsStopped: stage === 'return',
       note: 'Inspected the settled native command, calc.py and the counted effect; no command is live. The journal is writable again.' })
     expect(coordinator.state(taskId).control).toMatchObject({ mode: 'paused', recovering: false })
@@ -3192,6 +3243,34 @@ describe('complete native Fusion workflow', () => {
     expect(store.listDocumentIds(`check-invocation:${taskId}:`)).toHaveLength(1)
     expect(store.listDocumentIds(`usage:${taskId}:`)).toHaveLength(5)
     expect(state.acceptedReview?.ticket.subject.snapshot).toBe(state.lastSnapshot)
+  })
+
+  it('keeps a signal-terminated acceptance check reviewable without effect recovery', async () => {
+    const { ctx, parent, coordinator, store, taskId } = await setup([
+      delegate(), textResponse('The build stopped with SIGABRT and needs correction.'),
+    ], [edit(), report()], { files: true })
+    const remove = ctx.on('tools/execute', async (exec, next) => {
+      if (exec.name === shellTool && String(exec.callId).startsWith('fusion-check-')) {
+        return { isError: false, content: [], value: {
+          kind: 'foreground', cwd: exec.agent!.session.header.cwd, timeoutMs: 5_000,
+          exitCode: null, signal: 'SIGABRT', timedOut: false, aborted: false,
+          stdout: { text: '', truncated: false },
+          stderr: { text: 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory', truncated: false },
+        } }
+      }
+      return next()
+    }, { prepend: true })
+    cleanups.push(async () => remove())
+    parent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Correct addition.' }] }))
+    await parent.whenIdle()
+    const state = coordinator.state(taskId)
+    expect(state, JSON.stringify(toolResults(parent))).toMatchObject({
+      phase: 'REVIEWING', verification: 'unverified', control: { recovering: false, outcomeUnknown: false },
+    })
+    expect(store.events(taskId).some(event => event.type === 'effect/outcome-unknown')).toBe(false)
+    const invocations = store.listDocumentIds(`check-invocation:${taskId}:`).map(id => store.readDocument(id)!.value)
+    expect(invocations).toMatchObject([{ evidence: { state: 'cancelled', exitCode: null } }])
+    expect(JSON.stringify(toolResults(parent))).toContain('review-ready')
   })
 
   it('keeps a failing candidate incomplete and reworks the same native child', async () => {

@@ -3,7 +3,6 @@ import type { FusionStatus } from '../status.js'
 import { tr, useLang } from './i18n.js'
 import { useFusionStatus } from './status-polling.js'
 import { PendingPlan, usePlanAnchor } from './FusionPlanCard.js'
-import { FusionRecovery } from './FusionRecovery.js'
 import { CollaborationPages } from './FusionCollaboration.js'
 import { FUSION_API_PATH } from '../identity.js'
 import type { CollaborationRecord } from '../status.js'
@@ -42,7 +41,7 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
   const [nativePopover, setNativePopover] = useState(false)
   const stage = lang === 'en' ? task.stageEn ?? task.stage : task.stage
   const detail = lang === 'en' ? task.detailEn : task.detail
-  const phase = pending ? tr(lang, '待确认', 'Review plan') : task.attention ? tr(lang, '需要处理', 'Needs attention')
+  const phase = pending ? tr(lang, '待确认', 'Review plan')
     : task.stage === '完成' ? tr(lang, '已完成', 'Completed') : task.stage === '已取消' ? tr(lang, '已取消', 'Cancelled')
     : task.stage === '历史' ? tr(lang, '历史', 'History') : lang === 'zh' && ['执行', '分析'].includes(stage) ? `${stage}中` : stage
   const label = `${tr(lang, '协作', 'Collaboration')} · ${phase}`
@@ -161,8 +160,6 @@ function Progress({ sessionId, task, records, historical }: { sessionId: string;
         <strong>{stage}</strong>{detail && <p>{detail}</p>}
         {task.models && <p>Lead · {task.models.lead.model}{task.workerId && <><br/>Sidekick · {task.models.worker.model}</>}</p>}
         {task.collaboration && <CollaborationPages key={task.id} lang={lang} sessionId={sessionId} taskId={task.id} live={{ view: task.collaboration }} />}
-        {task.modelControl && task.attention && <details><summary>{tr(lang, '恢复选项', 'Recovery options')}</summary>
-          {opened && <FusionRecovery sessionId={sessionId} task={task as Task} />}</details>}
       </>}
     </div>
   </>

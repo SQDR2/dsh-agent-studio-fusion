@@ -374,10 +374,41 @@ export class NativeModelControl {
     if (!view || !wait || wait.taskId !== binding.taskId || !LEAD_RECOVERABLE.includes(wait.code)) return false
     return (view.leadRecoveries?.taskId === binding.taskId ? view.leadRecoveries.count : 0) >= LEAD_RECOVERIES
   }
+  /** Only a claimed human turn, never a timer or a model wake, can resume a pause. */
+  admitChat(binding: SessionBinding, retry: boolean): boolean {
+    if (this.#closed || this.#locks.has(binding.sessionId)) return false
+    const view = readModelControl(this.store, binding)
+    if (!view) return this.callbacks.settled(binding)
+    const taskId = binding.taskId
+    if (!this.admission(binding, view, taskId, { explicit: true }).ok) return false
+    const lead = view.waits.lead
+    if (lead?.taskId === taskId && (beforeRetry(lead) || (hardWait(lead.code) && !retry))) return false
+    const waits = { ...view.waits }
+    if (lead?.taskId === taskId) delete waits.lead
+    if (retry && waits.worker?.taskId === taskId && hardWait(waits.worker.code) && !beforeRetry(waits.worker)) delete waits.worker
+    if (waits.lead !== lead || waits.worker !== view.waits.worker) {
+      this.write({ ...view, waits, recoveryEpoch: (view.recoveryEpoch ?? 0) + 1 })
+    }
+    return true
+  }
   blocked(binding: SessionBinding, role: Role): string | undefined {
     const view = readModelControl(this.store, binding)
     if (pendingDelivery(view)) return 'Fusion continuation is pending local delivery confirmation'
-    return view?.waits[role]?.taskId === binding.taskId ? `${role} is paused (${view.waits[role]!.code}); use local Fusion controls to continue` : undefined
+    return view?.waits[role]?.taskId === binding.taskId ? `${role} is paused (${view.waits[role]!.code})` : undefined
+  }
+  /** A fresh claimed message supersedes an interrupted local delivery; never send the old one. */
+  settlePriorDelivery(agent: Agent, binding: SessionBinding): boolean {
+    if (this.#closed || this.#locks.has(binding.sessionId)) return false
+    const view = readModelControl(this.store, binding)
+    if (!pendingDelivery(view)) return true
+    const operation = view!.operation!
+    if (operation.taskId !== binding.taskId || !this.callbacks.settled(binding)) return false
+    const evidence = this.store.putArtifact(binding.taskId, Buffer.from(JSON.stringify({
+      kind: 'native-inbox-inspection', operationId: operation.id, messageId: operation.message?.id,
+      through: agent.session.snapshotEvents().at(-1)?.seq, replayed: false,
+    })), 'application/json')
+    this.reconcileDelivery(agent, binding, evidence.id)
+    return true
   }
   reconcileDelivery(agent: Agent, binding: SessionBinding, evidenceId: string) {
     const view = readModelControl(this.store, binding), operation = view?.operation
@@ -469,7 +500,7 @@ export class NativeModelControl {
     if (state) {
       if (state.control.mode === 'completed' || state.control.mode === 'cancelled') return { ok: false, reason: bi('任务已结束', 'The task has ended') }
       if (state.control.mode === 'stop-requested') return { ok: false, reason: bi('用户已请求停止该任务', 'The user requested that this task stop') }
-      if (state.control.recovering || state.control.outcomeUnknown) return { ok: false, reason: bi('中断的操作尚未核对，请先使用 /fusion recover', 'Interrupted operations are not inspected; use /fusion recover first') }
+      if (state.control.recovering || state.control.outcomeUnknown) return { ok: false, reason: bi('上次操作的结果尚未确认，不会重复执行', 'The previous result is uncertain; nothing will be replayed') }
       if (state.control.pendingApprovalIds.length) return { ok: false, reason: bi('还有待处理的原生审批，继续不会代替批准', 'A native approval is pending; continuing does not approve it') }
       if (state.control.budgetBlocked) return { ok: false, reason: bi('预算已阻止继续', 'The budget blocks continuing') }
       if (!opts.explicit && state.control.mode !== 'running') return { ok: false, reason: bi('用户主动暂停或停止了任务，自动继续不会恢复它', 'The user paused or stopped the task; an automatic continuation does not resume it') }
@@ -523,7 +554,7 @@ export class NativeModelControl {
       const state = this.store.load(binding.taskId)
       const operation = { id: randomUUID(), taskId, state: 'prepared' as const, ...(state?.acceptedChild ? { childId: state.acceptedChild } : {}) }
       const message = createUserMessage({ content: [{ type: 'text', text: `Continue the existing Fusion task ${taskId} from its saved state. Read fusion_read_state if needed. Preserve accepted constraints and inspect uncertain effects before replay. Local continuation operation: ${operation.id}.` }],
-        source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: bi('用户通过 Fusion 控件继续当前任务', 'The user continued the task from the Fusion controls') } })
+        source: { kind: FUSION_SOURCE_KIND, form: 'notice', summary: bi('继续当前任务', 'Continue the current task') } })
       view = { ...view, epoch: view.epoch + (change ? 1 : 0), recoveryEpoch: (view.recoveryEpoch ?? 0) + 1,
         routes: change ? { ...view.routes, [change.role]: change.route } : view.routes,
         waits: change ? Object.fromEntries(Object.entries(view.waits).filter(([role]) => role !== change.role)) : {},

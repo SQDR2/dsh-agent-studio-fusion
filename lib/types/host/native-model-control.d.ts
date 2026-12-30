@@ -183,7 +183,11 @@ export declare class NativeModelControl {
     leadRecover(binding: SessionBinding, role: Role): boolean;
     /** The role stalled again after the Lead already redirected it LEAD_RECOVERIES times this task. */
     recoveriesExhausted(binding: SessionBinding, role: Role): boolean;
+    /** Only a claimed human turn, never a timer or a model wake, can resume a pause. */
+    admitChat(binding: SessionBinding, retry: boolean): boolean;
     blocked(binding: SessionBinding, role: Role): string | undefined;
+    /** A fresh claimed message supersedes an interrupted local delivery; never send the old one. */
+    settlePriorDelivery(agent: Agent, binding: SessionBinding): boolean;
     reconcileDelivery(agent: Agent, binding: SessionBinding, evidenceId: string): void;
     failure(binding: SessionBinding, role: Role, failure: LlmFailure, detail?: FailureDetail): void;
     private require;

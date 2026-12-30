@@ -40,6 +40,17 @@ describe('Lead prompt contract', () => {
     expect(LEAD.model).toMatch(/arrives while a handoff is running/)
   })
 
+  it('continues in chat without treating a message as evidence or permission to replay', () => {
+    for (const [variant, text] of Object.entries(LEAD)) {
+      expect(text, variant).not.toMatch(/\/fusion\b|--effects-stopped|Fusion controls|继续一次/)
+      expect(text, variant).toMatch(/ordinary chat|普通消息/)
+      expect(text, variant).toMatch(/Never invent|不得编造/)
+      expect(text, variant).toMatch(/never replay|不得重放/i)
+      expect(text, variant).toMatch(/business decision|业务决定/)
+      expect(text, variant).toMatch(/memory settings|内存设置/)
+    }
+  })
+
   it('still names the orchestration tools it must use', () => {
     for (const [variant, text] of Object.entries(LEAD)) {
       expect(text, variant).toContain('fusion_delegate')

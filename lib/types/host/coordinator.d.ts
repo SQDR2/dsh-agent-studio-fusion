@@ -66,19 +66,8 @@ export interface CoordinatorOptions {
 }
 /** At least a sentence that is not a stock stub. */
 export declare function substantiveReview(reason: string): boolean;
-/**
- * What the conversation says when Fusion rejects a step before any request.
- * It gives the reason the user can act on: the same pause that made every later
- * turn end at once, plus the local controls that actually lift it.
- * @param role - Role whose next request the gate refused.
- * @param reason - The Host's own gate explanation.
- * @param reconcile - The gate is the interrupted-effects one, which the recovery panel's
- *   own controls cannot lift. That panel disables "Continue once" while it waits for the
- *   inspection (`FusionRecovery` disables its fieldset on `recovering`), so advice to use it
- *   sent the user in a circle: every click queued another empty continuation and every turn
- *   ended at once (session-6fdb5c73). Name the command that does lift it.
- */
-export declare function blockedNoticeText(role: Role, reason: string, reconcile?: boolean): string;
+/** Keep internal phases and recovery controls out of the conversation. */
+export declare function blockedNoticeText(_role: Role, reason: string, reconcile?: boolean): string;
 type LooseCheck = {
     command: string;
     id?: string;
@@ -279,7 +268,7 @@ export declare class FusionCoordinator {
     }[]): Promise<string>;
     pause(agent: Agent): Promise<void>;
     resume(agent: Agent, authorizationId: string): Promise<void>;
-    /** Human command only. Never exposed as an LLM tool or triggered by a dead PID alone. */
+    /** Human inspection only. Never exposed as an LLM tool or triggered by a dead PID alone. */
     reconcile(agent: Agent, inspection: {
         commandId: string;
         note: string;

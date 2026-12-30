@@ -27,7 +27,7 @@ export interface FusionScopeCallbacks {
   /** All independent pause, budget, recovery and unknown-effect gates are checked here. */
   canAccess?(agent: Agent, binding: SessionBinding, role: Role, readOnly?: boolean): string | undefined
   /** Shared gates plus limits that apply only to admitting a new generation. */
-  prepareRequest?(agent: Agent, binding: SessionBinding, role: Role, signal: AbortSignal): Promise<void | UserMessage>
+  prepareRequest?(agent: Agent, binding: SessionBinding, role: Role, signal: AbortSignal, messages: readonly UserMessage[]): Promise<void | UserMessage>
   canRequest(agent: Agent, binding: SessionBinding, role: Role): string | undefined
   /**
    * Report a gate that rejects the next step. A rejected step never reaches the
@@ -175,7 +175,7 @@ export class NativeFusionScopes {
         this.callbacks.blockedNotice?.(agent, entry.binding, role, this.failure(agent), userSent)
         return { kind: 'reject' }
       }
-      const guidance = await this.callbacks.prepareRequest?.(agent, entry.binding, role, payload.signal)
+      const guidance = await this.callbacks.prepareRequest?.(agent, entry.binding, role, payload.signal, payload.messages ?? [])
       payload.signal.throwIfAborted()
       const blocked = this.callbacks.canRequest(agent, entry.binding, role)
       if (blocked) {
@@ -233,7 +233,7 @@ export class NativeFusionScopes {
       // A request is not an effect: a gated Lead keeps reading, inspecting and answering, while
       // effectful tools stay closed in the coordinator's tool gate.
       this.assertReady(requesting, role === 'lead')
-      const guidance = await this.callbacks.prepareRequest?.(requesting, entry.binding, role, signal)
+      const guidance = await this.callbacks.prepareRequest?.(requesting, entry.binding, role, signal, [])
       signal.throwIfAborted()
       const reason = this.callbacks.canRequest(requesting, entry.binding, role)
       if (reason) throw new Error(reason)

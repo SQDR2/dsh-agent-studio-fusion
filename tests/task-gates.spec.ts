@@ -128,9 +128,9 @@ describe('a gated task still lets the Lead read', () => {
   it('refuses an effectful Lead dispatch and names the control that lifts it', () => {
     const paused = gatedDispatchProblem({ role: 'lead', readOnly: false, phase: 'PAUSED', recovering: false })
     expect(paused).toContain('PAUSED')
-    expect(paused).toContain('/fusion resume')
+    expect(paused).toContain('new user message')
     const recovering = gatedDispatchProblem({ role: 'lead', readOnly: false, phase: 'RECOVERING', recovering: true })
-    expect(recovering).toContain('/fusion recover')
+    expect(recovering).toContain('interrupted operation')
   })
 
   it('still refuses every Sidekick dispatch', () => {
@@ -143,9 +143,9 @@ describe('a gated task still lets the Lead read', () => {
   it('stops a gated turn after its one refused effect, naming the next step', () => {
     const paused = gatedTurnStopped({ recovering: false, phase: 'PAUSED' })
     expect(paused).toContain('already reached that limit')
-    expect(paused).toContain('/fusion resume')
+    expect(paused).toContain('new user message')
     expect(paused).toContain('do not retry')
-    expect(gatedTurnStopped({ recovering: true, phase: 'RECOVERING' })).toContain('/fusion recover')
+    expect(gatedTurnStopped({ recovering: true, phase: 'RECOVERING' })).toContain('interrupted operation')
   })
 })
 

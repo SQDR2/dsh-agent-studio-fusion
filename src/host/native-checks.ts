@@ -416,7 +416,8 @@ async function collectPromotedCheck(
       jobs.kill(jobId, owner, reason)
       const stopped = await jobs.wait(jobId, PROMOTED_KILL_WAIT_MS, owner)
       drain()
-      if (stopped.status !== 'running' && stopped.status !== 'stopping') {
+      // A failed cancellation can leave the process alive (see NativeEffects).
+      if (stopped.status === 'killed' || stopped.status === 'completed') {
         try { jobs.remove(jobId, owner) } catch { /* already gone */ }
         return true
       }
@@ -537,14 +538,18 @@ async function invokeCheck(input: CheckInput, check: FrozenCheck, before: Worksp
   const nativeForeground = !result.isError && raw?.kind === 'foreground'
   const completed = nativeForeground && raw.aborted === false && raw.timedOut === false
     && raw.signal === null && typeof raw.exitCode === 'number'
+  // DSH returns a foreground signal only after process settlement. Like a killed
+  // promoted job, it cannot prove acceptance but needs no effect recovery.
+  const killed = nativeForeground && raw.exitCode === null && typeof raw.signal === 'string' && /^SIG[A-Z0-9]+$/.test(raw.signal)
   const outText = typeof stdout?.text === 'string' ? stdout.text : ''
-  const errText = typeof stderr?.text === 'string' ? stderr.text : JSON.stringify(result.content)
+  const diagnostic = typeof stderr?.text === 'string' ? stderr.text : JSON.stringify(result.content)
+  const errText = killed ? `${diagnostic}\n[signal: ${raw.signal}]` : diagnostic
   // No `after` snapshot here: the batch takes it once every command has finished.
   const evidence: ToolEvidence = { ...started,
     exitCode: completed ? Number(raw.exitCode) : null, endedAt: new Date().toISOString(),
     stdout: store.putArtifact(order.taskId, Buffer.from(outText), 'text/plain'),
     stderr: store.putArtifact(order.taskId, Buffer.from(errText), 'text/plain'),
-    state: completed ? 'completed' : signal.aborted ? 'cancelled' : 'outcome-unknown' }
+    state: completed ? 'completed' : killed || signal.aborted ? 'cancelled' : 'outcome-unknown' }
   return { key, evidence, text: `${outText}\n${errText}`, truncated: Boolean(stdout?.truncated || stderr?.truncated), before }
 }
 

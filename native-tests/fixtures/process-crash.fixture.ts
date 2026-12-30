@@ -163,7 +163,7 @@ it('runs only inside its owned crash harness', async () => {
     expect(readFileSync(join(workspace, 'effects.txt'), 'utf8')).toBe(kind === 'worker-effect' ? '# effect\n' : '')
     if (kind === 'live-command') {
       expect(coordinator.effects.pending(taskId)).toHaveLength(1)
-      await expect(coordinator.reconcile(parent, { commandId: 'insufficient-inspection', note: 'The old Host process is dead and the workspace was inspected.' })).rejects.toThrow('--effects-stopped')
+      await expect(coordinator.reconcile(parent, { commandId: 'insufficient-inspection', note: 'The old Host process is dead and the workspace was inspected.' })).rejects.toThrow('尚未确认停止')
       expect(adapter.requests).toHaveLength(0)
       if (phase === 'observe') {
         if (windows) {

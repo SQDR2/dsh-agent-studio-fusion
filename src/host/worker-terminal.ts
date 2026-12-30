@@ -56,7 +56,7 @@ export function workerStopExplanation(code: string): { reasonCode: string; next:
   }
   return {
     reasonCode: 'worker-unavailable',
-    next: 'Explain which role is unavailable. Use local Fusion controls to continue or replace its model; do not retry delegation or take over automatically.',
+    next: 'Explain which role is unavailable. Wait for a new user instruction; do not retry delegation or take over automatically.',
   }
 }
 
@@ -162,8 +162,8 @@ export function boundedWorkerText(text: string | undefined, truncated?: boolean)
 /** Continue/switch is refused before the route is written. Say so when a switch was requested. */
 export function unsettledContinuationError(switching: boolean): { zh: string; en: string } {
   return switching
-    ? { zh: '中断的操作尚未确认结束，本次尚未切换模型。请先使用 /fusion recover <检查记录> 核对，再更换并继续。',
-      en: 'Interrupted operations are not confirmed finished, so this switch was not applied. Use /fusion recover <inspection note> first, then switch and continue.' }
-    : { zh: '中断的操作尚未确认结束，请先使用 /fusion recover 核对',
-      en: 'Interrupted operations are not confirmed finished; use /fusion recover first' }
+    ? { zh: '中断的操作尚未确认结束，本次尚未切换模型。不会自动重复执行。',
+      en: 'Interrupted operations are not confirmed finished, so this switch was not applied. Nothing will be replayed automatically.' }
+    : { zh: '中断的操作尚未确认结束，不会自动重复执行',
+      en: 'Interrupted operations are not confirmed finished; nothing will be replayed automatically' }
 }

@@ -121,8 +121,8 @@ export function gatedDispatchProblem(input: {
   if (input.role === 'lead' && input.readOnly) return undefined
   if (input.role !== 'lead') return `Fusion execution is gated: ${input.phase}`
   const remedy = input.recovering
-    ? 'record the inspection with /fusion recover <inspection note>'
-    : 'continue with /fusion resume (or the Fusion panel)'
+    ? 'confirm the interrupted operation has settled'
+    : 'wait for a new user message'
   return `Fusion execution is gated: ${input.phase}. Reading, inspecting and answering still work; to delegate, write files or run effectful tools, ${remedy} first.`
 }
 
@@ -137,8 +137,8 @@ export function gatedDispatchProblem(input: {
  */
 export function gatedTurnStopped(input: { readonly recovering: boolean; readonly phase: string }): string {
   const remedy = input.recovering
-    ? 'record the inspection with /fusion recover <inspection note>, then /fusion resume'
-    : '/fusion resume (or the Fusion panel) to continue'
+    ? 'confirm the interrupted operation has settled'
+    : 'receive a new user message'
   return `Fusion execution is gated: ${input.phase}, and this turn already reached that limit. Nothing else will run until you ${remedy}. Answer the user with what was read; do not retry.`
 }
 

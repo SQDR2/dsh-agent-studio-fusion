@@ -52,7 +52,8 @@ describe('client theme tokens', () => {
     expect(text).toContain('Action needed')
     expect(text).toContain('Sidekick paused')
     expect(text).toContain('等待额度')
-    expect(text).toContain('RATE_LIMIT')
+    expect(text).not.toContain('/fusion resume')
+    expect(text).not.toContain('RATE_LIMIT')
     expect(text).not.toContain('18 requests')
   })
 
@@ -83,7 +84,7 @@ describe('client theme tokens', () => {
     expect(rendered).toContain(text.replaceAll('\n', '\\n'))
   })
 
-  it('uses the same tokens for recovery selects', async () => {
+  it('keeps the status summary styles theme-aware', async () => {
     const doc = new EventTarget()
     Object.assign(doc, { visibilityState: 'visible', addEventListener: doc.addEventListener.bind(doc), removeEventListener: doc.removeEventListener.bind(doc) })
     vi.stubGlobal('document', doc)
@@ -102,6 +103,8 @@ describe('client theme tokens', () => {
     roots.push(root)
     const css = styleText(root)
     expect(css).not.toContain('--dsw-alias-bg-page-primary')
-    expect(css).toContain('.fusion-recovery :is(select,input,option,optgroup){background-color:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)')
+    expect(css).toContain('.fusion-status{margin:8px 12px;color:var(--dsw-alias-label-primary)')
+    expect(css).not.toContain('fusion-recovery')
+    expect(css).not.toContain('Recovery options')
   })
 })
