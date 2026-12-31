@@ -63,6 +63,10 @@ export declare function parseAgentImport(text: string, existingInput?: readonly 
 }): AgentImport;
 /** One atomic write storing every imported agent under `acp.agents`. */
 export declare function importOpsOf(entries: readonly AgentImportEntry[]): SettingsPathOpView[];
+/** One atomic write removing every named agent route from `acp.agents`. */
+export declare function removeOpsOf(routes: readonly string[]): SettingsPathOpView[];
+/** Route IDs defined in the composition base layer (cannot be deleted via user-layer `unset`). */
+export declare function inheritedRoutesOf(base: unknown): ReadonlySet<string>;
 export interface AcpFormSnapshot<T = any> {
     status: 'loading' | 'ready' | 'unavailable';
     value: T | undefined;

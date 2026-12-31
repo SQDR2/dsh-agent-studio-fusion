@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.14.0 — 2026-12-31
+
+- Add inline delete controls with two-step confirmation for configured ACP routes in the Fusion settings ACP section (`AcpSettingsGuide`), submitting atomic `unset` operations against `acp.agents` via DSH `ConfigForm.mutate` and showing an explicit Host restart notice on success.
+- Add `removeOpsOf` and `inheritedRoutesOf` helpers in `acp-import` so routes inherited from the composition base layer are tagged and protected from ineffective user-layer deletion, alongside read-only / unavailable guards.
+- Validated with a local build, type checking and 842 unit tests (96 files). Authenticated browser rendering was not tested.
+
 ## 1.13.0 — 2026-12-31
 
 - Add `auto`, `chat` and `card` plan approval modes. Lody ACP and headless Hosts can present plans in chat and resume the saved delegation or amendment on explicit confirmation. Web retains its plan cards. Set `DSH_FUSION_PLAN_APPROVAL=chat` to override detection for one Host process.
