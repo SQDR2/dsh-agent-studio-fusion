@@ -3,6 +3,8 @@ import { tr, useLang } from './i18n.js'
 import {
   parseAgentImport,
   importOpsOf,
+  removeOpsOf,
+  inheritedRoutesOf,
   useAcpConfigForm,
   existingRoutesOf,
   type AgentImport,
@@ -65,6 +67,10 @@ const styles = `
 .acp-btn-primary{border:1px solid var(--dsw-alias-border-l2);border-radius:18px;background:var(--dsw-alias-button-primary-fill,var(--dsw-alias-brand-primary,#1677ff));color:var(--dsw-alias-label-primary-foreground,#fff);padding:7px 18px;font:inherit;font-size:13px;cursor:pointer}
 .acp-btn-secondary{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
 .acp-btn-ghost{border:0;background:transparent;color:var(--dsw-alias-label-secondary);padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
+.acp-btn-danger{border:1px solid rgba(248,81,73,0.45);border-radius:8px;background:rgba(248,81,73,0.12);color:var(--dsw-alias-state-error-primary,#cf222e);padding:5px 12px;font:inherit;font-size:12px;font-weight:500;cursor:pointer}
+.acp-btn-danger:hover:not(:disabled){background:rgba(248,81,73,0.2)}
+.acp-btn-danger-ghost{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);padding:5px 12px;font:inherit;font-size:12px;cursor:pointer;transition:color .15s ease,border-color .15s ease,background-color .15s ease}
+.acp-btn-danger-ghost:hover:not(:disabled){color:var(--dsw-alias-state-error-primary,#cf222e);border-color:rgba(248,81,73,0.4);background:rgba(248,81,73,0.08)}
 .acp-guide button:disabled{opacity:.5;cursor:default}
 .acp-guide button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 .acp-banner{box-sizing:border-box;width:100%;padding:10px 12px;border-radius:6px;font-size:13px;line-height:19px;display:flex;flex-direction:column;gap:4px}
@@ -73,6 +79,8 @@ const styles = `
 .acp-banner-success{background:rgba(46,160,67,0.1);border:1px solid rgba(46,160,67,0.4);color:#2ea043}
 .acp-entries-list{display:flex;flex-direction:column;gap:8px}
 .acp-entry-row{padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-module-platform)}
+.acp-entry-row-body{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.acp-entry-actions{flex:none;display:flex;align-items:center;gap:6px}
 .acp-entry-checkbox-label{display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13px}
 .acp-entry-details{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 auto}
 .acp-entry-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -126,15 +134,19 @@ function translateIssue(reason: string, lang: 'zh' | 'en'): string {
 
 export function AcpSettingsGuide() {
   const lang = useLang()
-  const { status, value, user, revision, writable, form } = useAcpConfigForm()
+  const { status, value, base, user, revision, writable, form } = useAcpConfigForm()
 
   const [text, setText] = useState('')
   const [parsed, setParsed] = useState<AgentImport | null>(null)
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set())
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error' | 'warning'; message: string } | null>(null)
+  const [confirmingRoute, setConfirmingRoute] = useState<string | null>(null)
+  const [deletingRoute, setDeletingRoute] = useState<string | null>(null)
+  const [routeFeedback, setRouteFeedback] = useState<{ tone: 'success' | 'error' | 'warning'; message: string } | null>(null)
 
   const configuredRoutes = configuredRoutesOf({ value, user })
+  const inheritedRoutes = inheritedRoutesOf(base)
   const entries = parsed?.ok === true ? parsed.entries : []
   const selected = entries.filter(entry => !excluded.has(entry.route))
 
@@ -147,17 +159,19 @@ export function AcpSettingsGuide() {
     })
   }
 
-  const canImport =
+  const canMutate =
     status === 'ready' &&
     writable &&
     revision !== undefined &&
-    selected.length > 0 &&
     !busy &&
     form !== undefined
+
+  const canImport = canMutate && selected.length > 0
 
   const handleImport = async () => {
     if (!canImport || !form || revision === undefined) return
     setBusy(true)
+    setConfirmingRoute(null)
     setFeedback(null)
     try {
       const ops = importOpsOf(selected)
@@ -195,6 +209,51 @@ export function AcpSettingsGuide() {
     }
   }
 
+  const handleDelete = async (item: ConfiguredRouteItem) => {
+    if (!canMutate || !form || revision === undefined || inheritedRoutes.has(item.route)) return
+    setBusy(true)
+    setDeletingRoute(item.route)
+    setRouteFeedback(null)
+    try {
+      const ops = removeOpsOf([item.route])
+      const accepted = await form.mutate(ops, revision)
+      if (accepted) {
+        setConfirmingRoute(null)
+        setRouteFeedback({
+          tone: 'success',
+          message: tr(
+            lang,
+            `已从 dsh-fusion → acp.agents 删除 ACP 线路「${item.displayName}」（${item.route}）。`,
+            `Removed ACP route "${item.displayName}" (${item.route}) from dsh-fusion → acp.agents.`
+          ),
+        })
+      } else {
+        setConfirmingRoute(null)
+        setRouteFeedback({
+          tone: 'error',
+          message: tr(
+            lang,
+            'Host 拒绝了配置删除（配置版本可能已过期或被外部修改），未应用更改。请刷新后重试。',
+            'Host rejected the route removal (configuration may be stale or modified concurrently). No changes applied; refresh and try again.'
+          ),
+        })
+      }
+    } catch (error) {
+      setConfirmingRoute(null)
+      setRouteFeedback({
+        tone: 'error',
+        message: tr(
+          lang,
+          `删除失败：${error instanceof Error ? error.message : String(error)}`,
+          `Delete failed: ${error instanceof Error ? error.message : String(error)}`
+        ),
+      })
+    } finally {
+      setBusy(false)
+      setDeletingRoute(null)
+    }
+  }
+
   return (
     <section className="acp-guide" aria-labelledby="acp-guide-title">
       <style>{styles}</style>
@@ -213,8 +272,8 @@ export function AcpSettingsGuide() {
         <p>
           {tr(
             lang,
-            '以下展示当前在配置（dsh-fusion → acp.agents）中已保存的线路。此处仅为配置清单，不探测后台进程，标明“已配置”不代表当前 agent 进程正在运行。修改或导入后需要重启 Host 才会生效。',
-            'Lists routes currently saved in configuration (dsh-fusion → acp.agents). This shows configured entries only and does not probe background processes; "configured" does not mean the agent process is actively running. Restart the Host after changes or imports for new routes to take effect.'
+            '以下展示当前在配置（dsh-fusion → acp.agents）中已保存的线路。此处仅为配置清单，不探测后台进程，标明“已配置”不代表当前 agent 进程正在运行。修改、导入或删除后需要重启 Host 才会生效。',
+            'Lists routes currently saved in configuration (dsh-fusion → acp.agents). This shows configured entries only and does not probe background processes; "configured" does not mean the agent process is actively running. Restart the Host after changes, imports, or removals for them to take effect.'
           )}
         </p>
 
@@ -234,25 +293,102 @@ export function AcpSettingsGuide() {
           <div className="acp-entries-list" role="list" aria-label={tr(lang, '已配置线路清单', 'Configured routes list')}>
             {configuredRoutes.map(item => {
               const cmdLine = [item.command, ...item.args].filter(Boolean).join(' ')
+              const isInherited = inheritedRoutes.has(item.route)
+              const isConfirming = confirmingRoute === item.route
+              const isDeleting = deletingRoute === item.route
+              const disabledReason = isInherited
+                ? tr(
+                    lang,
+                    '该线路来自基础配置层，无法在此处删除，请修改基础配置文件。',
+                    'This route comes from the base configuration layer and cannot be deleted here; edit the base configuration file directly.'
+                  )
+                : status === 'unavailable'
+                  ? tr(lang, '配置表单当前不可用，无法删除', 'Configuration form is unavailable; deletion is disabled')
+                  : !writable
+                    ? tr(lang, '当前配置只读，无法删除', 'Configuration is read-only; deletion is disabled')
+                    : undefined
               return (
                 <div key={item.route} className="acp-entry-row" role="listitem">
-                  <div className="acp-entry-details">
-                    <div className="acp-entry-header">
-                      <strong className="acp-entry-name">{item.displayName}</strong>
-                      <span className="acp-tag acp-tag-neutral">{item.route}</span>
-                      <span className="acp-tag acp-tag-info">
-                        {tr(lang, '已配置', 'Configured')}
-                      </span>
+                  <div className="acp-entry-row-body">
+                    <div className="acp-entry-details">
+                      <div className="acp-entry-header">
+                        <strong className="acp-entry-name">{item.displayName}</strong>
+                        <span className="acp-tag acp-tag-neutral">{item.route}</span>
+                        <span className="acp-tag acp-tag-info">
+                          {tr(lang, '已配置', 'Configured')}
+                        </span>
+                        {isInherited && (
+                          <span className="acp-tag acp-tag-warning">
+                            {tr(lang, '基础配置', 'Base config')}
+                          </span>
+                        )}
+                      </div>
+                      {cmdLine ? (
+                        <code className="acp-entry-cmd" title={cmdLine}>{cmdLine}</code>
+                      ) : (
+                        <span className="acp-field-hint">{tr(lang, '（未指定命令）', '(No command specified)')}</span>
+                      )}
                     </div>
-                    {cmdLine ? (
-                      <code className="acp-entry-cmd" title={cmdLine}>{cmdLine}</code>
-                    ) : (
-                      <span className="acp-field-hint">{tr(lang, '（未指定命令）', '(No command specified)')}</span>
-                    )}
+                    <div className="acp-entry-actions">
+                      {isConfirming && !isInherited ? (
+                        <>
+                          <button
+                            type="button"
+                            className="acp-btn-danger"
+                            disabled={!canMutate}
+                            aria-label={tr(lang, `确认删除 ${item.displayName}`, `Confirm delete ${item.displayName}`)}
+                            onClick={() => { void handleDelete(item) }}
+                          >
+                            {isDeleting ? tr(lang, '正在删除…', 'Deleting…') : tr(lang, '确认删除', 'Confirm delete')}
+                          </button>
+                          <button
+                            type="button"
+                            className="acp-btn-ghost"
+                            disabled={busy}
+                            onClick={() => setConfirmingRoute(null)}
+                          >
+                            {tr(lang, '取消', 'Cancel')}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="acp-btn-danger-ghost"
+                          disabled={!canMutate || isInherited}
+                          title={disabledReason}
+                          aria-label={tr(lang, `删除线路 ${item.displayName}`, `Delete route ${item.displayName}`)}
+                          onClick={() => {
+                            setRouteFeedback(null)
+                            setConfirmingRoute(item.route)
+                          }}
+                        >
+                          {tr(lang, '删除', 'Delete')}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               )
             })}
+          </div>
+        )}
+
+        {routeFeedback && (
+          <div
+            role={routeFeedback.tone === 'error' ? 'alert' : 'status'}
+            className={`acp-banner acp-banner-${routeFeedback.tone}`}
+          >
+            <div>{routeFeedback.message}</div>
+            {routeFeedback.tone === 'success' && (
+              <div className="acp-restart-notice">
+                <strong>{tr(lang, '重要提示：', 'Important: ')}</strong>
+                {tr(
+                  lang,
+                  '线路已从 acp.agents 配置中移除，必须重启 Host 才能使更改生效。',
+                  'Route removed from acp.agents configuration; you must restart the Host for the change to take effect.'
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

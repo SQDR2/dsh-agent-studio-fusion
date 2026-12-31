@@ -6,6 +6,8 @@ import {
   routeOf,
   parseAgentImport,
   importOpsOf,
+  removeOpsOf,
+  inheritedRoutesOf,
   bindAcpConfigForm,
   getAcpConfigFormSnapshot,
   subscribeAcpConfigForm,
@@ -38,6 +40,7 @@ function createMockForm(options?: {
   writable?: boolean
   revision?: number
   value?: any
+  base?: any
   user?: any
   mutateResult?: boolean | Promise<boolean> | (() => Promise<boolean>)
 }) {
@@ -47,7 +50,7 @@ function createMockForm(options?: {
     writable: options?.writable ?? true,
     revision: options?.revision !== undefined ? options.revision : 1,
     value: options?.value ?? { acp: { agents: {} } },
-    base: {},
+    base: options?.base ?? {},
     user: options?.user ?? { acp: { agents: {} } },
   }
 
@@ -365,6 +368,29 @@ describe('importOpsOf', () => {
         value: { command: 'run-2', permission: 'read-only' },
       },
     ])
+  })
+})
+
+describe('removeOpsOf', () => {
+  it('generates deduplicated unset ops targeting ["acp", "agents", route] and ignores empty strings', () => {
+    expect(removeOpsOf(['devin'])).toEqual([
+      { op: 'unset', path: ['acp', 'agents', 'devin'] },
+    ])
+    expect(removeOpsOf(['devin', '', 'claude', 'devin'])).toEqual([
+      { op: 'unset', path: ['acp', 'agents', 'devin'] },
+      { op: 'unset', path: ['acp', 'agents', 'claude'] },
+    ])
+    expect(removeOpsOf([])).toEqual([])
+  })
+})
+
+describe('inheritedRoutesOf', () => {
+  it('extracts route ids from composition base layer when present', () => {
+    expect([...inheritedRoutesOf(undefined)]).toEqual([])
+    expect([...inheritedRoutesOf({})]).toEqual([])
+    expect([...inheritedRoutesOf({ acp: { agents: {} } })]).toEqual([])
+    expect([...inheritedRoutesOf({ acp: { agents: { devin: { command: 'devin' } } } })]).toEqual(['devin'])
+    expect([...inheritedRoutesOf({ agents: { claude: { command: 'claude' } } })]).toEqual(['claude'])
   })
 })
 
@@ -890,6 +916,244 @@ describe('AcpSettingsGuide component UI', () => {
     const titles = h4Elements.map(h => h.children.join(''))
     expect(titles).not.toContain('迁移提醒')
     expect(titles).not.toContain('Before you migrate')
+
+    cleanup()
+  })
+
+  it('requires inline confirmation and deletes a configured route via unset op on confirm', async () => {
+    pinLanguage('zh-CN')
+    const form = createMockForm({
+      revision: 7,
+      value: {
+        acp: {
+          agents: {
+            devin: {
+              displayName: 'Devin Agent',
+              command: '/home/zlw/.local/share/devin/cli/_versions/current/bin/devin',
+              args: ['acp'],
+            },
+            claude: {
+              command: 'claude-acp',
+              args: [],
+            },
+          },
+        },
+      },
+      user: {
+        acp: {
+          agents: {
+            devin: {
+              displayName: 'Devin Agent',
+              command: '/home/zlw/.local/share/devin/cli/_versions/current/bin/devin',
+              args: ['acp'],
+            },
+            claude: {
+              command: 'claude-acp',
+              args: [],
+            },
+          },
+        },
+      },
+      mutateResult: true,
+    })
+    const cleanup = bindAcpConfigForm(form)
+
+    let root!: ReactTestRenderer
+    await act(async () => {
+      root = create(React.createElement(AcpSettingsGuide))
+    })
+    roots.push(root)
+
+    // First click enters confirmation state without mutating
+    const deleteBtn = root.root.findByProps({ 'aria-label': '删除线路 Devin Agent' })
+    expect(deleteBtn.props.disabled).toBe(false)
+    await act(async () => {
+      deleteBtn.props.onClick()
+    })
+    expect(form.mutate).not.toHaveBeenCalled()
+
+    // Cancel exits confirmation without mutating
+    const cancelBtn = root.root.findByProps({ children: '取消' })
+    await act(async () => {
+      cancelBtn.props.onClick()
+    })
+    expect(form.mutate).not.toHaveBeenCalled()
+    expect(root.root.findAllByProps({ 'aria-label': '确认删除 Devin Agent' })).toHaveLength(0)
+
+    // Click Delete again and confirm
+    const deleteBtnAgain = root.root.findByProps({ 'aria-label': '删除线路 Devin Agent' })
+    await act(async () => {
+      deleteBtnAgain.props.onClick()
+    })
+    const confirmBtn = root.root.findByProps({ 'aria-label': '确认删除 Devin Agent' })
+    await act(async () => {
+      await confirmBtn.props.onClick()
+    })
+
+    expect(form.mutate).toHaveBeenCalledTimes(1)
+    expect(form.mutate).toHaveBeenCalledWith(
+      [{ op: 'unset', path: ['acp', 'agents', 'devin'] }],
+      7
+    )
+
+    // Success feedback with explicit restart notice
+    const successBanner = root.root.findByProps({ className: 'acp-banner acp-banner-success' })
+    expect(successBanner).toBeDefined()
+    const restartNotice = root.root.findByProps({ className: 'acp-restart-notice' })
+    expect(restartNotice.children.join('')).toContain('必须重启 Host 才能使更改生效')
+
+    // Host publishes updated snapshot without devin -> list updates
+    await act(async () => {
+      form.setSnapshot({
+        revision: 8,
+        value: { acp: { agents: { claude: { command: 'claude-acp', args: [] } } } },
+        user: { acp: { agents: { claude: { command: 'claude-acp', args: [] } } } },
+      })
+    })
+    const remainingNames = root.root.findAllByProps({ className: 'acp-entry-name' }).map(n => n.children.join(''))
+    expect(remainingNames).toEqual(['claude'])
+
+    cleanup()
+  })
+
+  it('displays host refusal when route deletion returns false and does not show restart notice', async () => {
+    pinLanguage('zh-CN')
+    const form = createMockForm({
+      revision: 9,
+      value: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+      user: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+      mutateResult: false,
+    })
+    const cleanup = bindAcpConfigForm(form)
+
+    let root!: ReactTestRenderer
+    await act(async () => {
+      root = create(React.createElement(AcpSettingsGuide))
+    })
+    roots.push(root)
+
+    await act(async () => {
+      root.root.findByProps({ 'aria-label': '删除线路 devin' }).props.onClick()
+    })
+    await act(async () => {
+      await root.root.findByProps({ 'aria-label': '确认删除 devin' }).props.onClick()
+    })
+
+    const errorBanner = root.root.findByProps({ className: 'acp-banner acp-banner-error' })
+    const innerDiv = errorBanner.children[0] as unknown as { props: { children: string } }
+    expect(innerDiv.props.children).toContain('Host 拒绝了配置删除')
+    expect(root.root.findAllByProps({ className: 'acp-restart-notice' })).toHaveLength(0)
+
+    cleanup()
+  })
+
+  it('displays caught error message when route deletion rejects', async () => {
+    pinLanguage('zh-CN')
+    const form = createMockForm({
+      revision: 9,
+      value: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+      user: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+      mutateResult: () => Promise.reject(new Error('Permission denied')),
+    })
+    const cleanup = bindAcpConfigForm(form)
+
+    let root!: ReactTestRenderer
+    await act(async () => {
+      root = create(React.createElement(AcpSettingsGuide))
+    })
+    roots.push(root)
+
+    await act(async () => {
+      root.root.findByProps({ 'aria-label': '删除线路 devin' }).props.onClick()
+    })
+    await act(async () => {
+      await root.root.findByProps({ 'aria-label': '确认删除 devin' }).props.onClick()
+    })
+
+    const errorBanner = root.root.findByProps({ className: 'acp-banner acp-banner-error' })
+    const innerDiv = errorBanner.children[0] as unknown as { props: { children: string } }
+    expect(innerDiv.props.children).toContain('删除失败：Permission denied')
+
+    cleanup()
+  })
+
+  it('disables deletion for routes inherited from composition base layer or when read-only', async () => {
+    pinLanguage('zh-CN')
+    const form = createMockForm({
+      revision: 3,
+      writable: true,
+      value: {
+        acp: {
+          agents: {
+            devin: { command: 'devin', args: ['acp'] },
+            custom: { command: 'custom-acp', args: [] },
+          },
+        },
+      },
+      base: {
+        acp: {
+          agents: {
+            devin: { command: 'devin', args: ['acp'] },
+          },
+        },
+      },
+      user: {
+        acp: {
+          agents: {
+            custom: { command: 'custom-acp', args: [] },
+          },
+        },
+      },
+    })
+    const cleanup = bindAcpConfigForm(form)
+
+    let root!: ReactTestRenderer
+    await act(async () => {
+      root = create(React.createElement(AcpSettingsGuide))
+    })
+    roots.push(root)
+
+    const devinDeleteBtn = root.root.findByProps({ 'aria-label': '删除线路 devin' })
+    const customDeleteBtn = root.root.findByProps({ 'aria-label': '删除线路 custom' })
+    expect(devinDeleteBtn.props.disabled).toBe(true)
+    expect(devinDeleteBtn.props.title).toContain('基础配置层')
+    expect(customDeleteBtn.props.disabled).toBe(false)
+
+    const baseTags = root.root.findAllByProps({ className: 'acp-tag acp-tag-warning' })
+    expect(baseTags).toHaveLength(1)
+    expect(baseTags[0].children).toContain('基础配置')
+
+    // Switching to read-only disables user route deletion too
+    await act(async () => {
+      form.setSnapshot({ writable: false })
+    })
+    expect(root.root.findByProps({ 'aria-label': '删除线路 custom' }).props.disabled).toBe(true)
+
+    cleanup()
+  })
+
+  it('renders delete controls in English when language is en', async () => {
+    pinLanguage('en-US')
+    const form = createMockForm({
+      revision: 5,
+      value: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+      user: { acp: { agents: { devin: { command: 'devin', args: ['acp'] } } } },
+    })
+    const cleanup = bindAcpConfigForm(form)
+
+    let root!: ReactTestRenderer
+    await act(async () => {
+      root = create(React.createElement(AcpSettingsGuide))
+    })
+    roots.push(root)
+
+    const deleteBtn = root.root.findByProps({ 'aria-label': 'Delete route devin' })
+    expect(deleteBtn.children).toContain('Delete')
+    await act(async () => {
+      deleteBtn.props.onClick()
+    })
+    expect(root.root.findByProps({ 'aria-label': 'Confirm delete devin' }).children).toContain('Confirm delete')
+    expect(root.root.findByProps({ children: 'Cancel' })).toBeDefined()
 
     cleanup()
   })

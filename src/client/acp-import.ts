@@ -228,6 +228,29 @@ export function importOpsOf(entries: readonly AgentImportEntry[]): SettingsPathO
   }))
 }
 
+/** One atomic write removing every named agent route from `acp.agents`. */
+export function removeOpsOf(routes: readonly string[]): SettingsPathOpView[] {
+  const seen = new Set<string>()
+  const ops: SettingsPathOpView[] = []
+  for (const route of routes) {
+    if (route.length === 0 || seen.has(route)) continue
+    seen.add(route)
+    ops.push({
+      op: 'unset',
+      path: ['acp', 'agents', route],
+    })
+  }
+  return ops
+}
+
+/** Route IDs defined in the composition base layer (cannot be deleted via user-layer `unset`). */
+export function inheritedRoutesOf(base: unknown): ReadonlySet<string> {
+  const baseObj = objectOf(base)
+  const baseAgents = objectOf((baseObj as any)?.acp?.agents) ?? objectOf((baseObj as any)?.agents)
+  if (!baseAgents) return new Set()
+  return new Set(Object.keys(baseAgents))
+}
+
 export interface AcpFormSnapshot<T = any> {
   status: 'loading' | 'ready' | 'unavailable'
   value: T | undefined
