@@ -390,6 +390,7 @@ export type FusionEvent =
   | EventEnvelope<'work-order/prepared', { order: WorkOrder; reservedChild: SessionId }>
   | EventEnvelope<'work-order/acceptance-amended', { workOrderId: WorkOrderId; acceptance: readonly AcceptanceCriterion[]; reason: string }>
   | EventEnvelope<'work-order/scope-expanded', { workOrderId: WorkOrderId; allowedPaths: readonly string[]; added: readonly string[]; reason: string }>
+  | EventEnvelope<'scope/conflict', { workOrderId: WorkOrderId; candidateSnapshot: SnapshotId; paths: readonly string[] }>
   | EventEnvelope<'child/accepted', { operationId: OperationId; child: SessionId; messageId: string }>
   | EventEnvelope<'child/claimed', { operationId: OperationId; child: SessionId }>
   | EventEnvelope<'exploration/recorded', { report: ExplorationReport }>

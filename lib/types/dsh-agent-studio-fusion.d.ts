@@ -11,6 +11,7 @@ export interface Config {
     workerTools?: string[];
     maxActiveHelpers?: number;
     allowLocalAdjustments?: boolean;
+    planApprovalMode?: 'auto' | 'chat' | 'card';
     acp?: AcpConfig;
     /**
      * The built-in Antigravity (agy CLI) side: the `antigravity` provider route, the

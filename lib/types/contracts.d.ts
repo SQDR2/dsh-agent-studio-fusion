@@ -419,6 +419,10 @@ export type FusionEvent = EventEnvelope<'task/created', {
     allowedPaths: readonly string[];
     added: readonly string[];
     reason: string;
+}> | EventEnvelope<'scope/conflict', {
+    workOrderId: WorkOrderId;
+    candidateSnapshot: SnapshotId;
+    paths: readonly string[];
 }> | EventEnvelope<'child/accepted', {
     operationId: OperationId;
     child: SessionId;

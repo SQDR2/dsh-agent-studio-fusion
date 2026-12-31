@@ -58,6 +58,7 @@ export interface Config {
   workerTools?: string[]
   maxActiveHelpers?: number
   allowLocalAdjustments?: boolean
+  planApprovalMode?: 'auto' | 'chat' | 'card'
   acp?: AcpConfig
   /**
    * The built-in Antigravity (agy CLI) side: the `antigravity` provider route, the
@@ -77,6 +78,7 @@ const defaultWorkerTools = [nativeShellTool, 'read', 'write', 'edit', 'glob', 'g
 // An explicitly empty list must remain empty, so the default belongs in the schema.
 export const Config: z<Config> = z.object({ profilePath: z.string(), authorizationPath: z.string(), databasePath: z.string(),
   allowLocalAdjustments: z.boolean().default(false),
+  planApprovalMode: z.union(['auto', 'chat', 'card'] as const).default('auto'),
   maxActiveHelpers: z.number().min(1).max(16).step(1).default(4),
   workerTools: z.array(z.string()).default(defaultWorkerTools), acp: AcpConfigSchema,
   // AGY resolves its own layers (env > overrides > this block > defaults), so the
@@ -176,6 +178,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     creating = (async () => {
       const profile = frozen ?? await primaryProfile()
       runtime = new FusionCoordinator(ctx, store, { profile, allowLocalAdjustments: config.allowLocalAdjustments, maxActiveHelpers: config.maxActiveHelpers, workerTools: config.workerTools ?? defaultWorkerTools,
+        planApprovalMode: config.planApprovalMode,
         // A Worker dispatched on a configured ACP route runs as an agent process
         // served by the bridge below; every other route is a model provider.
         acpRoutes: () => new Set(agentsOf(config).keys()),

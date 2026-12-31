@@ -89,6 +89,7 @@ export interface CoordinatorOptions {
   workerTools: readonly string[]
   maxActiveHelpers?: number
   allowLocalAdjustments?: boolean
+  planApprovalMode?: 'auto' | 'chat' | 'card'
   /** Must validate existing authorization and durably reserve this actual request. */
   authorizeRequest(agent: Agent, binding: SessionBinding, role: Role, turn: number, step: number): void
   /** Actual native stream admission, including auxiliary compaction calls. */
@@ -155,6 +156,7 @@ interface RuntimeRecord {
   workerFailure?: { workOrderId: WorkOrderId; childId: string; eventSeq: number; userSeq: number;
     category: 'quota-exhausted' | 'provider-error' | 'turn-error'; code?: string }
   reviewConflict?: 'outside-scope' | 'snapshot-mismatch'
+  scopeConflict?: { workOrderId: WorkOrderId; candidateSnapshot: SnapshotId; paths: readonly string[]; observedAt: string }
   /** A user-authorized retry must not rediscover the same retained native error. */
   workerFailureClearedThrough?: { childId: string; eventSeq: number }
   /**
@@ -285,6 +287,9 @@ interface DelegateInput {
   /** Let the Worker declare a background process that outlives its report (dev server, watcher). */
   preserveRuntime?: boolean
   firstSlice?: string
+  /** Explicit Lead classification for a safe, one-file, low-risk short handoff. */
+  shortHandoff?: boolean
+  userRequestedApproval?: boolean
 }
 
 /** Whitespace-insensitive, otherwise exact: a requirement must be the user's own words. */
@@ -2770,6 +2775,13 @@ export class FusionCoordinator {
 
   async #reviewImplementation(agent: Agent, binding: SessionBinding, order: WorkOrder, brief: string,
     checks: readonly CheckDefinition[], exec: ToolRunContext, amendment = false, dispatch?: SavedDispatch, approved?: PlanIdentity): Promise<string | undefined> {
+    // Initial review precedes creation of the order's runtime record.
+    const pendingConflict = amendment ? this.#runtime(binding.taskId).scopeConflict : undefined
+    if (pendingConflict && pendingConflict.workOrderId === order.id) {
+      return JSON.stringify({ status: 'scope-conflict', paths: pendingConflict.paths, candidateSnapshot: pendingConflict.candidateSnapshot,
+        workerStarted: false, workerRunning: false,
+        next: 'Inspect these paths and the producer command read-only. Preserve the current scope. Ask the same Sidekick to assess provenance and what should continue. Only after evidence and any required user authorization may the Lead send fusion_rework or explicitly expand scope.' })
+    }
     const task = binding.taskId, seq = humanActivity(agent).seq
     const stop = this.#planStop.get(task)
     if (!approved && stop && stop.status !== 'feedback' && seq <= stop.seq) throw new Error('Wait for new user instructions after a cancelled or expired plan.')
@@ -2785,7 +2797,29 @@ export class FusionCoordinator {
       this.#planStop.delete(task)
       return
     }
-    if (dispatch && this.#bridgeStarts.has(exec.token) && !this.state(task).lease) {
+    const lowRiskShortHandoff = !amendment && !approved && dispatch?.kind === 'delegate'
+      && dispatch.args.shortHandoff === true && dispatch.args.userRequestedApproval !== true
+      && !(dispatch.args.authority?.length) && dispatch.args.allowedPaths.length === 1 && !dispatch.args.firstSlice
+      && order.mode === 'implement' && !dispatch.args.expectedPaths?.length
+      && !order.authority?.length && !order.preserveRuntime
+      && !order.allowedPaths.some(highRiskPath) && checks.length <= 1
+      && checks.every(check => !check.baseline && !check.independent)
+    if (lowRiskShortHandoff) {
+      const text = implementationText(visible, brief)
+      this.store.writeDocument(`implementation-plan:${task}:${order.id}`, 0, { operationId: order.operationId, digest: digestOf(text), text,
+        policy: 'small-short-handoff', userSeq: humanSeq(agent) })
+      this.#planStop.delete(task)
+      return
+    }
+    // Resolve at review time: Web can mount after Fusion. The Lead provider
+    // transport is independent of the client displaying this conversation.
+    const override = process.env.DSH_FUSION_PLAN_APPROVAL?.trim().toLowerCase()
+    const mode = override === 'chat' || override === 'card' || override === 'auto' ? override : this.options.planApprovalMode ?? 'auto'
+    const chat = mode === 'chat' || (mode === 'auto' && (process.env.DSH_PROFILE === 'lody-acp' || !this.ctx.get('webServer')))
+    if (chat && (!dispatch || this.state(task).lease)) {
+      throw new Error('Chat approval requires an idle writer. Settle the active work before submitting a new plan.')
+    }
+    if (dispatch && (chat || this.#bridgeStarts.has(exec.token)) && !this.state(task).lease) {
       if (!appendPlan) throw new Error('Implementation plan display unavailable')
       const fence = this.#approvalFence(agent, binding)
       if (!amendment && fence.baseline !== order.baseSnapshot) throw new Error('Workspace changed before plan creation')
@@ -2802,7 +2836,9 @@ export class FusionCoordinator {
       }
       if (immediate?.status !== 'pending') return JSON.stringify({ status: immediate?.status ?? 'expired', workerStarted: false, feedback: immediate?.feedback })
       return JSON.stringify({ status: 'awaiting-approval', workerStarted: false, revision: card.revision,
-        next: 'The user can reply “开始执行” or “approve and run” OR use the plan card. One confirmation suffices. On confirmation call fusion_wait, never resubmit. End this turn now.' })
+        ...(chat ? { plan: card.text } : {}),
+        next: chat ? 'Show the entire plan above as plain chat text, including scope, grants and checks. Ask for “开始执行” or “approve and run”, feedback, or cancellation. End this turn now. On confirmation call fusion_wait once, never resubmit. On feedback revise and resubmit; on cancellation stop.'
+          : 'The user can reply “开始执行” or “approve and run” OR use the plan card. One confirmation suffices. On confirmation call fusion_wait, never resubmit. End this turn now.' })
     }
     const reviewRemaining = bridgeRemaining(this.#bridgeStarts.get(exec.token), BRIDGE_REVIEW_CAP_MS)
     const result = await this.implementationReviews.review(agent, visible, brief, !!nativeWorkerGoals(this.ctx), exec.signal, amendment,
@@ -3436,7 +3472,7 @@ export class FusionCoordinator {
           feedback, checks ?? runtime.checks.map(c => c.definition), exec, true, { kind: 'rework', feedback, checks, addAllowedPaths }, approved)
         if (stopped) return stopped
         if (this.state(binding.taskId).seq !== state.seq) throw new Error('Worker state changed during review. Inspect the report before rework.')
-        this.#saveRuntime({ ...this.#runtime(binding.taskId), reviewedUserSeq: humanActivity(agent).seq })
+        this.#saveRuntime({ ...this.#runtime(binding.taskId), reviewedUserSeq: humanActivity(agent).seq, scopeConflict: undefined })
         runtime = this.#runtime(binding.taskId)
       }
     }
@@ -3612,7 +3648,18 @@ export class FusionCoordinator {
       return JSON.stringify({ status: 'needs-decision', reason: 'Local adjustment differs from the authorized edit. Inspect before continuing.' })
     }
     const outside = changes.filter(path => !pathAllowed(path, order.allowedPaths))
-    if (outside.length) return JSON.stringify({ status: 'rework-required', reason: 'Changes outside frozen allowedPaths', paths: outside })
+    if (outside.length) {
+      // Keep the completed Worker report and exact candidate snapshot available to the Lead.
+      // A scope conflict is an investigation checkpoint, not a dead-end verdict: the Lead
+      // may inspect the paths read-only, then continue this same Worker only after the
+      // existing explicit scope/approval flow has recorded the necessary decision.
+      this.#saveRuntime({ ...runtime, background: false, submitted: runtime.submitted, scopeConflict: { workOrderId: order.id,
+        candidateSnapshot: candidate.id, paths: outside, observedAt: new Date().toISOString() } })
+      this.append(binding.taskId, 'scope/conflict', { workOrderId: order.id, candidateSnapshot: candidate.id, paths: outside })
+      return JSON.stringify({ status: 'scope-conflict', reason: 'Changes outside frozen allowedPaths', paths: outside,
+        candidateSnapshot: candidate.id, workerRunning: false,
+        next: 'Do not accept, delete, stage, or widen these paths automatically. Inspect each path and the command that produced it read-only; record provenance evidence and tell the Sidekick to assess whether it is generated or necessary. If a write, deletion, or scope expansion is needed, obtain the applicable approval first, then continue the same Worker with fusion_rework. Preserve completed work and do not repeat external actions.' })
+    }
     const manifest = saveChangeManifest(this.store, binding.taskId, runtime.base, candidate, runtime.changeBase)
     const report: WorkerReport = { schemaVersion: 1, workOrderId: order.id, revision: order.revision,
       ...runtime.submitted, snapshot: candidate.id, changeManifest: manifest, coverage: [], verification: [], questions: [] }
@@ -4309,7 +4356,7 @@ export class FusionCoordinator {
       baseline: { type: 'string', enum: ['no-new-failures'], description: `For a broad regression suite (${BASELINE_PARSERS.join(', ')}) that may already have unrelated failing tests: the Host runs it once on the untouched workspace and then requires no new failures. Omit for the tests this task must make pass.` },
       independent: { type: 'boolean', description: 'True only when this command shares no state with the other checks, so the Host may run it beside one of them (faster). A linter or type check over an ignored build cache is usually safe; two runs of the same test framework are usually not, because they share a cache directory and can corrupt each other. Default false: run alone.' },
     } } as const
-    dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Submit your implementation plan for user review. Only confirmation starts the Sidekick. On feedback revise and resubmit, on cancellation stop. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
+    dispose.push(scope.tools.register(defineTool({ name: 'fusion_delegate', description: 'Submit your implementation plan for user review. Set shortHandoff=true only for one clear, reversible, one-file low-risk edit with no external authority action, explicit user-requested approval, firstSlice, or more than one local check; this skips only the approval card, not frozen scope, checks or Lead review. Otherwise wait for confirmation before starting the Sidekick. On feedback revise and resubmit, on cancellation stop. After direct Lead preparation, validated delegation transfers the quiescent write lease without completing the task. By default wait for its report and native checks; block=false returns while the Worker runs.',
       parameters: { dimensions: { type: 'object', description: 'Only for a single exact text-only user request to change one literal UI dimension (e.g. 统一将行高从36px改为32px or the same in English): read each file first. After approval the Host may apply one unique substitution per allowed file directly, or delegate if anything else is present. Extra instructions, mixed issues, protected/shared paths, non-UI logic or other values fall back to normal reviewed dispatch before approval.', additionalProperties: false,
           properties: { property: { type: 'string', required: true }, from: { type: 'string', required: true }, to: { type: 'string', required: true } } },
         adjustment: { type: 'object', description: 'Optional exact local dimension adjustment, e.g. resource_tree.dart 行高从36px改为32px. Requires opt-in, a single file and no new checks or actions; otherwise normal approval applies.', additionalProperties: false,
@@ -4319,7 +4366,7 @@ export class FusionCoordinator {
         crossCheck: { type: 'string', description: 'Lead conclusion after fusion_cross_check, including contradictory evidence or remaining gaps. Required when promoting broad Worker exploration.' },
         firstSlice: { type: 'string', description: 'Required for complex, cross-module or repeated work: describe the first representative code change to review before extending it.' },
         goal: { type: 'string', description: 'The complete implementation outcome, including all planned stages.', required: true },
-        brief: { type: 'string', description: 'Write the user-visible implementation plan in the user’s language. Include concrete steps, sequencing, and acceptance criteria. Never include secrets.', required: true },
+        brief: { type: 'string', description: 'Write concise execution instructions for shortHandoff, or a user-visible implementation plan with concrete steps, sequencing and acceptance criteria for reviewed work. Never include secrets.', required: true },
         constraints: { ...optionalStringList, description: 'Default none. Only durable requirements that remain true across every planned implementation stage. Do not freeze a temporary deferral such as not implementing stage two yet.' },
         allowedPaths: { ...stringList, description: 'Workspace-relative files or directories the Worker may change across all planned stages, including regression tests. A directory grants every file under it; a trailing /** is accepted as the same grant, other wildcards are refused. The Worker cannot expand this set; after a report you can add paths with fusion_rework addAllowedPaths.' },
         parallelWork: { type: 'string', description: 'Independent read-only work for the Lead. Required with block=false in paired mode; omit when there is nothing useful to do.' },
@@ -4329,7 +4376,9 @@ export class FusionCoordinator {
         requirements: { ...optionalStringList, description: 'The user\'s hard requirements as exact quotes of their messages (required behaviour, names, strings, formats, acceptance criteria), 1-20 items. The Host verifies each quote against the user\'s words, freezes them for the Sidekick, and your accept must give one verdict per item.' },
         authority: { type: 'array', items: { type: 'string', enum: [...AUTHORITY_ACTIONS] },
           description: 'Default none. Authority actions you grant for this work order: commit, push, tag, publish, release, pr, ci. The write lease covers files inside allowedPaths, not what leaves the workspace or rewrites it: without a grant the Host refuses these on the Sidekick\'s shell. Grant only what the user actually asked for, and keep the user-facing consequences (PR text, release notes, CI results) yours.' },
-        preserveRuntime: { type: 'boolean', description: 'Default false: the Worker must settle every command before it can submit. True lets it declare one running background process with fusion_declare_runtime instead of killing it first, and records it for the next handoff. The process still ends with the handoff: the native jobs runtime stops a Worker\'s jobs when its Agent scope is disposed, so this removes a needless stop-and-restart inside one handoff and makes the next brief explicit about what was running; it does not keep a server up across handoffs.' } }, output: textOutput,
+        preserveRuntime: { type: 'boolean', description: 'Default false: the Worker must settle every command before it can submit. True lets it declare one running background process with fusion_declare_runtime instead of killing it first, and records it for the next handoff. The process still ends with the handoff: the native jobs runtime stops a Worker\'s jobs when its Agent scope is disposed, so this removes a needless stop-and-restart inside one handoff and makes the next brief explicit about what was running; it does not keep a server up across handoffs.' },
+        shortHandoff: { type: 'boolean', description: 'Lead classification: true only for one clear, reversible, one-file, low-risk edit with no external authority action, no explicit user-requested approval and at most one local acceptance check. The Host still freezes paths/checks, acquires the write lease and requires Lead review; it skips only the approval plan card.' },
+        userRequestedApproval: { type: 'boolean', description: 'Set true when any user message in this task explicitly requests a plan, advance approval, confirmation, or review before the Sidekick executes; this always disables shortHandoff.' } }, output: textOutput,
       execute: (args, exec) => this.delegate(agent, { ...args, constraints: args.constraints ?? [], checks: normalizeChecks(args.checks), requirements: args.requirements ?? [], authority: args.authority ?? [], preserveRuntime: args.preserveRuntime === true }, exec) })))
     dispose.push(scope.tools.register(defineTool({ name: 'fusion_rework', description: 'Send specific Lead-authored feedback to the same persistent Worker, including advancing a planned implementation stage. Before a report this continues unfinished work within the Worker-step budget; after a report it consumes a rework round. Active generation and native job waits can be replaced without restarting a tracked job; an active foreground tool finishes before the new brief. Keep durable requirements unchanged. Do not suggest files outside the frozen allowed paths unless you add them with addAllowedPaths.',
       // Orchestration includes human approval waits; leaf tools retain their

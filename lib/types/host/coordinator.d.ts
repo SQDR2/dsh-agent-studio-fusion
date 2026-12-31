@@ -34,6 +34,7 @@ export interface CoordinatorOptions {
     workerTools: readonly string[];
     maxActiveHelpers?: number;
     allowLocalAdjustments?: boolean;
+    planApprovalMode?: 'auto' | 'chat' | 'card';
     /** Must validate existing authorization and durably reserve this actual request. */
     authorizeRequest(agent: Agent, binding: SessionBinding, role: Role, turn: number, step: number): void;
     /** Actual native stream admission, including auxiliary compaction calls. */
@@ -136,6 +137,9 @@ interface DelegateInput {
     /** Let the Worker declare a background process that outlives its report (dev server, watcher). */
     preserveRuntime?: boolean;
     firstSlice?: string;
+    /** Explicit Lead classification for a safe, one-file, low-risk short handoff. */
+    shortHandoff?: boolean;
+    userRequestedApproval?: boolean;
 }
 /** Whitespace-insensitive, otherwise exact: a requirement must be the user's own words. */
 export declare const normalizeQuote: (text: string) => string;

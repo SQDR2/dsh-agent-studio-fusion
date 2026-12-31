@@ -20,6 +20,12 @@ own tags and releases.
 Entry format: what changed, then what was actually validated. "Not claimed" lines mark what a release did *not* test —
 read them before assuming a platform is covered.
 
+## 1.13.0 — 2026-12-31
+
+- Add `auto`, `chat` and `card` plan approval modes. Lody ACP and headless Hosts can present plans in chat and resume the saved delegation or amendment on explicit confirmation. Web retains its plan cards. Set `DSH_FUSION_PLAN_APPROVAL=chat` to override detection for one Host process.
+- Allow short handoffs for qualifying low-risk edits and record scope conflicts without expanding write permissions. Initial plan review no longer requires a Worker runtime record.
+- Validated with a local build, type checking, 835 unit tests and 14 targeted native Host tests. Not tested end to end in Lody.
+
 ## 1.12.2 — 2026-12-30
 
 - Keep implementation plans visible in chat when DSH folds completed work. The plan now sits outside the process disclosure, including when replaying a session.

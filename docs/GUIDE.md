@@ -8,6 +8,12 @@ Save up to six combos. Each appears separately in the model menu. Editing a comb
 
 The example below covers a code change with tests. Simple questions may not need a second model.
 
+## Lody / ACP chat approval
+
+`planApprovalMode` defaults to `auto`: at review time a Host with `DSH_PROFILE=lody-acp` or no Web service uses chat; otherwise Web cards remain unchanged. Set `chat` or `card` explicitly if needed. If the Lody Host also loads Web services, set `DSH_FUSION_PLAN_APPROVAL=chat` only on its DSH process and restart it. This process-wide override takes precedence over plugin config, is not stored in the shared database, and cannot distinguish clients sharing one process. Manage combos in DSH Web.
+
+The Lead presents the plan in chat and ends the turn. Reply with `approve and run` or `开始执行` alone to dispatch the saved plan. “Continue” is not approval. Cancellation, revised instructions or workspace changes invalidate approval. Scope expansions also require review. This setting never grants additional permissions.
+
 ## How an ordinary task runs
 
 ```mermaid
@@ -37,7 +43,7 @@ flowchart TD
 
 ## Implementation plans and Sidekick Goals (1.8.0)
 
-In role-separated mode the Lead summarizes findings in chat. The plan card shows steps, scope, granted actions and acceptance commands. Questions and read-only exploration need no execution approval.
+In role-separated mode the Lead summarizes findings in chat. A clear, reversible, one-file, low-risk edit with at most one local check uses a short handoff: no plan card, but the Host still freezes paths/checks, dispatches the Sidekick and requires Lead review. Multi-file, cross-module, high-impact or externally authoritative actions use a plan card showing steps, scope, granted actions and acceptance commands. A user request for prior approval always requires the card. Questions and read-only exploration need no execution approval.
 
 - **Approve and run** allows the implementation writer lease and Sidekick dispatch. On Goal-capable hosts the displayed plan becomes the native Goal. Reports disarm it, rework resumes it and Lead acceptance completes it.
 - **Send feedback** returns comments to the Lead. Every revision needs its own confirmation. Old cards and repeated clicks cannot dispatch again.

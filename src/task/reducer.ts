@@ -126,6 +126,13 @@ function applyPayload(state: TaskState | undefined, event: FusionEvent): TaskSta
       }
       return resetReviewForNewSubject({ ...next, currentWorkOrder: { ...order, acceptance: event.payload.acceptance } })
     }
+    case 'scope/conflict': {
+      const next = need(state, event), order = next.currentWorkOrder
+      if (!order || order.id !== event.payload.workOrderId || order.mode === 'explore' || order.mode === 'text' || next.lease
+        || !event.payload.paths.length) throw new FusionError(WORK_ORDER_CONFLICT, 'Scope conflict requires the current quiescent workspace work order')
+      // This records an investigation checkpoint only; it changes neither scope nor acceptance.
+      return next
+    }
     case 'work-order/scope-expanded': {
       // Only the Lead widens its own frozen scope, and only by adding paths.
       const next = need(state, event), order = next.currentWorkOrder
